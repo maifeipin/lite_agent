@@ -1170,9 +1170,11 @@
                 <span>· #{{ note.note_id }}</span>
                 <span v-if="note.updated_at">· {{ (note.updated_at || '').slice(0, 16).replace('T', ' ') }}</span>
               </div>
-              <div class="template-chips" v-if="note.tags && note.tags.length" style="margin:6px 0;">
-                <span class="tag" v-for="t in note.tags" :key="t">#{{ t }}</span>
+              <div class="template-chips" v-if="(note.tags && note.tags.length) || (note.ai_tags && note.ai_tags.length)" style="margin:6px 0;">
+                <span class="tag" v-for="t in (note.tags || [])" :key="'t-' + t">#{{ t }}</span>
+                <span class="tag" v-for="at in (note.ai_tags || [])" :key="'ai-' + at" style="opacity:.85;">✨{{ at }}</span>
               </div>
+              <div class="fav-card-note" v-if="note.ai_summary">{{ note.ai_summary }}</div>
               <div style="font-size:12.5px;color:var(--muted);margin:6px 0;white-space:pre-wrap;">{{ note.snippet }}</div>
               <div class="fav-card-actions">
                 <button v-if="store.activeBotId && !note.exclude_from_quote" class="btn btn-primary" @click="quoteNoteToInput(note)">📎 引用到当前输入框</button>

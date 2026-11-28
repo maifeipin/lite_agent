@@ -11,6 +11,7 @@ from lite_agent.features.content_ops import kb_routes
 from lite_agent.features.content_ops.hedgedoc_notes import (
     HedgeDocNotesService,
     extract_markdown_headings,
+    validate_gemini_only_model,
 )
 
 
@@ -428,3 +429,102 @@ def test_pre_write_recheck_blocks_sync_from_reindexing_newly_locked_note(tmp_pat
     assert ok is True
     assert stats["upserted"] == 0
     assert "301" not in meili.docs
+
+
+def test_validate_gemini_only_model_rejects_domestic_models():
+    cfg = {
+        "llm": {
+            "models": {
+                "gemini-flash": {"model": "gemini-2.5-flash", "base_url": "https://generativelanguage.googleapis.com"},
+                "deepseek-chat": {"model": "deepseek-chat", "base_url": "https://api.deepseek.com"},
+                "doubao-pro": {"model": "doubao-pro", "base_url": "https://ark.cn-beijing.volces.com"},
+                "sneaky-gemini": {"model": "gemini-2.5-flash", "base_url": "https://api.siliconflow.cn/v1"},
+            }
+        }
+    }
+    ok1, m1, _ = validate_gemini_only_model("gemini-flash", cfg)
+    assert ok1 is True and m1 == "gemini-2.5-flash"
+
+    for bad_alias in ("deepseek-chat", "doubao-pro", "sneaky-gemini", "qwen-max"):
+        ok_bad, _, err = validate_gemini_only_model(bad_alias, cfg)
+        assert ok_bad is False
+        assert "安全策略拒绝" in err
+
+
+def test_gemini_enrichment_high_value_only_skips_locked_and_caches(tmp_path):
+    source = FakeHedgeDocSource()
+    source.notes = {
+        401: {
+            "note_id": 401,
+            "is_locked": False,
+            "folder_id": 1,
+            "folder_path": "工作/架构",
+            "alias": "hv-401",
+            "title": "分布式事务复盘",
+            "content": "两阶段提交与补偿取消在跨网 WebSocket 场景下的实践复盘记录。",
+            "tags": ["工作"],
+            "created_at": "2026-11-01T00:00:00",
+            "updated_at": "2026-11-28T00:00:00",
+        },
+        402: {
+            "note_id": 402,
+            "is_locked": True,
+            "folder_id": 2,
+            "folder_path": "个人资料",
+            "alias": "hv-locked-402",
+            "title": "锁定私人记录",
+            "content": "这段锁定内容绝不能发给任何大模型。",
+            "tags": [],
+            "created_at": "2026-11-01T00:00:00",
+            "updated_at": "2026-11-28T00:00:00",
+        },
+        403: {
+            "note_id": 403,
+            "is_locked": False,
+            "folder_id": 3,
+            "folder_path": "06小学数学",
+            "alias": "low-403",
+            "title": "小学数学公式",
+            "content": "三角形面积等于底乘高除以二，低价值旧笔记跳过提炼。",
+            "tags": [],
+            "created_at": "2026-11-01T00:00:00",
+            "updated_at": "2026-11-28T00:00:00",
+        },
+    }
+    meili = FakeNotesMeili()
+    called_ids: List[int] = []
+
+    def fake_gemini(raw_note: Dict[str, Any], _alias: str) -> Dict[str, Any]:
+        called_ids.append(int(raw_note["note_id"]))
+        return {
+            "ai_tags": ["分布式架构", "2PC", "00a2ca", "12345"],
+            "ai_keywords": ["两阶段提交", "补偿取消", "WebSocket"],
+            "ai_summary": "总结了跨公网 WebSocket 场景下两阶段提交与补偿取消的工程实践。",
+        }
+
+    svc = HedgeDocNotesService(
+        db_path=str(tmp_path / "archive.db"),
+        config={"llm": {"models": {"gemini-flash": {"model": "gemini-2.5-flash"}}}},
+        source=source,
+        meili=meili,
+        enrich_model="gemini-flash",
+        enrich_fn=fake_gemini,
+    )
+
+    ok, res = svc.enrich_high_value_notes(batch_limit=10)
+    assert ok is True
+    assert called_ids == [401]
+    assert res["enriched"] == 1
+    assert res["skipped_excluded"] == 1
+    assert res["skipped_non_high_value"] == 1
+    # Clean tags filtered out hex color & bare number, and synced to Meilisearch
+    assert meili.docs["401"]["ai_tags"] == ["分布式架构", "2PC"]
+    assert "两阶段提交" in meili.docs["401"]["ai_keywords"]
+    assert meili.docs["401"]["ai_summary"].startswith("总结了")
+
+    # Second run hits (note_id, content_hash) cache -> 0 Gemini calls
+    ok2, res2 = svc.enrich_high_value_notes(batch_limit=10)
+    assert ok2 is True
+    assert called_ids == [401]
+    assert res2["enriched"] == 0
+    assert res2["skipped_cached"] == 1

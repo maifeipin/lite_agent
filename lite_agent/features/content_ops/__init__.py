@@ -159,7 +159,19 @@ def register(context: Any) -> None:
     from lite_agent.features.content_ops.hedgedoc_notes import HedgeDocNotesService
 
     cfg = getattr(context, "config", {}) or {}
-    hedgedoc_notes_service = HedgeDocNotesService(config=cfg)
+    agent = getattr(context, "agent", None)
+    gateway = getattr(agent, "llm", None) or getattr(agent, "gateway", None)
+    router = None
+    if agent is not None:
+        get_router = getattr(agent, "_get_request_model_router", None)
+        if callable(get_router):
+            try:
+                router = get_router()
+            except Exception:
+                router = None
+        if router is None:
+            router = getattr(agent, "_request_model_router", None) or getattr(agent, "router", None)
+    hedgedoc_notes_service = HedgeDocNotesService(config=cfg, gateway=gateway, router=router)
     context.register_route(
         "GET",
         "/api/v1/kb/notes",
@@ -171,7 +183,7 @@ def register(context: Any) -> None:
         "/api/v1/kb/notes/",
         lambda h, u: kb_routes.handle_notes_sub_dispatch(h, u, hedgedoc_notes_service),
         is_prefix=True,
-        description="HedgeDoc 私有笔记预检、同步与手动排除规则子端点",
+        description="HedgeDoc 私有笔记预检、同步、Gemini 提炼与手动排除规则子端点",
     )
 
     # 4. 注册定时作业及专用回调处理器
@@ -182,6 +194,10 @@ def register(context: Any) -> None:
         context.register_job_handler("ops_rss::rss_precompute", lambda **kw: rss_service.rss_precompute())
         context.register_job_handler("ops_rss::rss_push", _rss_push_handler)
         context.register_job_handler("ops_kb::hedgedoc_sync", lambda **kw: hedgedoc_notes_service.sync_notes())
+        context.register_job_handler(
+            "ops_kb::hedgedoc_enrich",
+            lambda **kw: hedgedoc_notes_service.enrich_high_value_notes(batch_limit=int(kw.get("limit", 20))),
+        )
 
     # 5. 注册内容操作 RequestSelector 领域路由
     if hasattr(context, "register_domain"):

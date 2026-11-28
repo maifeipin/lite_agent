@@ -119,6 +119,35 @@ def handle_notes_sub_dispatch(
         _send_json(handler, status, {"success": ok, **res})
         return
 
+    if path == "/api/v1/kb/notes/enrich" and method == "POST":
+        try:
+            body = _read_body_json(handler)
+        except ValueError:
+            return
+        except Exception as e:
+            _send_json(handler, 400, {"success": False, "error": f"无效 JSON: {e}"})
+            return
+        raw_ids = body.get("note_ids")
+        note_ids = None
+        if raw_ids is not None:
+            if not isinstance(raw_ids, list):
+                _send_json(handler, 400, {"success": False, "error": "note_ids 必须为整数数组"})
+                return
+            try:
+                note_ids = [int(x) for x in raw_ids]
+            except Exception:
+                _send_json(handler, 400, {"success": False, "error": "note_ids 包含无效整数"})
+                return
+        try:
+            batch_limit = int(body.get("limit", 20) or 20)
+        except Exception:
+            batch_limit = 20
+        dry_run = bool(body.get("dry_run", False))
+        ok, res = notes.enrich_high_value_notes(note_ids=note_ids, batch_limit=batch_limit, dry_run=dry_run)
+        status = 200 if ok else (412 if res.get("preflight_ok") is False else 400)
+        _send_json(handler, status, {"success": ok, **res})
+        return
+
     m_quote = re.match(r"^/api/v1/kb/notes/(\d+)/quote$", path)
     if m_quote and method == "GET":
         note_id = int(m_quote.group(1))

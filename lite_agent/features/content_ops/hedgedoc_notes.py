@@ -43,7 +43,147 @@ DEFAULT_HEDGEDOC_PUBLIC_URL = "https://md.maifeipin.com"
 NO_INDEX_TAGS = frozenset({"不索引", "noindex", "绝密"})
 NO_QUOTE_TAGS = frozenset({"不引用", "noquote"})
 
+DEFAULT_HIGH_VALUE_FOLDERS: Tuple[str, ...] = (
+    "工作",
+    "个人资料",
+    "01、投资理财",
+    "08读书笔记",
+    "09项目管理",
+    "人工智能",
+)
+DEFAULT_ENRICH_MODEL = "gemini-flash"
+FORBIDDEN_DOMESTIC_PROVIDERS: Tuple[str, ...] = (
+    "deepseek",
+    "qwen",
+    "dashscope",
+    "volces",
+    "volcengine",
+    "ark.",
+    "zhipu",
+    "bigmodel",
+    "moonshot",
+    "kimi",
+    "baichuan",
+    "minimax",
+    "baidu",
+    "ernie",
+    "spark",
+    "xfyun",
+    "siliconflow",
+    "hunyuan",
+    "sensetime",
+)
+
 _HEADING_RE = re.compile(r"^\s{0,3}(#{1,3})\s+(.+?)\s*#*\s*$", re.MULTILINE)
+_HEX_COLOR_RE = re.compile(r"^(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$", re.IGNORECASE)
+_PURE_NUM_RE = re.compile(r"^\d+$")
+
+
+def is_high_value_folder(
+    folder_path: str,
+    whitelist: Sequence[str] = DEFAULT_HIGH_VALUE_FOLDERS,
+) -> bool:
+    """判断笔记所属目录是否命中高价值目录白名单（支持子目录前缀匹配）。"""
+    fp = (folder_path or "").strip().strip("/")
+    if not fp:
+        return False
+    for root in whitelist:
+        r = str(root or "").strip().strip("/")
+        if not r:
+            continue
+        if fp == r or fp.startswith(f"{r}/"):
+            return True
+    return False
+
+
+def compute_enrichment_content_hash(title: str, folder_path: str, content: str) -> str:
+    """计算用于 Gemini 提炼缓存的稳定内容哈希。"""
+    payload = f"{title or ''}\n{folder_path or ''}\n{content or ''}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def validate_gemini_only_model(
+    model_alias: str,
+    config: Optional[Dict[str, Any]] = None,
+) -> Tuple[bool, str, str]:
+    """
+    严格校验私有笔记提炼模型仅允许 Google Gemini，拒绝一切国内大模型（Fail-Closed）。
+    返回 (ok, resolved_model_name, detail)。
+    """
+    alias = str(model_alias or "").strip()
+    if not alias:
+        return False, "", "未指定提炼模型别名"
+
+    cfg = config if isinstance(config, dict) else {}
+    llm_cfg = cfg.get("llm", {}) if isinstance(cfg.get("llm"), dict) else {}
+    models_cfg = llm_cfg.get("models", {}) if isinstance(llm_cfg.get("models"), dict) else {}
+    entry = models_cfg.get(alias) if isinstance(models_cfg.get(alias), dict) else {}
+
+    resolved_model = str(entry.get("model") or alias).strip()
+    provider = str(entry.get("provider") or "").strip()
+    base_url = str(entry.get("base_url") or entry.get("api_base") or "").strip()
+
+    inspect_blob = " ".join([alias, resolved_model, provider, base_url]).lower()
+    for bad in FORBIDDEN_DOMESTIC_PROVIDERS:
+        if bad in inspect_blob:
+            return False, resolved_model, f"安全策略拒绝：私有笔记提炼禁止使用国内模型/渠道 ({bad})"
+
+    if "gemini" not in (alias.lower() + " " + resolved_model.lower()):
+        return False, resolved_model, f"安全策略拒绝：私有笔记提炼仅允许 Google Gemini 模型，当前为 '{resolved_model}'"
+
+    return True, resolved_model, "ok"
+
+
+def _clean_ai_tag_list(raw_items: Any, max_items: int) -> List[str]:
+    if not isinstance(raw_items, list):
+        return []
+    out: List[str] = []
+    seen: Set[str] = set()
+    for item in raw_items:
+        val = str(item or "").strip().lstrip("#").strip()
+        low = val.lower()
+        if len(val) < 2 or len(val) > 30:
+            continue
+        if _PURE_NUM_RE.match(low) or _HEX_COLOR_RE.match(low):
+            continue
+        if low in NO_INDEX_TAGS or low in NO_QUOTE_TAGS:
+            continue
+        if low not in seen:
+            seen.add(low)
+            out.append(val)
+            if len(out) >= max_items:
+                break
+    return out
+
+
+def parse_enrichment_json(raw_text: str) -> Optional[Dict[str, Any]]:
+    """从 Gemini 返回文本中安全解析 ai_tags / ai_keywords / ai_summary。"""
+    text = (raw_text or "").strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text)
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return None
+    try:
+        data = json.loads(text[start : end + 1])
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    ai_tags = _clean_ai_tag_list(data.get("ai_tags") or data.get("tags"), max_items=6)
+    ai_keywords = _clean_ai_tag_list(data.get("ai_keywords") or data.get("keywords"), max_items=10)
+    ai_summary = str(data.get("ai_summary") or data.get("summary") or "").strip()[:160]
+    if not ai_tags and not ai_keywords and not ai_summary:
+        return None
+    return {
+        "ai_tags": ai_tags,
+        "ai_keywords": ai_keywords,
+        "ai_summary": ai_summary,
+    }
 
 
 def _utc_now_iso() -> str:
@@ -181,6 +321,9 @@ def compute_projection_hash(doc: Dict[str, Any]) -> str:
         "folder_path": str(doc.get("folder_path") or ""),
         "folder_id": doc.get("folder_id"),
         "tags": sorted(str(t) for t in (doc.get("tags") or [])),
+        "ai_tags": sorted(str(t) for t in (doc.get("ai_tags") or [])),
+        "ai_keywords": sorted(str(t) for t in (doc.get("ai_keywords") or [])),
+        "ai_summary": str(doc.get("ai_summary") or ""),
         "headings": list(doc.get("headings") or []),
         "content": str(doc.get("content") or ""),
         "exclude_from_quote": bool(doc.get("exclude_from_quote", False)),
@@ -520,8 +663,17 @@ class NotesMeiliClient:
             "PATCH",
             f"/indexes/{self.index_name}/settings",
             {
-                "searchableAttributes": ["title", "folder_path", "tags", "headings", "content"],
-                "filterableAttributes": ["note_id", "folder_path", "tags", "exclude_from_quote"],
+                "searchableAttributes": [
+                    "title",
+                    "folder_path",
+                    "tags",
+                    "ai_tags",
+                    "ai_keywords",
+                    "ai_summary",
+                    "headings",
+                    "content",
+                ],
+                "filterableAttributes": ["note_id", "folder_path", "tags", "ai_tags", "exclude_from_quote"],
                 "sortableAttributes": ["updated_at", "created_at"],
             },
         )
@@ -619,10 +771,16 @@ class HedgeDocNotesService:
         source: Optional[HedgeDocSource] = None,
         meili: Optional[NotesMeiliClient] = None,
         public_base_url: Optional[str] = None,
+        gateway: Any = None,
+        router: Any = None,
+        enrich_model: Optional[str] = None,
+        high_value_folders: Optional[Sequence[str]] = None,
+        enrich_fn: Any = None,
     ) -> None:
         cfg = config if isinstance(config, dict) else {}
         hd_cfg = cfg.get("hedgedoc_notes", {}) if isinstance(cfg.get("hedgedoc_notes"), dict) else {}
         pc_cfg = cfg.get("pc_cli", {}) if isinstance(cfg.get("pc_cli"), dict) else {}
+        self._config = cfg
         self.db_path = str(db_path or hd_cfg.get("archive_db_path") or pc_cfg.get("archive_db_path") or DEFAULT_ARCHIVE_DB_PATH)
         self.public_base_url = str(
             public_base_url
@@ -633,6 +791,15 @@ class HedgeDocNotesService:
         self.allowed_owners: Set[str] = resolve_kb_owners(cfg)
         self.source: HedgeDocSource = source if source is not None else PostgresHedgeDocSource(config=cfg)
         self.meili: NotesMeiliClient = meili if meili is not None else NotesMeiliClient(config=cfg)
+        self.gateway = gateway
+        self.router = router
+        self.enrich_model = str(enrich_model or hd_cfg.get("enrich_model") or DEFAULT_ENRICH_MODEL).strip()
+        raw_folders = high_value_folders if high_value_folders is not None else hd_cfg.get("high_value_folders")
+        if isinstance(raw_folders, (list, tuple)) and raw_folders:
+            self.high_value_folders: Tuple[str, ...] = tuple(str(x).strip() for x in raw_folders if str(x).strip())
+        else:
+            self.high_value_folders = DEFAULT_HIGH_VALUE_FOLDERS
+        self._enrich_fn = enrich_fn
         self._schema_ready = False
         self._sync_lock = threading.RLock()
 
@@ -665,6 +832,16 @@ class HedgeDocNotesService:
                 title TEXT NOT NULL DEFAULT '',
                 folder_path TEXT NOT NULL DEFAULT '',
                 exclude_from_quote INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS kb_note_enrichment (
+                note_id INTEGER PRIMARY KEY,
+                content_hash TEXT NOT NULL,
+                ai_tags_json TEXT NOT NULL DEFAULT '[]',
+                ai_keywords_json TEXT NOT NULL DEFAULT '[]',
+                ai_summary TEXT NOT NULL DEFAULT '',
+                model_name TEXT NOT NULL DEFAULT '',
                 updated_at TEXT NOT NULL
             );
             """
@@ -761,14 +938,103 @@ class HedgeDocNotesService:
         placeholders = ",".join("?" for _ in id_list)
         with self._connect() as conn:
             conn.execute(f"DELETE FROM kb_notes_sync_state WHERE note_id IN ({placeholders})", id_list)
+            conn.execute(f"DELETE FROM kb_note_enrichment WHERE note_id IN ({placeholders})", id_list)
 
-    def _build_meili_doc(self, raw: Dict[str, Any], exclude_from_quote: bool) -> Dict[str, Any]:
+    def _get_enrichments(self, note_ids: Optional[Sequence[int]] = None) -> Dict[int, Dict[str, Any]]:
+        with self._connect() as conn:
+            if note_ids is not None:
+                id_list = [int(nid) for nid in note_ids]
+                if not id_list:
+                    return {}
+                placeholders = ",".join("?" for _ in id_list)
+                rows = conn.execute(
+                    f"SELECT note_id, content_hash, ai_tags_json, ai_keywords_json, ai_summary, model_name, updated_at FROM kb_note_enrichment WHERE note_id IN ({placeholders})",
+                    id_list,
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT note_id, content_hash, ai_tags_json, ai_keywords_json, ai_summary, model_name, updated_at FROM kb_note_enrichment"
+                ).fetchall()
+        out: Dict[int, Dict[str, Any]] = {}
+        for r in rows:
+            try:
+                ai_tags = json.loads(r["ai_tags_json"] or "[]")
+            except Exception:
+                ai_tags = []
+            try:
+                ai_keywords = json.loads(r["ai_keywords_json"] or "[]")
+            except Exception:
+                ai_keywords = []
+            out[int(r["note_id"])] = {
+                "note_id": int(r["note_id"]),
+                "content_hash": str(r["content_hash"]),
+                "ai_tags": ai_tags if isinstance(ai_tags, list) else [],
+                "ai_keywords": ai_keywords if isinstance(ai_keywords, list) else [],
+                "ai_summary": str(r["ai_summary"] or ""),
+                "model_name": str(r["model_name"] or ""),
+                "updated_at": str(r["updated_at"] or ""),
+            }
+        return out
+
+    def _save_enrichment(
+        self,
+        note_id: int,
+        content_hash: str,
+        ai_tags: List[str],
+        ai_keywords: List[str],
+        ai_summary: str,
+        model_name: str,
+    ) -> None:
+        now = _utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO kb_note_enrichment
+                    (note_id, content_hash, ai_tags_json, ai_keywords_json, ai_summary, model_name, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(note_id) DO UPDATE SET
+                    content_hash = excluded.content_hash,
+                    ai_tags_json = excluded.ai_tags_json,
+                    ai_keywords_json = excluded.ai_keywords_json,
+                    ai_summary = excluded.ai_summary,
+                    model_name = excluded.model_name,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    int(note_id),
+                    content_hash,
+                    json.dumps(ai_tags, ensure_ascii=False),
+                    json.dumps(ai_keywords, ensure_ascii=False),
+                    ai_summary,
+                    model_name,
+                    now,
+                ),
+            )
+
+    def _build_meili_doc(
+        self,
+        raw: Dict[str, Any],
+        exclude_from_quote: bool,
+        enrichment: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
         nid = int(raw["note_id"])
         alias = str(raw.get("alias") or "").strip()
         url = f"{self.public_base_url}/{alias}" if alias else ""
         content = str(raw.get("content") or "")
         title = str(raw.get("title") or "").strip() or (alias or f"Note #{nid}")
+        folder_path = str(raw.get("folder_path") or "")
         tags = sorted({str(t).strip().lower() for t in (raw.get("tags") or []) if str(t).strip()})
+
+        ai_tags: List[str] = []
+        ai_keywords: List[str] = []
+        ai_summary = ""
+        if enrichment:
+            cur_hash = compute_enrichment_content_hash(title, folder_path, content)
+            if enrichment.get("content_hash") == cur_hash:
+                ai_tags = list(enrichment.get("ai_tags") or [])
+                ai_keywords = list(enrichment.get("ai_keywords") or [])
+                ai_summary = str(enrichment.get("ai_summary") or "")
+
         return {
             "id": str(nid),
             "note_id": nid,
@@ -776,8 +1042,11 @@ class HedgeDocNotesService:
             "url": url,
             "title": title,
             "folder_id": raw.get("folder_id"),
-            "folder_path": str(raw.get("folder_path") or ""),
+            "folder_path": folder_path,
             "tags": tags,
+            "ai_tags": ai_tags,
+            "ai_keywords": ai_keywords,
+            "ai_summary": ai_summary,
             "headings": extract_markdown_headings(content),
             "content": content,
             "exclude_from_quote": bool(exclude_from_quote),
@@ -808,6 +1077,7 @@ class HedgeDocNotesService:
             active_notes = self.source.fetch_active_notes(note_ids=scoped_ids)
             rules = self.get_note_rules(note_ids=scoped_ids)
             prev_hashes = self._get_sync_state(note_ids=scoped_ids)
+            enrichments = self._get_enrichments(note_ids=scoped_ids)
 
             meili_existing_ids: Set[int] = set()
             if scoped_ids is None and hasattr(self.meili, "list_document_ids"):
@@ -837,7 +1107,11 @@ class HedgeDocNotesService:
                         to_delete.append(nid)
                     continue
 
-                doc = self._build_meili_doc(raw, exclude_from_quote=privacy["exclude_from_quote"])
+                doc = self._build_meili_doc(
+                    raw,
+                    exclude_from_quote=privacy["exclude_from_quote"],
+                    enrichment=enrichments.get(nid),
+                )
                 proj_hash = compute_projection_hash(doc)
                 if prev_hashes.get(nid) == proj_hash and (scoped_ids is not None or not meili_existing_ids or nid in meili_existing_ids):
                     skipped_unchanged += 1
@@ -1106,6 +1380,9 @@ class HedgeDocNotesService:
                 "title": str(h.get("title") or ""),
                 "folder_path": str(h.get("folder_path") or ""),
                 "tags": list(live.get("tags") or h.get("tags") or []) if live else list(h.get("tags") or []),
+                "ai_tags": list(h.get("ai_tags") or []),
+                "ai_keywords": list(h.get("ai_keywords") or []),
+                "ai_summary": str(h.get("ai_summary") or ""),
                 "headings": list(h.get("headings") or []),
                 "snippet": snippet,
                 "exclude_from_quote": bool(privacy["exclude_from_quote"]),
@@ -1132,4 +1409,234 @@ class HedgeDocNotesService:
             "total": len(verified_items),
             "purpose": norm_purpose,
             "purged_stale": purged_stale,
+        }
+
+    def _call_gemini_enrich(self, raw_note: Dict[str, Any], model_alias: str) -> Optional[Dict[str, Any]]:
+        """调用仅限 Google Gemini 的模型为单篇高价值笔记提取 ai_tags / ai_keywords / ai_summary。"""
+        if callable(self._enrich_fn):
+            res = self._enrich_fn(raw_note, model_alias)
+            if isinstance(res, dict):
+                return parse_enrichment_json(json.dumps(res, ensure_ascii=False))
+            return parse_enrichment_json(str(res or ""))
+
+        title = str(raw_note.get("title") or "").strip()
+        folder_path = str(raw_note.get("folder_path") or "").strip()
+        content = str(raw_note.get("content") or "").strip()[:6000]
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "你是个人知识库语义提炼助手。请阅读用户的私人笔记，严格输出单个 JSON 对象"
+                    "（不要输出任何解释或 Markdown 围栏），包含三个字段：\n"
+                    '1. "ai_tags": 2到5个简洁中文或技术标签数组（例如 ["架构设计","项目管理","复盘"]，不要带 # 号，不要纯数字或色值）；\n'
+                    '2. "ai_keywords": 4到10个用于全文搜索的高区分度核心关键词数组；\n'
+                    '3. "ai_summary": 1到2句凝练中文摘要（不超过120字）。'
+                ),
+            },
+            {
+                "role": "user",
+                "content": f"目录：{folder_path or '无'}\n标题：{title or '无标题'}\n正文：\n{content}",
+            },
+        ]
+
+        cfg = self._config
+        if not cfg or not isinstance(cfg.get("llm"), dict):
+            try:
+                from lite_agent.core.config_loader import load_config
+
+                cfg = load_config() or cfg
+            except Exception:
+                pass
+
+        router = self.router
+        gateway = self.gateway
+        if router is None:
+            from lite_agent.core.model_router import ModelRouter
+
+            router = ModelRouter(cfg)
+            self.router = router
+        if gateway is None:
+            from lite_agent.core.llm_gateway import LLMGateway
+
+            gateway = LLMGateway(router=router)
+            self.gateway = gateway
+
+        invoker = None
+        provider = ""
+        if hasattr(router, "get_invoker"):
+            try:
+                invoker = router.get_invoker(model_alias, timeout=60.0)
+            except TypeError:
+                invoker = router.get_invoker(model_alias)
+        if hasattr(router, "get_driver"):
+            provider = router.get_driver(model_alias) or ""
+        elif invoker is not None and hasattr(invoker, "provider"):
+            provider = getattr(invoker, "provider", "") or ""
+
+        invoke_kwargs: Dict[str, Any] = {
+            "model": model_alias,
+            "role": "kb_note_enrich",
+        }
+        if invoker is not None:
+            invoke_kwargs["invoker"] = invoker
+        if provider:
+            invoke_kwargs["provider"] = provider
+
+        res = gateway.invoke_sync(messages, **invoke_kwargs)
+        raw_reply = str(res.get("content") or "") if isinstance(res, dict) else str(res or "")
+        return parse_enrichment_json(raw_reply)
+
+    def enrich_high_value_notes(
+        self,
+        note_ids: Optional[Sequence[int]] = None,
+        batch_limit: int = 20,
+        dry_run: bool = False,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """
+        使用 Google Gemini 对高价值目录的未缓存笔记异步提炼 ai_tags / ai_keywords / ai_summary：
+        - 强制预检 `note.is_locked`；
+        - 强制仅允许 Google Gemini 模型（拒绝国内模型，Fail-Closed）；
+        - 仅处理高价值目录白名单，严格跳过已锁定 / `不索引` / `exclude_from_index` 笔记；
+        - 调用 Gemini 前逐篇二次回源确认未刚被上锁或排除；
+        - 按 (note_id, content_hash) 缓存，避免重复消耗 Token；完成后自动增量同步 Meilisearch。
+        """
+        ok_pre, pre_detail = self.source.preflight_check()
+        if not ok_pre:
+            return False, {"preflight_ok": False, "error": pre_detail}
+
+        cfg = self._config
+        if not cfg or not isinstance(cfg.get("llm"), dict):
+            try:
+                from lite_agent.core.config_loader import load_config
+
+                cfg = load_config() or cfg
+            except Exception:
+                pass
+
+        ok_model, resolved_model, model_detail = validate_gemini_only_model(self.enrich_model, cfg)
+        if not ok_model:
+            return False, {"preflight_ok": True, "error": model_detail, "model": resolved_model}
+
+        scoped_ids = [int(nid) for nid in note_ids] if note_ids is not None else None
+        active_notes = self.source.fetch_active_notes(note_ids=scoped_ids)
+        rules = self.get_note_rules(note_ids=scoped_ids)
+        cached = self._get_enrichments(note_ids=scoped_ids)
+
+        candidates: List[Tuple[Dict[str, Any], str]] = []
+        skipped_non_high_value = 0
+        skipped_excluded = 0
+        skipped_cached = 0
+        skipped_too_short = 0
+        purge_enrichment_ids: List[int] = []
+
+        for raw in active_notes:
+            nid = int(raw["note_id"])
+            folder_path = str(raw.get("folder_path") or "")
+            if not is_high_value_folder(folder_path, self.high_value_folders):
+                skipped_non_high_value += 1
+                continue
+
+            status = {
+                "exists": True,
+                "is_locked": bool(raw.get("is_locked", False)),
+                "tags": raw.get("tags") or [],
+            }
+            privacy = evaluate_note_privacy(status, rules.get(nid))
+            if privacy["exclude_from_index"]:
+                skipped_excluded += 1
+                if nid in cached:
+                    purge_enrichment_ids.append(nid)
+                continue
+
+            title = str(raw.get("title") or "").strip()
+            content = str(raw.get("content") or "").strip()
+            if len(content) < 20 and len(title) < 4:
+                skipped_too_short += 1
+                continue
+
+            content_hash = compute_enrichment_content_hash(title, folder_path, content)
+            if cached.get(nid, {}).get("content_hash") == content_hash:
+                skipped_cached += 1
+                continue
+
+            candidates.append((raw, content_hash))
+
+        if purge_enrichment_ids and not dry_run:
+            with self._connect() as conn:
+                placeholders = ",".join("?" for _ in purge_enrichment_ids)
+                conn.execute(
+                    f"DELETE FROM kb_note_enrichment WHERE note_id IN ({placeholders})",
+                    purge_enrichment_ids,
+                )
+
+        safe_limit = max(1, min(int(batch_limit or 20), 100))
+        selected = candidates[:safe_limit]
+        if dry_run:
+            return True, {
+                "preflight_ok": True,
+                "dry_run": True,
+                "model": resolved_model,
+                "eligible_pending": len(candidates),
+                "would_process": len(selected),
+                "skipped_non_high_value": skipped_non_high_value,
+                "skipped_excluded": skipped_excluded,
+                "skipped_cached": skipped_cached,
+                "skipped_too_short": skipped_too_short,
+            }
+
+        enriched_ids: List[int] = []
+        failed_ids: List[int] = []
+        for raw, content_hash in selected:
+            nid = int(raw["note_id"])
+            # 发送给 Gemini 前逐篇二次回源复核：绝不发送刚被上锁或刚被排除的笔记
+            try:
+                live_map = self.source.fetch_live_statuses([nid])
+            except Exception as e:
+                logger.warning(f"Gemini 提炼前复核笔记 #{nid} 失败，跳过: {e}")
+                failed_ids.append(nid)
+                continue
+            live_rule = self.get_note_rules([nid]).get(nid)
+            live_privacy = evaluate_note_privacy(live_map.get(nid), live_rule)
+            if live_privacy["exclude_from_index"]:
+                skipped_excluded += 1
+                continue
+
+            try:
+                parsed = self._call_gemini_enrich(raw, self.enrich_model)
+            except Exception as e:
+                logger.warning(f"Gemini 提炼笔记 #{nid} 失败: {e}")
+                failed_ids.append(nid)
+                continue
+
+            if not parsed:
+                failed_ids.append(nid)
+                continue
+
+            self._save_enrichment(
+                note_id=nid,
+                content_hash=content_hash,
+                ai_tags=parsed["ai_tags"],
+                ai_keywords=parsed["ai_keywords"],
+                ai_summary=parsed["ai_summary"],
+                model_name=resolved_model,
+            )
+            enriched_ids.append(nid)
+
+        sync_res: Dict[str, Any] = {}
+        if enriched_ids and self.meili.is_configured():
+            ok_s, sync_res = self.sync_notes(note_ids=enriched_ids)
+            sync_res = {"ok": ok_s, **sync_res}
+
+        return True, {
+            "preflight_ok": True,
+            "model": resolved_model,
+            "eligible_pending": len(candidates),
+            "enriched": len(enriched_ids),
+            "failed": len(failed_ids),
+            "remaining_pending": max(0, len(candidates) - len(enriched_ids)),
+            "skipped_non_high_value": skipped_non_high_value,
+            "skipped_excluded": skipped_excluded,
+            "skipped_cached": skipped_cached,
+            "skipped_too_short": skipped_too_short,
+            "sync": sync_res,
         }
