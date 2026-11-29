@@ -30,7 +30,7 @@ import {
   subscribeBotOnWs,
   updateBot,
   updateNoteRules,
-} from './store.js?v=19';
+} from './store.js?v=20';
 
 function escapeHtml(raw) {
   return String(raw || '')

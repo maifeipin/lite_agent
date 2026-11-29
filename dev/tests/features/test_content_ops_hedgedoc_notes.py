@@ -301,7 +301,7 @@ def test_kb_notes_routes_enforce_owner_only_auth(tmp_path):
         ("GET", "/api/v1/kb/notes?q=test", None),
         ("GET", "/api/v1/kb/notes/preflight", None),
         ("POST", "/api/v1/kb/notes/sync", {}),
-        ("PUT", "/api/v1/kb/notes/10/rules", {"exclude_from_quote": True}),
+        ("POST", "/api/v1/kb/notes/10/rules", {"exclude_from_quote": True}),
     ]:
         h = _DummyHandler(method=method, body=body, user_session={"username": "other_user"})
         parsed = urlparse(url)

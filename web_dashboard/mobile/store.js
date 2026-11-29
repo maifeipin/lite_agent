@@ -609,7 +609,7 @@ export async function searchNotes({ q = '', limit = 20, purpose = 'search' } = {
 
 export async function updateNoteRules(noteId, patch) {
   return apiFetch(`/notes/${encodeURIComponent(String(noteId))}/rules`, {
-    method: 'PUT',
+    method: 'POST',
     body: JSON.stringify(patch || {}),
   }, false, _credentialEpoch, KB_API_BASE);
 }
