@@ -217,7 +217,7 @@ def test_three_tier_privacy_and_live_recheck_before_delivery(tmp_path):
     assert stats["upserted"] == 2
     assert stats["excluded_count"] == 2
     assert sorted(meili.docs.keys()) == ["1", "2"]
-    assert meili.docs["1"]["url"] == "https://md.maifeipin.com/arch-1"
+    assert meili.docs["1"]["url"] == "https://md.maifeipin.com/n/arch-1"
     assert meili.docs["1"]["headings"] == ["架构设计", "缓存策略"]
     assert meili.docs["2"]["exclude_from_quote"] is True
 

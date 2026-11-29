@@ -1116,7 +1116,7 @@ class HedgeDocNotesService:
     ) -> Dict[str, Any]:
         nid = int(raw["note_id"])
         alias = str(raw.get("alias") or "").strip()
-        url = f"{self.public_base_url}/{alias}" if alias else ""
+        url = f"{self.public_base_url}/n/{alias}" if alias else ""
         content = str(raw.get("content") or "")
         title = str(raw.get("title") or "").strip() or (alias or f"Note #{nid}")
         folder_path = str(raw.get("folder_path") or "")
