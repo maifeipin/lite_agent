@@ -648,3 +648,92 @@ def test_gemini_enrichment_discards_response_if_note_locked_during_inflight_call
     assert ok is True
     assert res["enriched"] == 0
     assert svc._get_enrichments([601]) == {}
+
+
+def test_sdk_overridden_or_unreadable_outbound_url_is_rejected_with_zero_calls(tmp_path):
+    """配置合规但 google-genai SDK 实际出站地址被覆盖或无法读取时，必须拒绝且发送次数为 0。"""
+    from types import SimpleNamespace
+
+    cfg = {
+        "llm": {
+            "schema_version": 2,
+            "endpoints": {
+                "google-official": {
+                    "provider": "gemini_native",
+                    "protocol": "gemini_generate_content",
+                    "base_url": "",
+                    "credential_ref": "GEMINI_API_KEY",
+                }
+            },
+            "models": {
+                "gemini-flash": {"model": "gemini-2.5-flash", "endpoint_ref": "google-official"}
+            },
+        }
+    }
+
+    source = FakeHedgeDocSource()
+    source.notes[701] = {
+        "note_id": 701,
+        "is_locked": False,
+        "folder_id": 1,
+        "folder_path": "工作",
+        "alias": "sdk-701",
+        "title": "SDK 出站覆盖测试",
+        "content": "即使配置合规，SDK 实际地址被覆写到第三方中转也必须拦截。",
+        "tags": [],
+        "created_at": "2026-11-01T00:00:00",
+        "updated_at": "2026-11-28T00:00:00",
+    }
+
+    # Case 1: google-genai internal _api_client._http_options.base_url overridden to third-party relay
+    overridden_invoker = SimpleNamespace(
+        provider="gemini_native",
+        client=SimpleNamespace(
+            _api_client=SimpleNamespace(
+                _http_options=SimpleNamespace(base_url="https://relay.example.com")
+            )
+        ),
+    )
+    ok_ov, _, err_ov = validate_gemini_only_model("gemini-flash", cfg, invoker=overridden_invoker)
+    assert ok_ov is False and "安全策略拒绝" in err_ov
+
+    # Case 2: SDK client does not expose any readable outbound URL -> Fail-Closed reject
+    opaque_invoker = SimpleNamespace(provider="gemini_native", client=SimpleNamespace())
+    ok_op, _, err_op = validate_gemini_only_model("gemini-flash", cfg, invoker=opaque_invoker)
+    assert ok_op is False and "无法确认" in err_op
+
+    # Case 3: End-to-end call through HedgeDocNotesService._call_gemini_enrich -> 0 gateway invocations
+    gateway_calls = []
+
+    class FakeGateway:
+        def invoke_sync(self, *args, **kwargs):
+            gateway_calls.append((args, kwargs))
+            return {"content": '{"ai_tags":["不应调用"],"ai_keywords":["x"],"ai_summary":"x"}'}
+
+    class FakeRouter:
+        def __init__(self, inv):
+            from lite_agent.core.model_endpoint import normalize_llm_config
+            self.endpoints, self.models, _ = normalize_llm_config(cfg["llm"])
+            self._inv = inv
+
+        def get_invoker(self, _alias, timeout=60.0):
+            return self._inv
+
+        def get_driver(self, _alias):
+            return "gemini_native"
+
+    for bad_inv in (overridden_invoker, opaque_invoker):
+        svc = HedgeDocNotesService(
+            db_path=str(tmp_path / "archive.db"),
+            config=cfg,
+            source=source,
+            meili=FakeNotesMeili(),
+            gateway=FakeGateway(),
+            router=FakeRouter(bad_inv),
+            enrich_model="gemini-flash",
+        )
+        ok, res = svc.enrich_high_value_notes(batch_limit=5)
+        assert ok is True
+        assert res["enriched"] == 0
+        assert res["failed"] == 1
+        assert gateway_calls == []

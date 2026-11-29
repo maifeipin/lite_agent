@@ -123,6 +123,33 @@ def _is_allowed_google_https_url(url: str) -> bool:
     return host in ALLOWED_GOOGLE_GEMINI_HOSTS or host.endswith(".googleapis.com")
 
 
+def _extract_invoker_outbound_url(invoker: Any) -> str:
+    """
+    从实际 Invoker 及其底层 SDK 客户端提取真实出站 base_url（兼容 OpenAI SDK 与 google-genai SDK）。
+    无法读取到明确 URL 时返回空字符串，交由调用方 Fail-Closed 拒绝。
+    """
+    if invoker is None:
+        return ""
+    candidates: List[Any] = [getattr(invoker, "base_url", None)]
+    client = getattr(invoker, "client", None)
+    if client is not None:
+        candidates.append(getattr(client, "base_url", None))
+        api_client = getattr(client, "_api_client", None)
+        if api_client is not None:
+            candidates.append(getattr(api_client, "base_url", None))
+            http_opts = getattr(api_client, "_http_options", None)
+            if isinstance(http_opts, dict):
+                candidates.append(http_opts.get("base_url"))
+            elif http_opts is not None:
+                candidates.append(getattr(http_opts, "base_url", None))
+    for cand in candidates:
+        if cand is not None:
+            s = str(cand).strip()
+            if s:
+                return s
+    return ""
+
+
 def validate_gemini_only_model(
     model_alias: str,
     config: Optional[Dict[str, Any]] = None,
@@ -192,13 +219,14 @@ def validate_gemini_only_model(
         if not _is_allowed_google_https_url(base_url):
             return False, resolved_model, f"安全策略拒绝：非 Google 官方 HTTPS 端点 ({base_url or 'empty'})"
 
-    # 若提供了实际 invoker，额外校验底层 client 的真实出站 base_url
+    # 若提供了实际 invoker，必须能明确读出底层 SDK 的真实出站 URL 并通过 Google HTTPS 白名单；
+    # 无法确认真实地址时一律 Fail-Closed 拒绝，防止环境变量/SDK 默认地址被覆盖到第三方中转。
     if invoker is not None:
-        client = getattr(invoker, "client", None)
-        client_base = getattr(client, "base_url", None) if client is not None else None
-        if client_base is not None and str(client_base).strip():
-            if not _is_allowed_google_https_url(str(client_base)):
-                return False, resolved_model, f"安全策略拒绝：Invoker 实际出站地址非 Google 官方 HTTPS ({client_base})"
+        actual_url = _extract_invoker_outbound_url(invoker)
+        if not actual_url:
+            return False, resolved_model, "安全策略拒绝：无法确认 SDK Invoker 的真实出站地址"
+        if not _is_allowed_google_https_url(actual_url):
+            return False, resolved_model, f"安全策略拒绝：Invoker 实际出站地址非 Google 官方 HTTPS ({actual_url})"
 
     return True, resolved_model, "ok"
 
