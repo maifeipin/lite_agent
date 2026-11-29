@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Protocol, Sequence, Set, Tuple
 from urllib import error as urlerror
 from urllib import request as urlrequest
+from urllib.parse import urlparse
 
 logger = logging.getLogger("features.content_ops.hedgedoc_notes")
 
@@ -52,6 +53,7 @@ DEFAULT_HIGH_VALUE_FOLDERS: Tuple[str, ...] = (
     "人工智能",
 )
 DEFAULT_ENRICH_MODEL = "gemini-flash"
+ALLOWED_GOOGLE_GEMINI_HOSTS = frozenset({"generativelanguage.googleapis.com"})
 FORBIDDEN_DOMESTIC_PROVIDERS: Tuple[str, ...] = (
     "deepseek",
     "qwen",
@@ -102,34 +104,101 @@ def compute_enrichment_content_hash(title: str, folder_path: str, content: str) 
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _is_allowed_google_https_url(url: str) -> bool:
+    """严格校验出站 URL 必须是 HTTPS 且主机属于官方 Google API 域名白名单。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username or parsed.password:
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        return False
+    return host in ALLOWED_GOOGLE_GEMINI_HOSTS or host.endswith(".googleapis.com")
+
+
 def validate_gemini_only_model(
     model_alias: str,
     config: Optional[Dict[str, Any]] = None,
+    router: Any = None,
+    invoker: Any = None,
 ) -> Tuple[bool, str, str]:
     """
-    严格校验私有笔记提炼模型仅允许 Google Gemini，拒绝一切国内大模型（Fail-Closed）。
+    严格基于归一化端点绑定与实际 Invoker 校验私有笔记提炼模型（Fail-Closed）：
+    - 拒绝未知模型别名、缺失端点绑定、非 HTTPS 或非 Google 官方主机（即使别名叫 gemini-*）；
+    - 若传入实际即将使用的 invoker，同时校验 invoker 底层客户端的真实 base_url 与协议；
+    - 仅允许 Google 官方 Gemini 端点（`generativelanguage.googleapis.com` / `*.googleapis.com`）。
     返回 (ok, resolved_model_name, detail)。
     """
     alias = str(model_alias or "").strip()
     if not alias:
         return False, "", "未指定提炼模型别名"
 
-    cfg = config if isinstance(config, dict) else {}
-    llm_cfg = cfg.get("llm", {}) if isinstance(cfg.get("llm"), dict) else {}
-    models_cfg = llm_cfg.get("models", {}) if isinstance(llm_cfg.get("models"), dict) else {}
-    entry = models_cfg.get(alias) if isinstance(models_cfg.get(alias), dict) else {}
+    from lite_agent.core.model_config import is_gemini_driver
+    from lite_agent.core.model_endpoint import PROTOCOL_GEMINI, normalize_llm_config
 
-    resolved_model = str(entry.get("model") or alias).strip()
-    provider = str(entry.get("provider") or "").strip()
-    base_url = str(entry.get("base_url") or entry.get("api_base") or "").strip()
+    endpoints: Dict[str, Any] = {}
+    models: Dict[str, Any] = {}
+    if router is not None and isinstance(getattr(router, "endpoints", None), dict) and isinstance(getattr(router, "models", None), dict):
+        endpoints = router.endpoints
+        models = router.models
+    else:
+        cfg = config if isinstance(config, dict) else {}
+        llm_cfg = cfg.get("llm", {}) if isinstance(cfg.get("llm"), dict) else {}
+        if llm_cfg:
+            endpoints, models, _ = normalize_llm_config(llm_cfg)
+
+    m_def = models.get(alias)
+    if m_def is None:
+        return False, "", f"安全策略拒绝：未在归一化模型目录中找到别名 '{alias}'"
+
+    ep = endpoints.get(getattr(m_def, "endpoint_ref", ""))
+    if ep is None:
+        return False, "", f"安全策略拒绝：模型 '{alias}' 未绑定有效端点"
+
+    resolved_model = str(
+        getattr(m_def, "api_model", None)
+        or getattr(m_def, "model", None)
+        or getattr(m_def, "id", None)
+        or alias
+    ).strip()
+    provider = str(getattr(ep, "provider", "") or "").strip()
+    protocol = str(getattr(ep, "protocol", "") or "").strip()
+    base_url = str(getattr(ep, "base_url", "") or "").strip()
 
     inspect_blob = " ".join([alias, resolved_model, provider, base_url]).lower()
     for bad in FORBIDDEN_DOMESTIC_PROVIDERS:
         if bad in inspect_blob:
             return False, resolved_model, f"安全策略拒绝：私有笔记提炼禁止使用国内模型/渠道 ({bad})"
 
-    if "gemini" not in (alias.lower() + " " + resolved_model.lower()):
-        return False, resolved_model, f"安全策略拒绝：私有笔记提炼仅允许 Google Gemini 模型，当前为 '{resolved_model}'"
+    if "gemini" not in resolved_model.lower():
+        return False, resolved_model, f"安全策略拒绝：实际模型 '{resolved_model}' 非 Google Gemini"
+
+    # 严格主机白名单校验（与 ModelRouter._init_clients 路由分支完全对齐）：
+    # - gemini_generate_content 或 is_gemini_driver(provider) 走 google-genai 官方 SDK，
+    #   空 base_url 默认直连 generativelanguage.googleapis.com；若显式配置 base_url 则必须为官方 Google HTTPS 主机；
+    # - 其他协议（如 openai_chat_completions）必须显式配置官方 Google HTTPS base_url。
+    uses_native_gemini_sdk = (protocol == PROTOCOL_GEMINI) or is_gemini_driver(provider)
+    if uses_native_gemini_sdk:
+        if base_url and not _is_allowed_google_https_url(base_url):
+            return False, resolved_model, f"安全策略拒绝：端点主机不在 Google 官方白名单内 ({base_url})"
+    else:
+        if not _is_allowed_google_https_url(base_url):
+            return False, resolved_model, f"安全策略拒绝：非 Google 官方 HTTPS 端点 ({base_url or 'empty'})"
+
+    # 若提供了实际 invoker，额外校验底层 client 的真实出站 base_url
+    if invoker is not None:
+        client = getattr(invoker, "client", None)
+        client_base = getattr(client, "base_url", None) if client is not None else None
+        if client_base is not None and str(client_base).strip():
+            if not _is_allowed_google_https_url(str(client_base)):
+                return False, resolved_model, f"安全策略拒绝：Invoker 实际出站地址非 Google 官方 HTTPS ({client_base})"
 
     return True, resolved_model, "ok"
 
@@ -1468,17 +1537,25 @@ class HedgeDocNotesService:
                 invoker = router.get_invoker(model_alias, timeout=60.0)
             except TypeError:
                 invoker = router.get_invoker(model_alias)
+        if invoker is None:
+            raise RuntimeError(f"安全策略拒绝：无法为模型 '{model_alias}' 解析有效 Invoker")
+
+        ok_inv, _resolved, inv_detail = validate_gemini_only_model(
+            model_alias, cfg, router=router, invoker=invoker
+        )
+        if not ok_inv:
+            raise RuntimeError(inv_detail)
+
         if hasattr(router, "get_driver"):
             provider = router.get_driver(model_alias) or ""
-        elif invoker is not None and hasattr(invoker, "provider"):
+        elif hasattr(invoker, "provider"):
             provider = getattr(invoker, "provider", "") or ""
 
         invoke_kwargs: Dict[str, Any] = {
             "model": model_alias,
             "role": "kb_note_enrich",
+            "invoker": invoker,
         }
-        if invoker is not None:
-            invoke_kwargs["invoker"] = invoker
         if provider:
             invoke_kwargs["provider"] = provider
 
@@ -1513,7 +1590,9 @@ class HedgeDocNotesService:
             except Exception:
                 pass
 
-        ok_model, resolved_model, model_detail = validate_gemini_only_model(self.enrich_model, cfg)
+        ok_model, resolved_model, model_detail = validate_gemini_only_model(
+            self.enrich_model, cfg, router=self.router
+        )
         if not ok_model:
             return False, {"preflight_ok": True, "error": model_detail, "model": resolved_model}
 
@@ -1612,14 +1691,46 @@ class HedgeDocNotesService:
                 failed_ids.append(nid)
                 continue
 
-            self._save_enrichment(
-                note_id=nid,
-                content_hash=content_hash,
-                ai_tags=parsed["ai_tags"],
-                ai_keywords=parsed["ai_keywords"],
-                ai_summary=parsed["ai_summary"],
-                model_name=resolved_model,
-            )
+            # 保存摘要前在锁内再次核对实时隐私状态与内容版本，丢弃等待期间被上锁/排除/修改的失效结果
+            with self._sync_lock:
+                try:
+                    post_rows = self.source.fetch_active_notes(note_ids=[nid])
+                except Exception as e:
+                    logger.warning(f"Gemini 提炼写回前复核笔记 #{nid} 失败，丢弃结果: {e}")
+                    failed_ids.append(nid)
+                    continue
+                if not post_rows:
+                    skipped_excluded += 1
+                    continue
+                post_raw = post_rows[0]
+                post_status = {
+                    "exists": True,
+                    "is_locked": bool(post_raw.get("is_locked", False)),
+                    "tags": post_raw.get("tags") or [],
+                }
+                post_rule = self.get_note_rules([nid]).get(nid)
+                post_privacy = evaluate_note_privacy(post_status, post_rule)
+                if post_privacy["exclude_from_index"]:
+                    skipped_excluded += 1
+                    continue
+                post_hash = compute_enrichment_content_hash(
+                    str(post_raw.get("title") or "").strip(),
+                    str(post_raw.get("folder_path") or ""),
+                    str(post_raw.get("content") or "").strip(),
+                )
+                if post_hash != content_hash:
+                    # 等待模型期间笔记内容已被修改，丢弃旧版本提炼结果
+                    failed_ids.append(nid)
+                    continue
+
+                self._save_enrichment(
+                    note_id=nid,
+                    content_hash=content_hash,
+                    ai_tags=parsed["ai_tags"],
+                    ai_keywords=parsed["ai_keywords"],
+                    ai_summary=parsed["ai_summary"],
+                    model_name=resolved_model,
+                )
             enriched_ids.append(nid)
 
         sync_res: Dict[str, Any] = {}

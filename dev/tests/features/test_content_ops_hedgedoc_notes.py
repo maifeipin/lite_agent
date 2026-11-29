@@ -431,24 +431,90 @@ def test_pre_write_recheck_blocks_sync_from_reindexing_newly_locked_note(tmp_pat
     assert "301" not in meili.docs
 
 
-def test_validate_gemini_only_model_rejects_domestic_models():
+def test_validate_gemini_only_model_rejects_domestic_and_non_google_relay_endpoints(tmp_path):
     cfg = {
         "llm": {
+            "schema_version": 2,
+            "endpoints": {
+                "google-official": {
+                    "provider": "gemini_native",
+                    "protocol": "gemini_generate_content",
+                    "base_url": "",
+                    "credential_ref": "GEMINI_API_KEY",
+                },
+                "google-openai-compat": {
+                    "provider": "openai",
+                    "protocol": "openai_chat_completions",
+                    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                    "credential_ref": "GEMINI_API_KEY",
+                },
+                "third-party-relay": {
+                    "provider": "openai",
+                    "protocol": "openai_chat_completions",
+                    "base_url": "https://relay.example.com/v1",
+                    "credential_ref": "RELAY_API_KEY",
+                },
+                "insecure-http": {
+                    "provider": "openai",
+                    "protocol": "openai_chat_completions",
+                    "base_url": "http://generativelanguage.googleapis.com/v1beta/openai",
+                    "credential_ref": "GEMINI_API_KEY",
+                },
+                "domestic-ark": {
+                    "provider": "ark",
+                    "protocol": "openai_chat_completions",
+                    "base_url": "https://ark.cn-beijing.volces.com/api/v3",
+                    "credential_ref": "ARK_API_KEY",
+                },
+            },
             "models": {
-                "gemini-flash": {"model": "gemini-2.5-flash", "base_url": "https://generativelanguage.googleapis.com"},
-                "deepseek-chat": {"model": "deepseek-chat", "base_url": "https://api.deepseek.com"},
-                "doubao-pro": {"model": "doubao-pro", "base_url": "https://ark.cn-beijing.volces.com"},
-                "sneaky-gemini": {"model": "gemini-2.5-flash", "base_url": "https://api.siliconflow.cn/v1"},
-            }
+                "gemini-flash": {"model": "gemini-2.5-flash", "endpoint_ref": "google-official"},
+                "gemini-compat": {"model": "gemini-2.5-flash", "endpoint_ref": "google-openai-compat"},
+                "gemini-relay": {"model": "gemini-2.5-flash", "endpoint_ref": "third-party-relay"},
+                "gemini-http": {"model": "gemini-2.5-flash", "endpoint_ref": "insecure-http"},
+                "doubao-pro": {"model": "doubao-pro", "endpoint_ref": "domestic-ark"},
+            },
         }
     }
     ok1, m1, _ = validate_gemini_only_model("gemini-flash", cfg)
     assert ok1 is True and m1 == "gemini-2.5-flash"
 
-    for bad_alias in ("deepseek-chat", "doubao-pro", "sneaky-gemini", "qwen-max"):
+    ok2, m2, _ = validate_gemini_only_model("gemini-compat", cfg)
+    assert ok2 is True and m2 == "gemini-2.5-flash"
+
+    # gemini-* 别名绑定非 Google 中转、HTTP、国内渠道或未知别名必须全部拒绝
+    for bad_alias in ("gemini-relay", "gemini-http", "doubao-pro", "unknown-gemini"):
         ok_bad, _, err = validate_gemini_only_model(bad_alias, cfg)
-        assert ok_bad is False
+        assert ok_bad is False, f"expected reject for {bad_alias}"
         assert "安全策略拒绝" in err
+
+    # 验证 enrich_high_value_notes 使用 gemini-relay 时直接拒绝且调用次数为 0
+    source = FakeHedgeDocSource()
+    source.notes[501] = {
+        "note_id": 501,
+        "is_locked": False,
+        "folder_id": 1,
+        "folder_path": "工作",
+        "alias": "relay-501",
+        "title": "敏感工作笔记",
+        "content": "绝不能发送到第三方中转端点的私有内容。",
+        "tags": [],
+        "created_at": "2026-11-01T00:00:00",
+        "updated_at": "2026-11-28T00:00:00",
+    }
+    calls = []
+    svc = HedgeDocNotesService(
+        db_path=str(tmp_path / "archive.db"),
+        config=cfg,
+        source=source,
+        meili=FakeNotesMeili(),
+        enrich_model="gemini-relay",
+        enrich_fn=lambda note, alias: calls.append((note["note_id"], alias)),
+    )
+    ok_e, res_e = svc.enrich_high_value_notes(batch_limit=5)
+    assert ok_e is False
+    assert "安全策略拒绝" in res_e["error"]
+    assert calls == []
 
 
 def test_gemini_enrichment_high_value_only_skips_locked_and_caches(tmp_path):
@@ -504,7 +570,16 @@ def test_gemini_enrichment_high_value_only_skips_locked_and_caches(tmp_path):
 
     svc = HedgeDocNotesService(
         db_path=str(tmp_path / "archive.db"),
-        config={"llm": {"models": {"gemini-flash": {"model": "gemini-2.5-flash"}}}},
+        config={
+            "llm": {
+                "models": {
+                    "gemini-flash": {
+                        "driver": "gemini_native",
+                        "model": "gemini-2.5-flash",
+                    }
+                }
+            }
+        },
         source=source,
         meili=meili,
         enrich_model="gemini-flash",
@@ -517,7 +592,6 @@ def test_gemini_enrichment_high_value_only_skips_locked_and_caches(tmp_path):
     assert res["enriched"] == 1
     assert res["skipped_excluded"] == 1
     assert res["skipped_non_high_value"] == 1
-    # Clean tags filtered out hex color & bare number, and synced to Meilisearch
     assert meili.docs["401"]["ai_tags"] == ["分布式架构", "2PC"]
     assert "两阶段提交" in meili.docs["401"]["ai_keywords"]
     assert meili.docs["401"]["ai_summary"].startswith("总结了")
@@ -528,3 +602,49 @@ def test_gemini_enrichment_high_value_only_skips_locked_and_caches(tmp_path):
     assert called_ids == [401]
     assert res2["enriched"] == 0
     assert res2["skipped_cached"] == 1
+
+
+def test_gemini_enrichment_discards_response_if_note_locked_during_inflight_call(tmp_path):
+    """等待 Gemini 响应期间笔记被上锁或排除时，必须丢弃失效响应、不写入 kb_note_enrichment。"""
+    source = FakeHedgeDocSource()
+    source.notes[601] = {
+        "note_id": 601,
+        "is_locked": False,
+        "folder_id": 1,
+        "folder_path": "工作",
+        "alias": "inflight-601",
+        "title": "中途上锁测试",
+        "content": "正在提炼过程中用户对这篇笔记点了上锁。",
+        "tags": [],
+        "created_at": "2026-11-01T00:00:00",
+        "updated_at": "2026-11-28T00:00:00",
+    }
+
+    def fake_gemini_with_midflight_lock(raw_note: Dict[str, Any], _alias: str) -> Dict[str, Any]:
+        # 模拟等待 Gemini 返回期间，笔记在源库被上锁
+        source.notes[601]["is_locked"] = True
+        return {
+            "ai_tags": ["不应落库"],
+            "ai_keywords": ["不应落库"],
+            "ai_summary": "这条摘要绝不能写入 kb_note_enrichment。",
+        }
+
+    svc = HedgeDocNotesService(
+        db_path=str(tmp_path / "archive.db"),
+        config={
+            "llm": {
+                "models": {
+                    "gemini-flash": {"driver": "gemini_native", "model": "gemini-2.5-flash"}
+                }
+            }
+        },
+        source=source,
+        meili=FakeNotesMeili(),
+        enrich_model="gemini-flash",
+        enrich_fn=fake_gemini_with_midflight_lock,
+    )
+
+    ok, res = svc.enrich_high_value_notes(batch_limit=5)
+    assert ok is True
+    assert res["enriched"] == 0
+    assert svc._get_enrichments([601]) == {}
