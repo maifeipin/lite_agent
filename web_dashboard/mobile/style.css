@@ -1275,3 +1275,25 @@ html, body, #app {
   }
 }
 
+
+.job-observation-card {
+  border: 1px solid var(--border, #c4c8d0);
+  border-radius: 10px;
+  padding: 0.75rem;
+  margin: 0.5rem 0;
+  overflow-wrap: anywhere;
+}
+.job-observation-card header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.35rem 1rem;
+}
+.job-observation-card dl {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.2rem 0.75rem;
+}
+.job-observation-card dd { margin: 0; font-variant-numeric: tabular-nums; }
+.job-observation-card p, .job-observation-card ul { margin: 0.45rem 0; }
+.job-observation-report { font-size: 0.85em; }

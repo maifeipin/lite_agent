@@ -403,9 +403,31 @@ export function mergeEvents(botId, newEvents, { advanceHistoryCursor = false } =
   }
   const existing = store.eventsByBot[botId];
   const seen = new Set(existing.map((e) => e.seq_id));
+  const jobByJobId = new Map();
+  for (const e of existing) {
+    if (e.event_type === 'job_update' && e.payload && e.payload.job_id) {
+      jobByJobId.set(e.payload.job_id, e);
+    }
+  }
   let maxBatchSeq = store.historySyncSeqByBot[botId] || 0;
   for (const ev of newEvents) {
-    if (!seen.has(ev.seq_id)) {
+    if (ev.event_type === 'job_update' && ev.payload && ev.payload.job_id) {
+      const cur = jobByJobId.get(ev.payload.job_id);
+      if (!cur) {
+        const entry = { ...ev, anchor_seq_id: ev.anchor_seq_id || ev.seq_id };
+        existing.push(entry);
+        seen.add(ev.seq_id);
+        jobByJobId.set(ev.payload.job_id, entry);
+      } else {
+        cur.anchor_seq_id = Math.min(cur.anchor_seq_id || cur.seq_id, ev.anchor_seq_id || ev.seq_id);
+        if ((ev.payload.revision || 0) > (cur.payload.revision || 0)) {
+          cur.seq_id = ev.seq_id;
+          cur.payload = ev.payload;
+          cur.created_at = ev.created_at;
+        }
+        seen.add(ev.seq_id);
+      }
+    } else if (!seen.has(ev.seq_id)) {
       existing.push(ev);
       seen.add(ev.seq_id);
     }
@@ -413,13 +435,23 @@ export function mergeEvents(botId, newEvents, { advanceHistoryCursor = false } =
       maxBatchSeq = ev.seq_id;
     }
   }
-  existing.sort((a, b) => a.seq_id - b.seq_id);
+  existing.sort((a, b) => (a.anchor_seq_id || a.seq_id) - (b.anchor_seq_id || b.seq_id));
   if (advanceHistoryCursor) {
     store.historySyncSeqByBot[botId] = maxBatchSeq;
   }
 }
 
-export async function fetchEventsIncremental(botId) {
+const eventSyncs = new Map();
+
+export function fetchEventsIncremental(botId) {
+  const key = `${_credentialEpoch}:${botId}`;
+  if (eventSyncs.has(key)) return eventSyncs.get(key);
+  const pending = syncEventsIncrementally(botId).finally(() => eventSyncs.delete(key));
+  eventSyncs.set(key, pending);
+  return pending;
+}
+
+async function syncEventsIncrementally(botId) {
   const startEpoch = _credentialEpoch;
   const pageSize = 200;
   const maxPagesPerBatch = 25;
@@ -431,10 +463,11 @@ export async function fetchEventsIncremental(botId) {
       const afterSeq = store.historySyncSeqByBot[botId] || 0;
       const data = await apiFetch(
         `/bots/${encodeURIComponent(botId)}/events?after_seq=${afterSeq}&limit=${pageSize}`,
-        {},
+        typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? { signal: AbortSignal.timeout(12000) } : {},
         false,
         startEpoch
       );
+      if (_credentialEpoch !== startEpoch) return;
       const batch = data.events || [];
       if (batch.length > 0) {
         mergeEvents(botId, batch, { advanceHistoryCursor: true });
@@ -724,8 +757,8 @@ export function connectWs() {
       if (store.activeBotId) {
         const activeId = store.activeBotId;
         subscribeBotOnWs(activeId)
-          .then((ok) => {
-            if (ok && _credentialEpoch === sockEpoch && store.activeBotId === activeId) {
+          .then(() => {
+            if (_credentialEpoch === sockEpoch && store.activeBotId === activeId) {
               return fetchEventsIncremental(activeId);
             }
           })
@@ -959,3 +992,18 @@ document.addEventListener('visibilitychange', () => {
     }
   }
 });
+
+
+// REST is also the recovery path when the WebSocket is unavailable or a
+// foreground client missed events while its socket was suspended.
+window.addEventListener('online', () => {
+  if (store.activeBotId && store.wsState !== 'auth_required' && (store.token || canUseWebRefresh())) {
+    fetchEventsIncremental(store.activeBotId).catch(() => {});
+  }
+});
+setInterval(() => {
+  if (document.visibilityState === 'visible' && store.activeBotId &&
+      store.wsState !== 'auth_required' && (store.token || canUseWebRefresh())) {
+    fetchEventsIncremental(store.activeBotId).catch(() => {});
+  }
+}, 20000);

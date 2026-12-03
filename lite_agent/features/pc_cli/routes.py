@@ -166,8 +166,14 @@ def handle_bots_sub_dispatch(handler: Any, parsed_url: Any, hub: PcCliHub) -> No
 
     if action == "events" and method == "GET":
         qs = parse_qs(parsed_url.query)
-        after_seq = int(qs.get("after_seq", ["0"])[0] or "0")
-        limit = int(qs.get("limit", ["200"])[0] or "200")
+        try:
+            after_seq = int(qs.get("after_seq", ["0"])[0] or "0")
+            limit = int(qs.get("limit", ["200"])[0] or "200")
+            if not 0 <= after_seq <= 2**63 - 1 or not 1 <= limit <= 1000:
+                raise ValueError
+        except ValueError:
+            _send_json(handler, 400, {"error": "无效的事件游标或分页大小"})
+            return
         events = hub.repo.list_events(bot_id=bot_id, after_seq=after_seq, limit=limit)
         _send_json(handler, 200, {"success": True, "bot_id": bot_id, "events": events})
         return

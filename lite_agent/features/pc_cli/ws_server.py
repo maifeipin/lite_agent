@@ -403,8 +403,12 @@ class PcCliWsServer:
                     msg = json.loads(raw)
                 except Exception:
                     continue
+                if not isinstance(msg, dict):
+                    continue
                 mtype = msg.get("type")
-                if mtype == "node.hello":
+                if mtype == "job.observe" and node_id is None:
+                    await conn.send_json(self.hub.acknowledge_job_observation(msg))
+                elif mtype == "node.hello":
                     node = self.hub.handle_daemon_hello(
                         conn_id,
                         lambda d: conn.send_json_threadsafe(

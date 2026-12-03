@@ -8,7 +8,7 @@
   <meta name="theme-color" content="#0a0b10">
   <title>PC Bots | Lite Agent</title>
   <link rel="manifest" href="./manifest.json?v=1">
-  <link rel="stylesheet" href="./style.css?v=15">
+  <link rel="stylesheet" href="./style.css?v=16">
   <script src="./vendor/marked.min.js?v=1"></script>
 </head>
 <body>
@@ -184,7 +184,8 @@
               </div>
 
               <template v-for="item in activeTimeline" :key="item.key">
-                <div v-if="item.kind === 'user'" class="msg-row msg-row-user">
+                <job-observation-card v-if="item.kind === 'job'" :item="item" :ws-state="store.wsState" :node-status="activeBot.node_status"></job-observation-card>
+                <div v-else-if="item.kind === 'user'" class="msg-row msg-row-user">
                   <input
                     v-if="selectFavMode"
                     type="checkbox"
@@ -727,7 +728,8 @@
         </div>
 
         <template v-for="item in activeTimeline" :key="item.key">
-          <div v-if="item.kind === 'user'" class="msg-row msg-row-user">
+          <job-observation-card v-if="item.kind === 'job'" :item="item" :ws-state="store.wsState" :node-status="activeBot.node_status"></job-observation-card>
+                <div v-else-if="item.kind === 'user'" class="msg-row msg-row-user">
             <input
               v-if="selectFavMode"
               type="checkbox"
@@ -1227,6 +1229,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=29"></script>
+  <script type="module" src="./app.js?v=30"></script>
 </body>
 </html>

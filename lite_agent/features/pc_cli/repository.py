@@ -12,6 +12,7 @@ import threading
 import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
+from lite_agent.features.pc_cli.observations import TERMINAL_JOB_STATES
 from lite_agent.features.pc_cli.contracts import (
     ApprovalDecision,
     ApprovalType,
@@ -76,6 +77,22 @@ CREATE TABLE IF NOT EXISTS cli_events (
 );
 
 CREATE INDEX IF NOT EXISTS idx_cli_events_bot_seq ON cli_events(bot_id, seq_id);
+
+CREATE TABLE IF NOT EXISTS cli_job_observations (
+    bot_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    snapshot_json TEXT NOT NULL,
+    PRIMARY KEY (bot_id, job_id)
+);
+
+CREATE TABLE IF NOT EXISTS cli_job_observation_events (
+    bot_id TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    PRIMARY KEY (bot_id, job_id, event_id)
+);
 
 CREATE TABLE IF NOT EXISTS cli_approvals (
     approval_id TEXT PRIMARY KEY,
@@ -417,6 +434,8 @@ class PcCliRepository:
         with self._lock:
             cur = self._conn.execute("DELETE FROM cli_bots WHERE bot_id = ?", (bot_id,))
             self._conn.execute("DELETE FROM cli_events WHERE bot_id = ?", (bot_id,))
+            self._conn.execute("DELETE FROM cli_job_observations WHERE bot_id = ?", (bot_id,))
+            self._conn.execute("DELETE FROM cli_job_observation_events WHERE bot_id = ?", (bot_id,))
             self._conn.execute("DELETE FROM cli_turns WHERE bot_id = ?", (bot_id,))
             self._conn.execute("DELETE FROM cli_approvals WHERE bot_id = ?", (bot_id,))
             self._conn.commit()
@@ -555,6 +574,73 @@ class PcCliRepository:
             "payload": payload,
             "created_at": ts,
         }
+
+    def record_job_observation(
+        self,
+        *,
+        bot_id: str,
+        node_id: str,
+        job_id: str,
+        revision: int,
+        snapshot: Dict[str, Any],
+        event_id: str = "",
+    ) -> Tuple[str, Optional[Dict[str, Any]]]:
+        """Store the latest revision and its timeline event in one transaction."""
+        packet = {"job_id": job_id, "revision": revision, **snapshot}
+        ts = now_ms()
+        with self._lock, self._conn:
+            owner = self._conn.execute(
+                "SELECT node_id FROM cli_bots WHERE bot_id = ?", (bot_id,)
+            ).fetchone()
+            if owner is None or owner["node_id"] != node_id:
+                return "not_owned", None
+            last = self._conn.execute(
+                "SELECT node_id, revision, snapshot_json FROM cli_job_observations WHERE bot_id = ? AND job_id = ?",
+                (bot_id, job_id),
+            ).fetchone()
+            if last and node_id != last["node_id"]:
+                return "not_owned", None
+            if event_id:
+                seen_ev = self._conn.execute(
+                    "SELECT 1 FROM cli_job_observation_events WHERE bot_id = ? AND job_id = ? AND event_id = ?",
+                    (bot_id, job_id, event_id),
+                ).fetchone()
+                if seen_ev is not None:
+                    return "already_seen", None
+            if last:
+                if json.loads(last["snapshot_json"])["status"] in TERMINAL_JOB_STATES:
+                    return "already_finished", None
+                if revision <= last["revision"]:
+                    return ("rebase_required" if event_id else "already_seen"), None
+            if event_id:
+                self._conn.execute(
+                    "INSERT INTO cli_job_observation_events(bot_id, job_id, event_id) VALUES (?, ?, ?)",
+                    (bot_id, job_id, event_id),
+                )
+            self._conn.execute(
+                """INSERT INTO cli_job_observations(bot_id, job_id, node_id, revision, snapshot_json)
+                   VALUES (?, ?, ?, ?, ?)
+                   ON CONFLICT(bot_id, job_id) DO UPDATE SET
+                       revision=excluded.revision, snapshot_json=excluded.snapshot_json""",
+                (bot_id, job_id, node_id, revision, json.dumps(snapshot, ensure_ascii=False)),
+            )
+            event = self._conn.execute(
+                """INSERT INTO cli_events(bot_id, turn_id, event_type, payload_json, created_at)
+                   VALUES (?, '', 'job_update', ?, ?)""",
+                (bot_id, json.dumps(packet, ensure_ascii=False), ts),
+            )
+        return "stored", {
+            "seq_id": int(event.lastrowid), "bot_id": bot_id, "turn_id": "",
+            "event_type": "job_update", "payload": packet, "created_at": ts,
+        }
+
+    def get_job_revision(self, bot_id: str, job_id: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT revision FROM cli_job_observations WHERE bot_id = ? AND job_id = ?",
+                (bot_id, job_id),
+            ).fetchone()
+        return int(row["revision"]) if row else 0
 
     def list_events(
         self,

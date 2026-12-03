@@ -28,6 +28,7 @@ from lite_agent.features.pc_cli.contracts import (
     is_valid_model_name,
     resolve_bot_system_prompt,
 )
+from lite_agent.features.pc_cli.observations import observation_key, observation_snapshot
 from lite_agent.features.pc_cli.repository import PcCliRepository
 
 logger = logging.getLogger("features.pc_cli.hub")
@@ -496,6 +497,47 @@ class PcCliHub:
         if payload.get("error"):
             holder["error"] = str(payload["error"])
         ev.set()
+
+    def handle_job_observation(self, message: Dict[str, Any]) -> str:
+        raw_bot = str(message.get("bot_id") or "")[:100]
+        raw_node = str(message.get("node_id") or "")[:100]
+        raw_job = str(message.get("job_id") or "")[:100]
+        try:
+            bot_id = observation_key(message.get("bot_id"))
+            node_id = observation_key(message.get("node_id"))
+            job_id = observation_key(message.get("job_id"))
+            raw_event_id = message.get("event_id")
+            event_id = observation_key(raw_event_id) if raw_event_id not in (None, "") else ""
+            revision = message.get("revision")
+            if type(revision) is not int or not 1 <= revision <= 2**53 - 1:
+                logger.warning("拒绝无效任务观察修订号: bot_id=%s node_id=%s job_id=%s", raw_bot, raw_node, raw_job)
+                return "invalid"
+            snapshot = observation_snapshot(message.get("snapshot"))
+        except (ValueError, TypeError):
+            logger.warning("拒绝非法任务观察载荷: bot_id=%s node_id=%s job_id=%s", raw_bot, raw_node, raw_job)
+            return "invalid"
+        outcome, event = self.repo.record_job_observation(
+            bot_id=bot_id,
+            node_id=node_id,
+            job_id=job_id,
+            revision=revision,
+            snapshot=snapshot,
+            event_id=event_id,
+        )
+        if outcome == "not_owned":
+            logger.warning("拒绝越权任务观察上报: bot_id=%s node_id=%s job_id=%s", bot_id, node_id, job_id)
+        if event:
+            self._broadcast_clients({"type": "bot.event", "event": event}, bot_id_filter=bot_id)
+        return outcome
+
+    def acknowledge_job_observation(self, message: Dict[str, Any]) -> Dict[str, Any]:
+        outcome = self.handle_job_observation(message)
+        ack: Dict[str, Any] = {"type": "job.ack", "outcome": outcome, "revision": message.get("revision")}
+        if outcome in ("already_seen", "rebase_required"):
+            ack["latest_revision"] = self.repo.get_job_revision(
+                str(message.get("bot_id") or ""), str(message.get("job_id") or "")
+            )
+        return ack
 
     def handle_daemon_event(
         self,

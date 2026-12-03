@@ -30,7 +30,7 @@ import {
   subscribeBotOnWs,
   updateBot,
   updateNoteRules,
-} from './store.js?v=20';
+} from './store.js?v=21';
 
 function escapeHtml(raw) {
   return String(raw || '')
@@ -333,12 +333,25 @@ const app = createApp({
       const raw = store.eventsByBot[store.activeBotId] || [];
       const items = [];
       const toolIndexByKey = new Map();
+      const jobsById = new Map();
+      const activeDeltaByTurn = new Map();
 
       for (const ev of raw) {
         const p = ev.payload || {};
         const botIdForKey = ev.bot_id || store.activeBotId || '';
         const sourceKey = `pc_cli:${botIdForKey}:${ev.turn_id || ''}:${ev.seq_id}`;
-        if (ev.event_type === 'user_message') {
+        if (ev.event_type === 'job_update' && p.job_id) {
+          let card = jobsById.get(p.job_id);
+          if (!card) {
+            card = { key: `job-${p.job_id}`, kind: 'job', job: p, updatedAt: ev.created_at };
+            jobsById.set(p.job_id, card);
+            items.push(card);
+          } else if (p.revision > card.job.revision) {
+            card.job = p;
+            card.updatedAt = ev.created_at;
+          }
+        } else if (ev.event_type === 'user_message') {
+          if (ev.turn_id) activeDeltaByTurn.delete(ev.turn_id);
           items.push({
             key: `e-${ev.seq_id}`,
             kind: 'user',
@@ -349,8 +362,10 @@ const app = createApp({
             sourceKey,
           });
         } else if (ev.event_type === 'thinking') {
+          if (ev.turn_id) activeDeltaByTurn.delete(ev.turn_id);
           items.push({ key: `e-${ev.seq_id}`, kind: 'thinking', text: p.text || '' });
         } else if (ev.event_type === 'tool_start') {
+          if (ev.turn_id) activeDeltaByTurn.delete(ev.turn_id);
           const tkey = `${ev.turn_id}:${p.tool_id || ev.seq_id}`;
           const card = {
             key: `tool-${tkey}`,
@@ -364,6 +379,7 @@ const app = createApp({
           toolIndexByKey.set(tkey, items.length);
           items.push(card);
         } else if (ev.event_type === 'tool_end') {
+          if (ev.turn_id) activeDeltaByTurn.delete(ev.turn_id);
           const tkey = `${ev.turn_id}:${p.tool_id || ''}`;
           const idx = toolIndexByKey.get(tkey);
           if (idx !== undefined && items[idx]) {
@@ -382,23 +398,28 @@ const app = createApp({
             });
           }
         } else if (ev.event_type === 'text_delta') {
-          const prev = items[items.length - 1];
-          if (prev && prev.kind === 'delta' && prev.turnId === ev.turn_id) {
+          const turnKey = ev.turn_id || '';
+          const prev = turnKey ? activeDeltaByTurn.get(turnKey) : items[items.length - 1];
+          if (prev && prev.kind === 'delta' && !prev._superseded && prev.turnId === ev.turn_id) {
             prev.text += p.delta || '';
           } else {
-            items.push({
+            const deltaItem = {
               key: `delta-${ev.seq_id}`,
               kind: 'delta',
               turnId: ev.turn_id,
               text: p.delta || '',
               html: '',
-            });
+            };
+            items.push(deltaItem);
+            if (turnKey) activeDeltaByTurn.set(turnKey, deltaItem);
           }
         } else if (ev.event_type === 'assistant_message') {
-          // 若紧跟同一个 turn 的流式 delta，直接替换为最终完整消息避免重复
-          const prev = items[items.length - 1];
-          if (prev && prev.kind === 'delta' && prev.turnId === ev.turn_id) {
-            items.pop();
+          // 若同 turn 已有未替换流式 delta（即使中间穿插了 job_update 卡片），标记淘汰避免重复气泡
+          const turnKey = ev.turn_id || '';
+          const prevDelta = turnKey ? activeDeltaByTurn.get(turnKey) : items[items.length - 1];
+          if (prevDelta && prevDelta.kind === 'delta' && prevDelta.turnId === ev.turn_id) {
+            prevDelta._superseded = true;
+            if (turnKey) activeDeltaByTurn.delete(turnKey);
           }
           items.push({
             key: `e-${ev.seq_id}`,
@@ -410,6 +431,7 @@ const app = createApp({
             sourceKey,
           });
         } else if (ev.event_type === 'turn_status') {
+          if (ev.turn_id) activeDeltaByTurn.delete(ev.turn_id);
           items.push({
             key: `e-${ev.seq_id}`,
             kind: 'status',
@@ -419,6 +441,7 @@ const app = createApp({
             error: p.error || '',
           });
         } else if (ev.event_type === 'error' || ev.event_type === 'warning') {
+          if (ev.turn_id) activeDeltaByTurn.delete(ev.turn_id);
           items.push({
             key: `e-${ev.seq_id}`,
             kind: 'status',
@@ -429,13 +452,14 @@ const app = createApp({
           });
         }
       }
+      const visible = items.filter((item) => !item._superseded);
       // 仅对最终保留的流式片段做一次 Markdown 解析，避免增量循环与已被替换片段重复解析
-      for (const item of items) {
+      for (const item of visible) {
         if (item.kind === 'delta') {
           item.html = renderMarkdownSafe(item.text);
         }
       }
-      return items;
+      return visible;
     });
 
     const selectedNodePlatform = computed(() => {
@@ -1534,6 +1558,56 @@ const app = createApp({
       showToast,
     };
   },
+});
+
+app.component('job-observation-card', {
+  props: ['item', 'wsState', 'nodeStatus'],
+  computed: {
+    statusLabel() {
+      return this.labelFor(this.item.job.status);
+    },
+    counters() {
+      const names = {
+        total: '总数', processed: '已处理', skipped: '已跳过',
+        failed: '失败项', elapsed_seconds: '运行秒数', exit_code: '退出状态',
+      };
+      return Object.entries(this.item.job.counts || {}).map(([key, value]) => [names[key] || key, value]);
+    },
+    updatedText() {
+      return this.item.updatedAt ? new Date(this.item.updatedAt).toLocaleString() : '';
+    },
+    connectionHint() {
+      if (['completed', 'completed_with_issues', 'failed', 'cancelled'].includes(this.item.job.status)) return '';
+      if (this.wsState !== 'connected') return '会话待同步';
+      if (this.nodeStatus === 'offline') return '节点离线，显示最后已知状态';
+      return '';
+    },
+  },
+  methods: {
+    labelFor(status) {
+      return {
+        waiting: '等待条件', running: '运行中', blocked: '暂时受阻',
+        completed: '已完成', completed_with_issues: '已结束，有待处理项',
+        failed: '失败', cancelled: '已取消',
+      }[status] || '状态待同步';
+    },
+  },
+  template: `
+    <article class="job-observation-card">
+      <header><strong>{{ item.job.title || '后台任务' }}</strong><span>{{ statusLabel }}</span></header>
+      <p v-if="item.job.phase || item.job.message">{{ item.job.phase }} {{ item.job.message }}</p>
+      <dl v-if="counters.length"><template v-for="[label, value] in counters" :key="label"><dt>{{ label }}</dt><dd>{{ value }}</dd></template></dl>
+      <details v-if="item.job.children && item.job.children.length">
+        <summary>子任务（{{ item.job.children.length }}）</summary>
+        <ul><li v-for="child in item.job.children" :key="child.id">
+          {{ child.title || child.id }} · {{ labelFor(child.status) }}<template v-if="child.message"> · {{ child.message }}</template>
+        </li></ul>
+      </details>
+      <ul v-if="item.job.notes && item.job.notes.length"><li v-for="(note, i) in item.job.notes" :key="i">{{ note }}</li></ul>
+      <p v-if="item.job.report" class="job-observation-report">节点产物 {{ item.job.report }}</p>
+      <small>{{ updatedText }}<template v-if="connectionHint"> · {{ connectionHint }}</template></small>
+    </article>
+  `,
 });
 
 app.mount('#app');
