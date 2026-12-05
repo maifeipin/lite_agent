@@ -96,11 +96,14 @@ const EMAIL_PREVIEW_CSP = "default-src 'none'; img-src data:; style-src 'unsafe-
 
 function buildSandboxedEmailSrcdoc(html) {
     const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${EMAIL_PREVIEW_CSP}">`;
-    const raw = String(html || '');
-    if (/<head\b[^>]*>/i.test(raw)) {
-        return raw.replace(/<head\b[^>]*>/i, (m) => `${m}${cspMeta}`);
+    const raw = String(html || '').replace(/^\uFEFF/, '');
+    // Always prepend CSP before any email content/comments so `<!-- <head> -->` or MSO conditional comments cannot swallow it
+    const doctypeMatch = raw.match(/^\s*<!doctype[^>]*>/i);
+    if (doctypeMatch) {
+        const prefix = doctypeMatch[0];
+        return `${prefix}<head><meta charset="utf-8">${cspMeta}</head>${raw.slice(prefix.length)}`;
     }
-    return `<!DOCTYPE html><html><head><meta charset="utf-8">${cspMeta}</head><body>${raw}</body></html>`;
+    return `<!DOCTYPE html><head><meta charset="utf-8">${cspMeta}</head>${raw}`;
 }
 
 // Render untrusted raw email HTML in a strictly sandboxed opaque-origin iframe (no scripts, no remote resources)

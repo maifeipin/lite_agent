@@ -104,15 +104,18 @@ async function runTests() {
     assert.strictEqual(fetchCalls[0].init.headers.get('Authorization'), 'Bearer tok_owner_123');
     assert.strictEqual(fetchCalls[1].init.headers, undefined);
 
-    // 2. Email preview srcdoc injects strict CSP blocking all remote resources (with & without <head>)
-    const withHead = sandbox.buildSandboxedEmailSrcdoc(
-        '<html><head><title>Hi</title></head><body><img src="https://evil.example/pixel.gif"><script>alert(1)</script></body></html>'
+    // 2. Email preview srcdoc injects strict CSP blocking all remote resources (including comment-swallow bypasses)
+    const withCommentHead = sandbox.buildSandboxedEmailSrcdoc(
+        '<!DOCTYPE html><!-- <head> --><html><head><title>Hi</title></head><body><img src="https://evil.example/pixel.gif"></body></html>'
     );
-    assert(withHead.includes("default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:;"));
-    assert(withHead.indexOf('Content-Security-Policy') < withHead.indexOf('<title>'));
+    assert(withCommentHead.includes("default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:;"));
+    assert(withCommentHead.indexOf('Content-Security-Policy') < withCommentHead.indexOf('<!--'), 'CSP must precede HTML comments');
 
-    const withoutHead = sandbox.buildSandboxedEmailSrcdoc('<p>Hello</p><img src="https://tracker.test/x.png">');
-    assert(withoutHead.includes("default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:;"));
+    const withMsoComment = sandbox.buildSandboxedEmailSrcdoc(
+        '<!--[if mso]><head></head><![endif]--><body><img src="https://tracker.test/x.png"></body>'
+    );
+    assert(withMsoComment.includes("default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:;"));
+    assert(withMsoComment.indexOf('Content-Security-Policy') < withMsoComment.indexOf('<!--'), 'CSP must precede MSO conditional comments');
 
     createdNodes.length = 0;
     sandbox.openSandboxedEmailPreview('<p>Mail body</p>');
