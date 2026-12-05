@@ -1090,9 +1090,10 @@
           <button class="btn btn-icon" @click="showFavoritesDrawer = false">✕</button>
         </div>
         <div class="drawer-body">
-          <div class="desktop-seg-tabs" style="padding:0 0 10px;grid-template-columns:1fr 1fr;">
+          <div class="desktop-seg-tabs" style="padding:0 0 10px;grid-template-columns:repeat(3,1fr);">
             <button type="button" class="desktop-seg-btn" :class="{ active: kbDrawerTab === 'favorites' }" @click="kbDrawerTab = 'favorites'; handleSearchFavorites()">⭐ 我的收藏</button>
             <button type="button" class="desktop-seg-btn" :class="{ active: kbDrawerTab === 'notes' }" @click="kbDrawerTab = 'notes'; handleSearchNotes()">📝 私有笔记</button>
+            <button type="button" class="desktop-seg-btn" :class="{ active: kbDrawerTab === 'ebooks' }" @click="kbDrawerTab = 'ebooks'; handleSearchEbooks()">📚 电子书</button>
           </div>
 
           <template v-if="kbDrawerTab === 'favorites'">
@@ -1139,6 +1140,45 @@
                 <button v-if="store.activeBotId" class="btn btn-primary" @click="quoteFavoriteToInput(fav)">📎 引用到当前输入框</button>
                 <button v-if="isFavoriteBotAlive(fav)" class="btn" @click="jumpToFavoriteBot(fav)">↪ 跳回原会话</button>
                 <button class="btn btn-danger" @click="handleDeleteFavorite(fav)">取消收藏</button>
+              </div>
+            </div>
+          </div>
+          </template>
+
+          <template v-else-if="kbDrawerTab === 'ebooks'">
+          <div style="display:flex;gap:8px;margin-bottom:10px;">
+            <input
+              v-model="ebookSearchQuery"
+              type="text"
+              placeholder="搜书名、作者、译者、出版社或 ISBN..."
+              style="flex:1;background:var(--panel-2);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:8px 11px;font-size:13.5px;"
+              @keydown.enter.prevent="handleSearchEbooks"
+            />
+            <button class="btn btn-primary" @click="handleSearchEbooks">搜索</button>
+          </div>
+          <div v-if="ebookSearchError" style="color:var(--danger);font-size:12px;margin-bottom:8px;">{{ ebookSearchError }}</div>
+          <div class="empty-state" v-if="store.loadingEbooks" style="padding:24px 0;">正在检索 Mac 电子书库...</div>
+          <div class="empty-state" v-else-if="!store.ebooks.length" style="padding:24px 0;">暂无匹配书目（首次搜索请点「搜索」）。</div>
+          <div v-else style="display:flex;flex-direction:column;gap:10px;">
+            <div class="fav-card" v-for="book in store.ebooks" :key="book.book_id">
+              <div class="fav-card-head"><div class="fav-card-title">{{ book.title || '(无书名)' }}</div></div>
+              <div class="fav-card-meta">
+                <span v-if="book.author">✍️ {{ book.author }}</span>
+                <span v-if="book.translator">· 译 {{ book.translator }}</span>
+                <span v-if="book.publisher">· {{ book.publisher }}</span>
+                <span v-if="book.tier">· {{ book.tier }} 档</span>
+              </div>
+              <div class="fav-card-meta" style="margin-top:4px;">
+                <span v-if="book.primary_format">{{ book.primary_format.toUpperCase() }}</span>
+                <span v-if="book.primary_size">· {{ (book.primary_size / 1048576).toFixed(1) }} MB</span>
+                <span v-if="book.llm_category">· {{ book.llm_category }}</span>
+                <span v-if="book.location_count > 1">· {{ book.location_count }} 个位置</span>
+              </div>
+              <div class="template-chips" v-if="book.tags && book.tags.length" style="margin:6px 0;">
+                <span class="tag" v-for="t in book.tags.slice(0,6)" :key="t">#{{ t }}</span>
+              </div>
+              <div class="fav-card-actions">
+                <button v-if="store.activeBotId" class="btn btn-primary" @click="quoteEbookToInput(book)">📎 引用到当前输入框</button>
               </div>
             </div>
           </div>

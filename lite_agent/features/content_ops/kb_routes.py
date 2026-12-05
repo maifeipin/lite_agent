@@ -12,6 +12,8 @@ from typing import Any, Dict
 from urllib.parse import parse_qs
 
 from lite_agent.features.content_ops.hedgedoc_notes import HedgeDocNotesService
+from lite_agent.features.content_ops import ebooks_service
+from lite_agent.features.content_ops.ebooks_service import DEFAULT_LIMIT
 
 MAX_BODY_BYTES = 1 * 1024 * 1024  # 1MB
 
@@ -43,19 +45,68 @@ def _strip_agent_prefix(path: str) -> str:
     return path
 
 
-def require_kb_owner(handler: Any, notes: HedgeDocNotesService) -> bool:
-    """个人知识库私有资产严格限所有者访问：拒绝 guest / edge 及非所有者会话。"""
+def require_kb_owner(handler: Any, notes: HedgeDocNotesService,
+                     label: str = "私有笔记") -> bool:
+    """个人知识库私有资产严格限所有者访问：拒绝 guest / edge 及非所有者会话。
+
+    label 仅用于错误文案；鉴权判定本身对所有资产完全一致（fail-closed）。
+    """
+    forbidden = f"仅知识库所有者可访问{label}"
     if getattr(handler, "is_guest", False) or getattr(handler, "is_edge", False):
-        _send_json(handler, 403, {"success": False, "error": "仅知识库所有者可访问私有笔记"})
+        _send_json(handler, 403, {"success": False, "error": forbidden})
         return False
 
     user_session = getattr(handler, "user_session", None)
     if isinstance(user_session, dict):
         username = str(user_session.get("username") or "").strip()
         if not username or username not in notes.allowed_owners:
-            _send_json(handler, 403, {"success": False, "error": "仅知识库所有者可访问私有笔记"})
+            _send_json(handler, 403, {"success": False, "error": forbidden})
             return False
     return True
+
+
+def handle_get_ebooks(handler: Any, parsed_url: Any,
+                      notes: HedgeDocNotesService) -> None:
+    """GET /api/v1/kb/ebooks —— 检索 Mac 上的电子书索引（只读代理）。"""
+    if not require_kb_owner(handler, notes, label="电子书"):
+        return
+    qs = parse_qs(parsed_url.query)
+    try:
+        limit = int(qs.get("limit", [str(DEFAULT_LIMIT)])[0] or DEFAULT_LIMIT)
+    except (TypeError, ValueError):
+        limit = DEFAULT_LIMIT
+    res = ebooks_service.search_ebooks(
+        q=qs.get("q", [""])[0],
+        limit=limit,
+        author=qs.get("author", [""])[0],
+        publisher=qs.get("publisher", [""])[0],
+        tier=qs.get("tier", [""])[0],
+        llm_category=qs.get("llm_category", [""])[0],
+        primary_format=qs.get("primary_format", [""])[0],
+    )
+    status = 200 if res.get("success") else 503
+    _send_json(handler, status, {"success": res.get("success", False), **res})
+
+
+def handle_ebooks_sub_dispatch(handler: Any, parsed_url: Any,
+                               notes: HedgeDocNotesService) -> None:
+    """/api/v1/kb/ebooks/* 子端点：preflight 与引用复核。"""
+    if not require_kb_owner(handler, notes, label="电子书"):
+        return
+    path = _strip_agent_prefix(parsed_url.path)
+    method = handler.command.upper()
+
+    if path == "/api/v1/kb/ebooks/preflight" and method == "GET":
+        _send_json(handler, 200, {"success": True, **ebooks_service.preflight()})
+        return
+
+    m = re.match(r"^/api/v1/kb/ebooks/([A-Za-z0-9_.-]+)/quote$", path)
+    if m and method == "GET":
+        res = ebooks_service.get_ebook_citation(m.group(1))
+        _send_json(handler, 200 if res.get("success") else 404, res)
+        return
+
+    _send_json(handler, 404, {"error": "Not found"})
 
 
 def handle_get_notes(

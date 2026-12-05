@@ -16,6 +16,8 @@ import {
   fetchNodeDirs,
   fetchNodes,
   fetchNoteForQuote,
+  fetchEbookForQuote,
+  searchEbooks,
   fetchPendingApprovals,
   fetchStats,
   getCredentialEpoch,
@@ -706,11 +708,11 @@ const app = createApp({
       sending.value = true;
       const src = promptInputSource.value === 'voice' ? 'voice' : 'text';
       try {
-        // 发送回合前实时回源复核所有 [[kb:note:<id>]] 引用，并按服务端最新正文展开
+        // 发送回合前实时回源复核所有 [[kb:note:<id>]] / [[kb:ebook:<id>]] 引用，并按服务端最新内容展开
         let finalPrompt = text;
-        const refMatches = Array.from(text.matchAll(/\[\[kb:note:(\d+)(?:\|[^\]]*)?\]\]/g));
-        if (refMatches.length > 0) {
-          const uniqueIds = Array.from(new Set(refMatches.map((m) => Number(m[1]))));
+        const noteMatches = Array.from(text.matchAll(/\[\[kb:note:(\d+)(?:\|[^\]]*)?\]\]/g));
+        if (noteMatches.length > 0) {
+          const uniqueIds = Array.from(new Set(noteMatches.map((m) => Number(m[1]))));
           const verifiedById = {};
           for (const nid of uniqueIds) {
             const res = await fetchNoteForQuote(nid);
@@ -719,11 +721,29 @@ const app = createApp({
             }
             verifiedById[nid] = res.note;
           }
-          finalPrompt = text.replace(/\[\[kb:note:(\d+)(?:\|[^\]]*)?\]\]/g, (_all, idStr) => {
+          finalPrompt = finalPrompt.replace(/\[\[kb:note:(\d+)(?:\|[^\]]*)?\]\]/g, (_all, idStr) => {
             const n = verifiedById[Number(idStr)];
             if (!n) return '';
             const meta = [n.folder_path, n.url].filter(Boolean).join(' · ');
             return `【引用笔记：${n.title}】${meta ? `（出处：${meta}）` : ''}\n${n.content || ''}`;
+          });
+        }
+        const ebookMatches = Array.from(finalPrompt.matchAll(/\[\[kb:ebook:([A-Za-z0-9_.-]+)(?:\|[^\]]*)?\]\]/g));
+        if (ebookMatches.length > 0) {
+          const uniqueIds = Array.from(new Set(ebookMatches.map((m) => m[1])));
+          const verifiedById = {};
+          for (const bid of uniqueIds) {
+            const res = await fetchEbookForQuote(bid);
+            if (!res || !res.success || !res.book) {
+              throw new Error((res && res.error) || `书目 ${bid} 当前不可引用，已阻止发送`);
+            }
+            verifiedById[bid] = res.book;
+          }
+          finalPrompt = finalPrompt.replace(/\[\[kb:ebook:([A-Za-z0-9_.-]+)(?:\|[^\]]*)?\]\]/g, (_all, bid) => {
+            const b = verifiedById[bid];
+            if (!b) return '';
+            const meta = [b.author, b.translator, b.publisher, b.tier && `${b.tier} 档`].filter(Boolean).join(' · ');
+            return `【引用电子书：${b.title}】${meta ? `（${meta}）` : ''} book_id=${b.book_id}`;
           });
         }
         await sendTurn(store.activeBotId, finalPrompt, src);
@@ -1280,14 +1300,18 @@ const app = createApp({
       showFavoritesDrawer.value = true;
       if (kbDrawerTab.value === 'notes') {
         await handleSearchNotes();
+      } else if (kbDrawerTab.value === 'ebooks') {
+        await handleSearchEbooks();
       } else {
         await handleSearchFavorites();
       }
     }
 
-    const kbDrawerTab = ref('favorites'); // favorites | notes
+    const kbDrawerTab = ref('favorites'); // favorites | notes | ebooks
     const noteSearchQuery = ref('');
     const noteSearchError = ref('');
+    const ebookSearchQuery = ref('');
+    const ebookSearchError = ref('');
 
     async function handleSearchNotes() {
       noteSearchError.value = '';
@@ -1344,6 +1368,41 @@ const app = createApp({
         showToast('已插入笔记引用标记（发送前将再次核验权限并展开正文）');
       } catch (e) {
         showToast(e.message || '该笔记已锁定或排除引用，无法引用');
+      }
+    }
+
+    async function handleSearchEbooks() {
+      ebookSearchError.value = '';
+      try {
+        const res = await searchEbooks({ q: ebookSearchQuery.value.trim(), limit: 20 });
+        if (res && !res.success) {
+          ebookSearchError.value = String(res.error || '电子书检索失败');
+        }
+      } catch (e) {
+        ebookSearchError.value = e.message || '检索电子书失败';
+        showToast(ebookSearchError.value);
+      }
+    }
+
+    async function quoteEbookToInput(book) {
+      if (!book || !book.book_id) return;
+      try {
+        const res = await fetchEbookForQuote(book.book_id);
+        if (!res || !res.success || !res.book) {
+          showToast((res && res.error) || '该书目当前不可引用');
+          return;
+        }
+        const live = res.book;
+        // 只插入引用标记：发送前 handleSendPrompt 会回源展开成完整书目行，
+        // 这里再插一行书名会与展开结果重复。
+        const token = `[[kb:ebook:${live.book_id}|${String(live.title || '电子书').replace(/[\[\]|]/g, ' ').slice(0, 60)}]]`;
+        promptInput.value = promptInput.value.trim()
+          ? `${promptInput.value.trim()}\n\n${token}\n`
+          : `${token}\n`;
+        showFavoritesDrawer.value = false;
+        showToast('已插入电子书引用标记（发送前将再次核验）');
+      } catch (e) {
+        showToast(e.message || '引用电子书失败');
       }
     }
 
@@ -1551,6 +1610,10 @@ const app = createApp({
       noteSearchQuery,
       noteSearchError,
       handleSearchNotes,
+      ebookSearchQuery,
+      ebookSearchError,
+      handleSearchEbooks,
+      quoteEbookToInput,
       handleToggleNoteNoQuote,
       handleExcludeNoteFromIndex,
       quoteNoteToInput,

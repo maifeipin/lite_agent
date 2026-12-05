@@ -55,6 +55,8 @@ export const store = reactive({
   loadingFavorites: false,
   notes: [],
   loadingNotes: false,
+  ebooks: [],
+  loadingEbooks: false,
 });
 
 let _ws = null;
@@ -638,6 +640,34 @@ export async function searchNotes({ q = '', limit = 20, purpose = 'search' } = {
       store.loadingNotes = false;
     }
   }
+}
+
+export async function searchEbooks({ q = '', limit = 20, author = '', publisher = '', tier = '', llmCategory = '', primaryFormat = '' } = {}) {
+  const startEpoch = _credentialEpoch;
+  store.loadingEbooks = true;
+  try {
+    const params = new URLSearchParams();
+    if (q) params.set('q', q);
+    params.set('limit', String(limit || 20));
+    if (author) params.set('author', author);
+    if (publisher) params.set('publisher', publisher);
+    if (tier) params.set('tier', tier);
+    if (llmCategory) params.set('llm_category', llmCategory);
+    if (primaryFormat) params.set('primary_format', primaryFormat);
+    const data = await apiFetch(`/ebooks?${params.toString()}`, {}, false, startEpoch, KB_API_BASE);
+    if (_credentialEpoch === startEpoch) {
+      store.ebooks = Array.isArray(data.items) ? data.items : [];
+    }
+    return data;
+  } finally {
+    if (_credentialEpoch === startEpoch) {
+      store.loadingEbooks = false;
+    }
+  }
+}
+
+export async function fetchEbookForQuote(bookId) {
+  return apiFetch(`/ebooks/${encodeURIComponent(String(bookId))}/quote`, {}, false, _credentialEpoch, KB_API_BASE);
 }
 
 export async function updateNoteRules(noteId, patch) {

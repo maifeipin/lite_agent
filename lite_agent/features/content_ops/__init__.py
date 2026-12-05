@@ -185,6 +185,20 @@ def register(context: Any) -> None:
         is_prefix=True,
         description="HedgeDoc 私有笔记预检、同步、Gemini 提炼与手动排除规则子端点",
     )
+    # 3c. 电子书检索（与笔记共用所有者鉴权，查询走 Mac 现有只读代理）
+    context.register_route(
+        "GET",
+        "/api/v1/kb/ebooks",
+        lambda h, u: kb_routes.handle_get_ebooks(h, u, hedgedoc_notes_service),
+        description="检索 Mac 电子书索引（仅知识库所有者，只读）",
+    )
+    context.register_route(
+        "ALL",
+        "/api/v1/kb/ebooks/",
+        lambda h, u: kb_routes.handle_ebooks_sub_dispatch(h, u, hedgedoc_notes_service),
+        is_prefix=True,
+        description="电子书代理预检与引用复核子端点",
+    )
 
     # 4. 注册定时作业及专用回调处理器
     def _rss_push_handler(**kwargs):
