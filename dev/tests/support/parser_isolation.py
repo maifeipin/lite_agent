@@ -2,7 +2,7 @@
 受控跨仓 Parser 测试生命周期治理与隔离守卫 (dev/tests/support/parser_isolation.py)
 
 保障：
-1. 真实校验固定 Parser Git SHA（对齐 CI Gate 4 基线 fa3600d813d9b0b07171baf7c8ab9aeebc77d17d）；
+1. 真实校验固定 Parser Git SHA（对齐 CI Gate 4 基线 67e7640a17c77bb6b93e257927152bfc637c4064）；
 2. 强制限定在 tmp_path 测试目录运行，防范污染真实生产/用户数据；
 3. 严格恢复进入前状态：若 sys.modules 已有同名模块，退出时恢复原对象；若无则 pop 移除；sys.path 完整还原。
    即使初始化阶段抛出异常，也无条件执行现场清理；
@@ -19,12 +19,13 @@ from pathlib import Path
 from typing import Any, Iterator
 
 PINNED_PARSER_SHA = os.environ.get(
-    "PARSER_PINNED_SHA", "e5765a6e3880648ac49c3e5ea0b0d9b32d55513a"
+    "PARSER_PINNED_SHA", "67e7640a17c77bb6b93e257927152bfc637c4064"
 )
 
 APPROVED_PARSER_SHAS = {
     "fa3600d813d9b0b07171baf7c8ab9aeebc77d17d",
     "e5765a6e3880648ac49c3e5ea0b0d9b32d55513a",
+    "67e7640a17c77bb6b93e257927152bfc637c4064",
 }
 
 MANAGED_PARSER_MODULES = (

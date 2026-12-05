@@ -150,7 +150,7 @@ def test_trends_require_both_currency_sources_and_disclose_partial_coverage(mail
         original_amount='2860.00',original_currency='JPY',original_currency_source=None)
         for source in (None,'legacy_assumed','extracted')]
     sd.save_statement_with_transactions(db,stored_statement(models),txns)
-    result=rm.trends(db,months=6,merchant='GOOGLE*CHATGPT')
+    result=rm.trends(db,months=6,merchant='GOOGLE*CHATGPT',today='2026-10-20')
     assert len(result['excluded_transactions'])==2
     assert result['merchants'][0]['months'][0]['currencies'][0]['net']=='121.93'
     assert result['merchants'][0]['avg_fx_rate_sample'] is None
@@ -165,13 +165,13 @@ def test_missing_detail_date_retains_good_details_but_blocks_trend_in_both_reade
     assert len(txns)==2 and txns[0]['amount']=='100.00'
     assert {'FORMAT_CHANGED','TRANSACTION_COVERAGE_GAP'} <= {d['code'] for d in result['diagnostics']}
     db,_,_,_,rm=mail_store
-    modern=rm.snapshot(db,months=6)
+    modern=rm.snapshot(db,months=6,today='2026-10-20')
     legacy=build_snapshot(db,today=date(2026,10,11))
     for snapshot in (modern,legacy):
         assert not snapshot['transaction_totals']
         assert not snapshot['transaction_totals_complete']
         assert len(snapshot['gated_transactions'])==2
-    trend=rm.trends(db,months=6)
+    trend=rm.trends(db,months=6,today='2026-10-20')
     assert not trend['complete'] and not trend['merchants']
 
 
@@ -189,8 +189,8 @@ def test_invalid_original_amount_is_diagnosed_without_losing_settlement(mail_sto
     assert txns[0]['amount']=='100.00' and txns[0]['original_amount'] is None
     assert any(d['field']=='original_amount' and d['code']=='TRANSACTION_ROW_INVALID' for d in result['diagnostics'])
     db,_,_,_,rm=mail_store
-    assert rm.trends(db,months=6)['merchants'][0]['avg_fx_rate_sample'] is None
-    assert not rm.trends(db,months=6)['fx_complete']
+    assert rm.trends(db,months=6,today='2026-10-20')['merchants'][0]['avg_fx_rate_sample'] is None
+    assert not rm.trends(db,months=6,today='2026-10-20')['fx_complete']
 
 
 def test_purpose_isolation_keeps_confirmed_reminder_despite_detail_gap(parser_repo):

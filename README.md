@@ -138,7 +138,7 @@ python scripts/check_architecture.py
 python scripts/verify.py --parser-root /path/to/mail-statement-parser
 ```
 
-完整验证需要 Node.js、Docker 和固定版本的 Parser checkout；当前跨仓基线为 `fa3600d813d9b0b07171baf7c8ab9aeebc77d17d`，以 CI 与隔离守卫中的声明为准。`verify.py` 的 Parser 默认位置为相邻 `../dev/mail-statement-parser`，可用 `--parser-root PATH` 覆盖。
+完整验证需要 Node.js、Docker 和固定版本的 Parser checkout；当前跨仓基线为 `67e7640a17c77bb6b93e257927152bfc637c4064`，以 CI 与隔离守卫中的声明为准。`verify.py` 的 Parser 默认位置为相邻 `../dev/mail-statement-parser`，可用 `--parser-root PATH` 覆盖。
 
 五道 CI Gate 分别验证独立 Core、前端 Node 契约、Agent 全量回归、固定 Parser 跨仓契约和 Docker **Python 3.13** 脱敏只读双回归。每次修改列入 `dev/config/architecture/core-manifest.txt` 的核心文件后，必须同步更新其 Git LF SHA-256 哈希并通过校验。测试使用隔离配置、临时数据库与脱敏快照，禁止跳过用例冒充通过。
 

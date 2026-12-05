@@ -91,7 +91,14 @@ function login() {
     globalThis.sessionStorage = makeStorage();
     globalThis.localStorage = makeStorage();
     globalThis.document = { addEventListener: () => {}, createElement: () => ({}), visibilityState: 'visible' };
-    globalThis.window = { location: { protocol: 'https:', host: 'mail.maifeipin.com' } };
+    globalThis.window = {
+        location: { protocol: 'https:', host: 'mail.maifeipin.com' },
+        // store.js 模块顶层即注册 online 事件，import 时就需要这两个方法
+        addEventListener: () => {},
+        removeEventListener: () => {},
+    };
+    // store.js 顶层 setInterval 用于前台轮询，Node 下会阻止进程退出；测试不需要它
+    globalThis.setInterval = () => 0;
 
     const sockets = [];
     globalThis.WebSocket = class FakeWebSocket {
@@ -355,6 +362,8 @@ function login() {
     globalThis.window.removeEventListener = () => {};
     let capturedSetup = null;
     globalThis.__testCreateAppStub = (comp) => ({
+        // app.js 在 mount 前会注册全局组件（job-observation-card），stub 需支持链式调用
+        component() { return this; },
         mount() {
             capturedSetup = comp.setup();
             return capturedSetup;
