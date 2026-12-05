@@ -3,6 +3,7 @@
 """
 
 import os
+import re
 import sys
 import json
 import time
@@ -513,6 +514,13 @@ class SkillEngine:
             return False
         return bool(info["policy"].guest_ok)
 
+    @staticmethod
+    def _keyword_matches(kw: str, text: str) -> bool:
+        """纯 ASCII 词/缩写按大小写不敏感词边界匹配（避免 pt 误命中 prompt），中文/混合词按子串匹配。"""
+        if kw.isascii() and kw.replace("_", "").isalnum():
+            return bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(kw)}(?![A-Za-z0-9_])", text, re.IGNORECASE))
+        return kw in text
+
     def get_guard_prompts(self, text: str, is_guest: bool = False) -> List[str]:
         """检查消息是否命中技能的 guard_keywords，返回对应 guard_prompt"""
         prompts = []
@@ -524,7 +532,7 @@ class SkillEngine:
             prompt = policy.guard_prompt
             threshold = policy.guard_threshold
             if kws and prompt:
-                matched_count = sum(1 for kw in kws if kw in text)
+                matched_count = sum(1 for kw in kws if self._keyword_matches(kw, text))
                 if matched_count >= threshold:
                     if prompt not in prompts:
                         prompts.append(prompt)

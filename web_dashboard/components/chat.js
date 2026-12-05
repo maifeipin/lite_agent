@@ -458,7 +458,8 @@ function sendChatMessage(text) {
 }
 
 function subscribeChatStream(taskId, rawSessionId) {
-    const es = new EventSource(`/agent/api/v1/task/stream?task_id=${taskId}&session_id=${encodeURIComponent(rawSessionId)}`);
+    const streamUrl = `/agent/api/v1/task/stream?task_id=${encodeURIComponent(taskId)}&session_id=${encodeURIComponent(rawSessionId)}`;
+    const es = typeof createAuthEventSource === 'function' ? createAuthEventSource(streamUrl) : new EventSource(streamUrl);
     chatEventSource = es;
     let bubbleHtml = '';
 

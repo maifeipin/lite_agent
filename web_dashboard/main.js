@@ -5,6 +5,88 @@ if (!sessionStorage.getItem('dashboard_auth')) {
     window.location.href = '/login.html';
 }
 
+// Automatically attach Bearer session token to /agent/api/ requests (Nginx no longer injects static owner token)
+(function installDashboardAuthFetch() {
+    if (typeof window === 'undefined' || typeof window.fetch !== 'function') return;
+    const origFetch = window.fetch.bind(window);
+    window.fetch = async function (input, init) {
+        const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+        const isAgentApi = url.startsWith('/agent/api/') && !url.startsWith('/agent/api/v1/auth');
+        let nextInit = init;
+        if (isAgentApi) {
+            const token = (sessionStorage.getItem('user_session_token') || '').trim();
+            if (token) {
+                const headers = new Headers((init && init.headers) || (input instanceof Request ? input.headers : undefined));
+                if (!headers.has('Authorization')) {
+                    headers.set('Authorization', `Bearer ${token}`);
+                }
+                nextInit = { ...(init || {}), headers };
+            }
+        }
+        const resp = await origFetch(input, nextInit);
+        if (isAgentApi && resp.status === 401 && !window.location.pathname.endsWith('/login.html')) {
+            sessionStorage.removeItem('dashboard_auth');
+            sessionStorage.removeItem('user_session_token');
+            window.location.href = '/login.html';
+        }
+        return resp;
+    };
+})();
+
+// Authenticated SSE stream helper (native EventSource cannot send Authorization Bearer header)
+function createAuthEventSource(url) {
+    const controller = new AbortController();
+    let closed = false;
+    const handle = {
+        onmessage: null,
+        onerror: null,
+        close() {
+            if (closed) return;
+            closed = true;
+            try { controller.abort(); } catch (_) {}
+        },
+    };
+    (async () => {
+        try {
+            const resp = await window.fetch(url, {
+                method: 'GET',
+                headers: { Accept: 'text/event-stream' },
+                signal: controller.signal,
+            });
+            if (!resp.ok || !resp.body) {
+                throw new Error(`SSE HTTP ${resp.status}`);
+            }
+            const reader = resp.body.getReader();
+            const decoder = new TextDecoder('utf-8');
+            let buffer = '';
+            while (!closed) {
+                const { value, done } = await reader.read();
+                if (done) break;
+                buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+                let sepIdx;
+                while ((sepIdx = buffer.indexOf('\n\n')) !== -1) {
+                    const block = buffer.slice(0, sepIdx);
+                    buffer = buffer.slice(sepIdx + 2);
+                    const dataLines = [];
+                    for (const line of block.split('\n')) {
+                        if (line.startsWith('data:')) {
+                            dataLines.push(line.slice(5).replace(/^ /, ''));
+                        }
+                    }
+                    if (dataLines.length > 0 && !closed && typeof handle.onmessage === 'function') {
+                        handle.onmessage({ data: dataLines.join('\n') });
+                    }
+                }
+            }
+        } catch (err) {
+            if (!closed && typeof handle.onerror === 'function') {
+                handle.onerror(err);
+            }
+        }
+    })();
+    return handle;
+}
+
 // ============================================================
 //  Unified Dashboard — Core Orchestrator & State Management
 // ============================================================
@@ -288,10 +370,30 @@ function renderResults() {
         });
     });
     document.querySelectorAll('.btn-view-original').forEach(btn => {
-        btn.addEventListener('click', () => {
+        btn.addEventListener('click', async () => {
             const acc = btn.getAttribute('data-account');
             const uid = btn.getAttribute('data-uid');
-            if (acc && uid) window.open(`/agent/api/v1/email/html?account=${encodeURIComponent(acc)}&uid=${encodeURIComponent(uid)}`, '_blank');
+            if (!acc || !uid) return;
+            const previewWin = window.open('', '_blank', 'noopener');
+            try {
+                const resp = await fetch(`/agent/api/v1/email/html?account=${encodeURIComponent(acc)}&uid=${encodeURIComponent(uid)}`);
+                if (!resp.ok) {
+                    if (previewWin) previewWin.close();
+                    alert(`无法打开原始邮件 (${resp.status})`);
+                    return;
+                }
+                const html = await resp.text();
+                const blobUrl = URL.createObjectURL(new Blob([html], { type: 'text/html;charset=utf-8' }));
+                if (previewWin) {
+                    previewWin.location.href = blobUrl;
+                } else {
+                    window.open(blobUrl, '_blank', 'noopener');
+                }
+                setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+            } catch (e) {
+                if (previewWin) previewWin.close();
+                alert(`打开原始邮件失败: ${e.message || e}`);
+            }
         });
     });
     // Session: view messages -> switch to Chat Assistant drawer

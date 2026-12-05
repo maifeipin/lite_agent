@@ -77,7 +77,8 @@ function subscribeTaskStream(taskId) {
     if (typeof state !== 'undefined' && state.eventSource) {
         state.eventSource.close();
     }
-    const es = new EventSource(`/agent/api/v1/task/stream?task_id=${taskId}&session_id=dashboard_admin`);
+    const streamUrl = `/agent/api/v1/task/stream?task_id=${encodeURIComponent(taskId)}&session_id=dashboard_admin`;
+    const es = typeof createAuthEventSource === 'function' ? createAuthEventSource(streamUrl) : new EventSource(streamUrl);
     if (typeof state !== 'undefined') state.eventSource = es;
     const seenProgress = new Set();
     let lastMsg = '';

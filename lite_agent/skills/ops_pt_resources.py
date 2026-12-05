@@ -92,7 +92,7 @@ def _fetch(payload: dict) -> dict:
     },
     tags=["pt", "search", "readonly"],
     guest_ok=False,
-    guard_keywords=["PT", "种子", "做种", "搜片", "辅种", "磁力"],
+    guard_keywords=["PT", "种子", "做种", "搜片", "搜电影", "找剧", "辅种", "磁力"],
     guard_prompt="检索 PT 资源请调用 search_pt_resources；不要臆测站点、大小或做种数。",
     guard_threshold=1,
     side_effect=False,
