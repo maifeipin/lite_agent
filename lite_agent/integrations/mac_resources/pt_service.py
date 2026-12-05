@@ -120,19 +120,27 @@ def _published(value: Any) -> str:
 
 
 def _item_id(item: Dict[str, Any]) -> str:
-    """稳定 hash：同一资源跨请求一致，供阶段 3 req_id + item_id 二次复核。"""
+    """稳定 hash：同一资源跨请求一致，供阶段 3 req_id + item_id 二次复核。
+
+    必须同时包含 siteName 与 site：镜像/聚合站转载时 ptd 会保留相同的 site（原始发布站 id）
+    与 id，只有 siteName（搜索所在站）不同。只用 site|id|title|size 会导致跨站撞号，
+    使阶段 3 无法确定应推哪个站点的链接。
+    """
     # 不含 seeders：做种数会随时间变化，不能作为跨快照的稳定身份
     raw = "|".join(
-        str(item.get(k) or "") for k in ("site", "id", "title", "size")
+        str(item.get(k) or "") for k in ("siteName", "site", "id", "title", "size")
     )
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
 def _public_item(item: Dict[str, Any]) -> Dict[str, Any]:
-    """白名单裁剪：显式不输出 url / link / raw。"""
+    """白名单裁剪：显式不输出 url / link / raw。
+
+    不输出 `site`：它是原始发布站 id，镜像/聚合站转载时与搜索所在站不同，
+    容易让 LLM 与用户误判来源站。真实来源站以 `site_name` 表达。
+    """
     out: Dict[str, Any] = {
         "item_id": _item_id(item),
-        "site": _scrub(item.get("site")),
         "site_name": _scrub(item.get("siteName")),
         "title": _scrub(item.get("title")),
         "sub_title": _scrub(item.get("subTitle")),
@@ -205,7 +213,8 @@ def _summary(items: List[Dict[str, Any]], sites: List[str]) -> Dict[str, Any]:
         return seeds[min(len(seeds) - 1, int(len(seeds) * p))]
     by_site: Dict[str, int] = {}
     for x in items:
-        key = x.get("site_name") or x.get("site") or "?"
+        # 只按 site_name（搜索所在站）统计：公开项已不再输出语义易误解的 site
+        key = x.get("site_name") or "?"
         by_site[key] = by_site.get(key, 0) + 1
     return {
         # 基于实际返回结果的站点统计；某站 0 结果时不会计入（ptd 不回传空站详情）
@@ -255,7 +264,12 @@ def run_search(q: str = "", site: str = "", match: str = "",
             raise UpstreamError("ptd 输出结构异常（非数组）")
 
         req_id = uuid.uuid4().hex[:12]
-        searched_sites = sorted({str(x.get("site") or "") for x in raw_items if isinstance(x, dict)})
+        # 按 siteName（搜索所在站）统计；镜像/聚合站转载时 site 相同而 siteName 不同，
+        # 用 site 会把多个站错误压成一个。siteName 缺失时回退 site。
+        searched_sites = sorted({
+            str(x.get("siteName") or x.get("site") or "")
+            for x in raw_items if isinstance(x, dict)
+        })
         _save_snapshot(
             str(cfg["snapshot_dir"]), int(cfg["max_snapshots"]),
             {

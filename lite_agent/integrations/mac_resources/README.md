@@ -55,8 +55,12 @@ VPS1 侧地址用 `PT_MAC_GATEWAY_URL`（或 `config.json["mac_resources"]["gate
 - `match` 是对 **`title + sub_title`** 的正则（忽略大小写），点号可当通配符；
   中文剧名和「中字」标识常只在 `sub_title`，所以两者都扫。
 - 返回 `req_id / total_raw / total_matched / truncated / summary / items`。
-- `items` 白名单字段：`item_id, site, site_name, title, sub_title, category, size, size_bytes, seeders, leechers, completed, published`。
+- `items` 白名单字段：`item_id, site_name, title, sub_title, category, size, size_bytes, seeders, leechers, completed, published`。
   **不含 `url` / `link` / `raw`**，且所有字符串兜底洗掉 `passkey/authkey/token` 等查询参数。
+  也不含 `site`：它是**原始发布站 id**，镜像/聚合站转载时与搜索所在站不同，
+  容易误判来源站；真实来源站以 `site_name`（搜索所在站）表达。
+- `item_id` 哈希输入为 `siteName|site|id|title|size`（不含 seeders）：跨站唯一，
+  同一资源在镜像/聚合站转载时不会撞号，供阶段 3 `req_id + item_id` 二次复核。
 
 错误码：400 参数错误 / 403 鉴权失败 / 503 已有搜索在执行 / 502 ptd 失败 / 500 执行端异常。
 
