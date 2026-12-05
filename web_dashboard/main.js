@@ -78,6 +78,20 @@ function createAuthEventSource(url) {
                     }
                 }
             }
+            if (!closed && buffer.trim()) {
+                const dataLines = [];
+                for (const line of buffer.split('\n')) {
+                    if (line.startsWith('data:')) {
+                        dataLines.push(line.slice(5).replace(/^ /, ''));
+                    }
+                }
+                if (dataLines.length > 0 && typeof handle.onmessage === 'function') {
+                    handle.onmessage({ data: dataLines.join('\n') });
+                }
+            }
+            if (!closed && typeof handle.onerror === 'function') {
+                handle.onerror(new Error('SSE stream closed unexpectedly'));
+            }
         } catch (err) {
             if (!closed && typeof handle.onerror === 'function') {
                 handle.onerror(err);
@@ -85,6 +99,40 @@ function createAuthEventSource(url) {
         }
     })();
     return handle;
+}
+
+// Render untrusted raw email HTML in a strictly sandboxed opaque-origin iframe (no scripts, no same-origin)
+function openSandboxedEmailPreview(html) {
+    const existing = document.getElementById('sandboxed-email-preview-overlay');
+    if (existing) existing.remove();
+    const overlay = document.createElement('div');
+    overlay.id = 'sandboxed-email-preview-overlay';
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,0.65);display:flex;flex-direction:column;padding:20px;box-sizing:border-box;';
+
+    const bar = document.createElement('div');
+    bar.style.cssText = 'display:flex;justify-content:space-between;align-items:center;background:#1e293b;color:#f8fafc;padding:10px 16px;border-radius:8px 8px 0 0;font-size:14px;';
+    const title = document.createElement('span');
+    title.textContent = '原始邮件安全预览（沙箱隔离，已禁用脚本）';
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.textContent = '关闭';
+    closeBtn.style.cssText = 'background:#334155;color:#fff;border:0;padding:6px 14px;border-radius:6px;cursor:pointer;';
+    closeBtn.addEventListener('click', () => overlay.remove());
+    bar.appendChild(title);
+    bar.appendChild(closeBtn);
+
+    const iframe = document.createElement('iframe');
+    iframe.setAttribute('sandbox', '');
+    iframe.setAttribute('referrerpolicy', 'no-referrer');
+    iframe.style.cssText = 'flex:1;width:100%;border:0;background:#fff;border-radius:0 0 8px 8px;';
+    iframe.srcdoc = String(html || '');
+
+    overlay.addEventListener('click', (e) => {
+        if (e.target === overlay) overlay.remove();
+    });
+    overlay.appendChild(bar);
+    overlay.appendChild(iframe);
+    document.body.appendChild(overlay);
 }
 
 // ============================================================
@@ -374,24 +422,15 @@ function renderResults() {
             const acc = btn.getAttribute('data-account');
             const uid = btn.getAttribute('data-uid');
             if (!acc || !uid) return;
-            const previewWin = window.open('', '_blank', 'noopener');
             try {
                 const resp = await fetch(`/agent/api/v1/email/html?account=${encodeURIComponent(acc)}&uid=${encodeURIComponent(uid)}`);
                 if (!resp.ok) {
-                    if (previewWin) previewWin.close();
                     alert(`无法打开原始邮件 (${resp.status})`);
                     return;
                 }
                 const html = await resp.text();
-                const blobUrl = URL.createObjectURL(new Blob([html], { type: 'text/html;charset=utf-8' }));
-                if (previewWin) {
-                    previewWin.location.href = blobUrl;
-                } else {
-                    window.open(blobUrl, '_blank', 'noopener');
-                }
-                setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+                openSandboxedEmailPreview(html);
             } catch (e) {
-                if (previewWin) previewWin.close();
                 alert(`打开原始邮件失败: ${e.message || e}`);
             }
         });
