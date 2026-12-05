@@ -78,17 +78,7 @@ function createAuthEventSource(url) {
                     }
                 }
             }
-            if (!closed && buffer.trim()) {
-                const dataLines = [];
-                for (const line of buffer.split('\n')) {
-                    if (line.startsWith('data:')) {
-                        dataLines.push(line.slice(5).replace(/^ /, ''));
-                    }
-                }
-                if (dataLines.length > 0 && typeof handle.onmessage === 'function') {
-                    handle.onmessage({ data: dataLines.join('\n') });
-                }
-            }
+            // EOF: discard any unterminated SSE frame (missing trailing blank line) and report stream break
             if (!closed && typeof handle.onerror === 'function') {
                 handle.onerror(new Error('SSE stream closed unexpectedly'));
             }
@@ -101,7 +91,19 @@ function createAuthEventSource(url) {
     return handle;
 }
 
-// Render untrusted raw email HTML in a strictly sandboxed opaque-origin iframe (no scripts, no same-origin)
+// Build CSP-hardened srcdoc that blocks all external resource loading (images/CSS/scripts/fonts/frames)
+const EMAIL_PREVIEW_CSP = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; font-src data:;";
+
+function buildSandboxedEmailSrcdoc(html) {
+    const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${EMAIL_PREVIEW_CSP}">`;
+    const raw = String(html || '');
+    if (/<head\b[^>]*>/i.test(raw)) {
+        return raw.replace(/<head\b[^>]*>/i, (m) => `${m}${cspMeta}`);
+    }
+    return `<!DOCTYPE html><html><head><meta charset="utf-8">${cspMeta}</head><body>${raw}</body></html>`;
+}
+
+// Render untrusted raw email HTML in a strictly sandboxed opaque-origin iframe (no scripts, no remote resources)
 function openSandboxedEmailPreview(html) {
     const existing = document.getElementById('sandboxed-email-preview-overlay');
     if (existing) existing.remove();
@@ -112,7 +114,7 @@ function openSandboxedEmailPreview(html) {
     const bar = document.createElement('div');
     bar.style.cssText = 'display:flex;justify-content:space-between;align-items:center;background:#1e293b;color:#f8fafc;padding:10px 16px;border-radius:8px 8px 0 0;font-size:14px;';
     const title = document.createElement('span');
-    title.textContent = '原始邮件安全预览（沙箱隔离，已禁用脚本）';
+    title.textContent = '原始邮件安全预览（沙箱隔离，已禁用脚本与外部资源）';
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
     closeBtn.textContent = '关闭';
@@ -125,7 +127,7 @@ function openSandboxedEmailPreview(html) {
     iframe.setAttribute('sandbox', '');
     iframe.setAttribute('referrerpolicy', 'no-referrer');
     iframe.style.cssText = 'flex:1;width:100%;border:0;background:#fff;border-radius:0 0 8px 8px;';
-    iframe.srcdoc = String(html || '');
+    iframe.srcdoc = buildSandboxedEmailSrcdoc(html);
 
     overlay.addEventListener('click', (e) => {
         if (e.target === overlay) overlay.remove();
