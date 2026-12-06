@@ -80,6 +80,22 @@ def test_save_safe_attachment_image_and_audio_and_security_guards(tmp_path):
     assert not ok_sym and "符号链接" in err_sym
     assert list(outside.iterdir()) == []
 
+    # Reject symlinked ancestor directory between workspace root and bot cwd
+    ws_anc = tmp_path / "workspace_anc"
+    ws_anc.mkdir()
+    outside_sub = outside / "bot_dir"
+    outside_sub.mkdir()
+    os.symlink(str(outside), str(ws_anc / "linked_parent"))
+    ok_anc, _, err_anc = _save_safe_attachment(
+        cwd=str(ws_anc / "linked_parent" / "bot_dir"),
+        filename="escape2.png",
+        mime_type="image/png",
+        data_base64=png_b64,
+        workspace_roots=[str(ws_anc)],
+    )
+    assert not ok_anc and err_anc
+    assert list(outside_sub.iterdir()) == []
+
 
 def test_http_route_dispatch_bots_attachments_returns_201(tmp_path):
     """Verify real HTTP route handler handle_bots_sub_dispatch accepts POST /api/v1/pc-cli/bots/{id}/attachments."""

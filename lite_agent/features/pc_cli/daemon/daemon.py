@@ -29,6 +29,7 @@ from .env_probe import (
     detect_available_engines,
     discover_engine_models,
     list_safe_dirs,
+    open_safe_dir_fd,
     pin_workspace_roots,
     resolve_safe_cwd,
 )
@@ -88,22 +89,19 @@ def _save_safe_attachment(
     attach_dir = os.path.join(safe_cwd, ".pc_cli_attachments")
     final_path = os.path.join(attach_dir, final_name)
 
-    use_dir_fd = hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd and os.unlink in os.supports_dir_fd
+    use_dir_fd = os.name == "posix" and hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd and os.unlink in os.supports_dir_fd
     if use_dir_fd:
-        dir_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0)
+        ok_fd, attach_fd, pinned_attach_dir, fd_err = open_safe_dir_fd(
+            cwd,
+            workspace_roots,
+            pinned_roots=pinned_roots,
+            create_leaf=".pc_cli_attachments",
+        )
+        if not ok_fd or attach_fd < 0:
+            return False, {}, fd_err or "附件目录路径校验失败"
+        final_path = os.path.join(pinned_attach_dir, final_name)
         file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        cwd_fd = -1
-        attach_fd = -1
         try:
-            cwd_fd = os.open(safe_cwd, dir_flags)
-            try:
-                os.mkdir(".pc_cli_attachments", 0o700, dir_fd=cwd_fd)
-            except FileExistsError:
-                pass
-            try:
-                attach_fd = os.open(".pc_cli_attachments", dir_flags, dir_fd=cwd_fd)
-            except OSError:
-                return False, {}, "附件目录不允许为符号链接或非法目录"
             fd = os.open(final_name, file_flags, 0o600, dir_fd=attach_fd)
             with os.fdopen(fd, "wb") as fh:
                 fh.write(raw)
@@ -128,10 +126,7 @@ def _save_safe_attachment(
             except OSError:
                 pass
         finally:
-            if attach_fd >= 0:
-                os.close(attach_fd)
-            if cwd_fd >= 0:
-                os.close(cwd_fd)
+            os.close(attach_fd)
     else:
         if os.path.islink(attach_dir):
             return False, {}, "附件目录不允许为符号链接"

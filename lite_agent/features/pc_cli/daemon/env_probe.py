@@ -445,6 +445,85 @@ def ensure_safe_dir(
                 pass
 
 
+def open_safe_dir_fd(
+    target_dir: str,
+    roots: List[str],
+    *,
+    pinned_roots: Optional[List[PinnedWorkspaceRoot]] = None,
+    create_leaf: str = "",
+) -> Tuple[bool, int, str, str]:
+    """从固定白名单根目录句柄（或 /）出发，逐级以 O_DIRECTORY|O_NOFOLLOW 打开目录句柄，彻底消除祖先目录替换竞态。"""
+    cleaned = (target_dir or "").strip()
+    if not cleaned:
+        return False, -1, "", "目录路径不能为空"
+    if not (os.name == "posix" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")):
+        return False, -1, "", "当前平台不支持 dir_fd"
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    cur_fd = -1
+    cur_path = ""
+    try:
+        if pinned_roots is not None:
+            matched = _resolve_relative_parts_under_pinned(cleaned, pinned_roots)
+            if matched is None:
+                return False, -1, "", f"路径不在已固定的工作目录白名单内: {cleaned}"
+            pinned_root, root_fd, parts = matched
+            cur_fd = os.dup(root_fd)
+            cur_path = pinned_root
+        else:
+            anchored = _resolve_relative_parts_under_raw_roots(cleaned, roots)
+            if anchored is None:
+                return False, -1, "", f"路径不在允许的工作目录白名单内: {cleaned}"
+            abs_root, parts = anchored
+            root_parts = [p for p in abs_root.split(os.sep) if p]
+            cur_fd = os.open(os.sep, flags)
+            cur_path = os.sep
+            for rpart in root_parts:
+                try:
+                    next_fd = os.open(rpart, flags, dir_fd=cur_fd)
+                except OSError as e:
+                    return False, -1, "", f"拒绝通过符号链接或无效根目录访问: {abs_root} ({e})"
+                os.close(cur_fd)
+                cur_fd = next_fd
+                cur_path = os.path.join(cur_path, rpart)
+
+        for part in parts:
+            try:
+                next_fd = os.open(part, flags, dir_fd=cur_fd)
+            except OSError as e:
+                return False, -1, "", f"拒绝通过符号链接或不存在的祖先目录访问: {os.path.join(cur_path, part)} ({e})"
+            os.close(cur_fd)
+            cur_fd = next_fd
+            cur_path = os.path.join(cur_path, part)
+
+        if create_leaf:
+            if "/" in create_leaf or "\\" in create_leaf or create_leaf in (".", ".."):
+                return False, -1, "", "非法的子目录名"
+            try:
+                os.mkdir(create_leaf, 0o700, dir_fd=cur_fd)
+            except FileExistsError:
+                pass
+            try:
+                leaf_fd = os.open(create_leaf, flags, dir_fd=cur_fd)
+            except OSError as e:
+                return False, -1, "", f"附件目录不允许为符号链接或非法目录: {e}"
+            os.close(cur_fd)
+            cur_fd = leaf_fd
+            cur_path = os.path.join(cur_path, create_leaf)
+
+        out_fd = cur_fd
+        cur_fd = -1
+        return True, out_fd, cur_path, ""
+    except OSError as e:
+        return False, -1, "", f"安全打开目录失败: {e}"
+    finally:
+        if cur_fd >= 0:
+            try:
+                os.close(cur_fd)
+            except OSError:
+                pass
+
+
 def list_safe_dirs(
     req_path: str,
     roots: List[str],
