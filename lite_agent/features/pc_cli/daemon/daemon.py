@@ -89,66 +89,47 @@ def _save_safe_attachment(
     attach_dir = os.path.join(safe_cwd, ".pc_cli_attachments")
     final_path = os.path.join(attach_dir, final_name)
 
-    use_dir_fd = os.name == "posix" and hasattr(os, "O_DIRECTORY") and os.open in os.supports_dir_fd and os.unlink in os.supports_dir_fd
-    if use_dir_fd:
-        ok_fd, attach_fd, pinned_attach_dir, fd_err = open_safe_dir_fd(
-            cwd,
-            workspace_roots,
-            pinned_roots=pinned_roots,
-            create_leaf=".pc_cli_attachments",
-        )
-        if not ok_fd or attach_fd < 0:
-            return False, {}, fd_err or "附件目录路径校验失败"
-        final_path = os.path.join(pinned_attach_dir, final_name)
-        file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        try:
-            fd = os.open(final_name, file_flags, 0o600, dir_fd=attach_fd)
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(raw)
-            # Prune oldest regular files strictly via pinned attach_fd (TOCTOU-free)
-            try:
-                regular_entries = []
-                for name in os.listdir(attach_fd):
-                    if name.startswith("."):
-                        continue
-                    try:
-                        st = os.stat(name, dir_fd=attach_fd, follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if (st.st_mode & 0o170000) == 0o100000:  # S_ISREG
-                        regular_entries.append((st.st_mtime, name))
-                regular_entries.sort(reverse=True)
-                for _, old_name in regular_entries[_MAX_STORED_ATTACHMENTS:]:
-                    try:
-                        os.unlink(old_name, dir_fd=attach_fd)
-                    except OSError:
-                        pass
-            except OSError:
-                pass
-        finally:
-            os.close(attach_fd)
-    else:
-        if os.path.islink(attach_dir):
-            return False, {}, "附件目录不允许为符号链接"
-        os.makedirs(attach_dir, mode=0o700, exist_ok=True)
-        safe_attach_dir = resolve_safe_cwd(attach_dir, workspace_roots, pinned_roots=pinned_roots)
-        if not safe_attach_dir or os.path.islink(attach_dir):
-            return False, {}, "附件目录路径校验失败，超出允许的工作区范围"
-        final_path = os.path.join(safe_attach_dir, final_name)
-        fd = os.open(final_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    use_dir_fd = os.name == "posix" and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd and os.unlink in os.supports_dir_fd
+    if not use_dir_fd:
+        # 对齐 env_probe.ensure_safe_dir：无 POSIX dir_fd + O_NOFOLLOW 的平台（如 Windows）保持 fail-closed，避免字符串路径 TOCTOU
+        return False, {}, "当前平台暂不支持附件上传落盘（仅支持具备 dir_fd/O_NOFOLLOW 隔离能力的 POSIX 节点）"
+
+    ok_fd, attach_fd, pinned_attach_dir, fd_err = open_safe_dir_fd(
+        cwd,
+        workspace_roots,
+        pinned_roots=pinned_roots,
+        create_leaf=".pc_cli_attachments",
+    )
+    if not ok_fd or attach_fd < 0:
+        return False, {}, fd_err or "附件目录路径校验失败"
+    final_path = os.path.join(pinned_attach_dir, final_name)
+    file_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    try:
+        fd = os.open(final_name, file_flags, 0o600, dir_fd=attach_fd)
         with os.fdopen(fd, "wb") as fh:
             fh.write(raw)
+        # Prune oldest regular files strictly via pinned attach_fd (TOCTOU-free)
         try:
-            entries = sorted(
-                (os.path.join(safe_attach_dir, f) for f in os.listdir(safe_attach_dir) if not f.startswith(".")),
-                key=os.path.getmtime,
-                reverse=True,
-            )
-            for old in entries[_MAX_STORED_ATTACHMENTS:]:
-                if not os.path.islink(old) and os.path.isfile(old):
-                    os.unlink(old)
+            regular_entries = []
+            for name in os.listdir(attach_fd):
+                if name.startswith("."):
+                    continue
+                try:
+                    st = os.stat(name, dir_fd=attach_fd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if (st.st_mode & 0o170000) == 0o100000:  # S_ISREG
+                    regular_entries.append((st.st_mtime, name))
+            regular_entries.sort(reverse=True)
+            for _, old_name in regular_entries[_MAX_STORED_ATTACHMENTS:]:
+                try:
+                    os.unlink(old_name, dir_fd=attach_fd)
+                except OSError:
+                    pass
         except OSError:
             pass
+    finally:
+        os.close(attach_fd)
 
     return True, {"path": final_path, "filename": final_name, "mime_type": mime, "kind": kind, "size": len(raw)}, ""
 
