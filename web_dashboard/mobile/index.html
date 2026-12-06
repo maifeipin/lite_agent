@@ -294,7 +294,17 @@
               >
                 {{ voiceState === 'transcribing' && voiceTarget === 'prompt' ? '⏳' : (voiceState === 'recording' && voiceTarget === 'prompt' ? '⏹' : '🎙') }}
               </button>
-              <button class="btn btn-primary desktop-send-btn" :disabled="sending || (!promptInput.trim() && pendingAttachments.length === 0)" @click="handleSendPrompt">
+              <button
+                v-if="isActiveBotBusy"
+                type="button"
+                class="btn btn-danger desktop-send-btn"
+                :disabled="cancelling"
+                @click="handleCancel"
+                title="停止当前运行中的回合"
+              >
+                {{ cancelling ? '停止中...' : '■ 停止' }}
+              </button>
+              <button v-else class="btn btn-primary desktop-send-btn" :disabled="sending || (!promptInput.trim() && pendingAttachments.length === 0)" @click="handleSendPrompt">
                 {{ sending ? '发送中...' : '发送' }}
               </button>
             </footer>
@@ -861,7 +871,17 @@
         >
           {{ voiceState === 'transcribing' && voiceTarget === 'prompt' ? '⏳' : (voiceState === 'recording' && voiceTarget === 'prompt' ? '⏹' : '🎙') }}
         </button>
-        <button class="btn btn-primary" :disabled="sending || updatingApprovalMode || (!promptInput.trim() && pendingAttachments.length === 0)" @click="handleSendPrompt">
+        <button
+          v-if="isActiveBotBusy"
+          type="button"
+          class="btn btn-danger"
+          :disabled="cancelling"
+          @click="handleCancel"
+          title="停止当前运行中的回合"
+        >
+          {{ cancelling ? '停止中...' : '■ 停止' }}
+        </button>
+        <button v-else class="btn btn-primary" :disabled="sending || updatingApprovalMode || (!promptInput.trim() && pendingAttachments.length === 0)" @click="handleSendPrompt">
           发送
         </button>
       </footer>

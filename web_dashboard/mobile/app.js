@@ -902,6 +902,7 @@ const app = createApp({
           throw new Error('已切换会话，已取消本次发送');
         }
         await sendTurn(targetBotId, finalPrompt, src);
+        lastTurnSentAt = Date.now();
         promptInput.value = '';
         promptInputSource.value = 'text';
         clearPendingAttachments();
@@ -973,13 +974,24 @@ const app = createApp({
       showToast(meta ? `识别完成 (${meta})` : '离线语音识别完成', 3500);
     };
 
+    const cancelling = ref(false);
+    let lastTurnSentAt = 0;
+    const isActiveBotBusy = computed(() => Boolean(
+      activeBot.value && (activeBot.value.status === 'running' || activeBot.value.status === 'waiting_approval')
+    ));
+
     async function handleCancel() {
-      if (!store.activeBotId) return;
+      if (!store.activeBotId || cancelling.value) return;
+      // 防止刚点「发送」后手抖双击立即把刚发出的回合停掉
+      if (Date.now() - lastTurnSentAt < 400) return;
+      cancelling.value = true;
       try {
         const res = await cancelTurn(store.activeBotId);
         showToast(res.forced ? '节点离线，已强制重置状态' : '已下发中止指令');
       } catch (e) {
         showToast(e.message);
+      } finally {
+        cancelling.value = false;
       }
     }
 
@@ -1724,6 +1736,8 @@ const app = createApp({
       voiceState,
       voiceTarget,
       handleCancel,
+      cancelling,
+      isActiveBotBusy,
       handleApproval,
       formatApprovalFullDetail,
       updatingApprovalMode,
