@@ -32,6 +32,7 @@ import {
   subscribeBotOnWs,
   updateBot,
   updateNoteRules,
+  uploadBotAttachment,
 } from './store.js?v=21';
 
 function escapeHtml(raw) {
@@ -697,9 +698,129 @@ const app = createApp({
       }
     }
 
+    const pendingAttachments = ref([]);
+    const attachmentInputRef = ref(null);
+    let _attSeq = 0;
+    const MAX_ATTACHMENT_BYTES = 2.5 * 1024 * 1024;
+    const MAX_PENDING_ATTACHMENTS = 5;
+
+    function readFileAsBase64(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = String(reader.result || '');
+          const comma = result.indexOf(',');
+          resolve(comma >= 0 ? result.slice(comma + 1) : result);
+        };
+        reader.onerror = () => reject(new Error('读取附件失败'));
+        reader.readAsDataURL(file);
+      });
+    }
+
+    async function addAttachmentFiles(files) {
+      const list = Array.from(files || []).filter(Boolean);
+      if (list.length === 0) return;
+      for (const file of list) {
+        if (pendingAttachments.value.length >= MAX_PENDING_ATTACHMENTS) {
+          showToast(`单次最多附加 ${MAX_PENDING_ATTACHMENTS} 个文件`);
+          break;
+        }
+        const mime = String(file.type || '').toLowerCase();
+        const isImg = mime.startsWith('image/');
+        const isAud = mime.startsWith('audio/');
+        if (!isImg && !isAud) {
+          showToast(`不支持的文件类型：${file.name || mime || '未知'}（仅支持图片与音频）`);
+          continue;
+        }
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+          showToast(`文件过大：${file.name || '附件'} 超过 2.5 MB 限制`);
+          continue;
+        }
+        try {
+          const dataBase64 = await readFileAsBase64(file);
+          const ext = (mime.split('/')[1] || (isImg ? 'png' : 'mp3')).replace(/[^a-z0-9]/g, '') || (isImg ? 'png' : 'mp3');
+          const filename = file.name || `${isImg ? 'pasted-image' : 'pasted-audio'}-${Date.now()}.${ext}`;
+          const previewUrl = isImg && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+            ? URL.createObjectURL(file)
+            : '';
+          pendingAttachments.value.push({
+            id: `att_${++_attSeq}_${Date.now()}`,
+            kind: isImg ? 'image' : 'audio',
+            filename,
+            mimeType: mime,
+            size: file.size || 0,
+            previewUrl,
+            dataBase64,
+          });
+        } catch (e) {
+          showToast(e.message || '读取粘贴附件失败');
+        }
+      }
+    }
+
+    function handlePromptPaste(event) {
+      const cd = event && event.clipboardData;
+      if (!cd) return;
+      const mediaFiles = [];
+      if (cd.items && cd.items.length > 0) {
+        for (const item of Array.from(cd.items)) {
+          if (item.kind === 'file' && (String(item.type || '').startsWith('image/') || String(item.type || '').startsWith('audio/'))) {
+            const f = item.getAsFile();
+            if (f) mediaFiles.push(f);
+          }
+        }
+      } else if (cd.files && cd.files.length > 0) {
+        for (const f of Array.from(cd.files)) {
+          if (String(f.type || '').startsWith('image/') || String(f.type || '').startsWith('audio/')) {
+            mediaFiles.push(f);
+          }
+        }
+      }
+      if (mediaFiles.length > 0) {
+        event.preventDefault();
+        addAttachmentFiles(mediaFiles);
+      }
+    }
+
+    function triggerAttachmentPicker() {
+      if (attachmentInputRef.value) {
+        attachmentInputRef.value.value = '';
+        attachmentInputRef.value.click();
+      }
+    }
+
+    function handleAttachmentFileSelect(event) {
+      const files = event && event.target && event.target.files;
+      if (files && files.length > 0) {
+        addAttachmentFiles(files);
+      }
+      if (event && event.target) {
+        event.target.value = '';
+      }
+    }
+
+    function removePendingAttachment(id) {
+      const idx = pendingAttachments.value.findIndex((a) => a.id === id);
+      if (idx < 0) return;
+      const [removed] = pendingAttachments.value.splice(idx, 1);
+      if (removed && removed.previewUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+        URL.revokeObjectURL(removed.previewUrl);
+      }
+    }
+
+    function clearPendingAttachments() {
+      for (const att of pendingAttachments.value) {
+        if (att && att.previewUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+          URL.revokeObjectURL(att.previewUrl);
+        }
+      }
+      pendingAttachments.value = [];
+    }
+
     async function handleSendPrompt() {
       const text = promptInput.value.trim();
-      if (!text || !store.activeBotId || sending.value || updatingApprovalMode.value) {
+      const attachmentsToSend = pendingAttachments.value.slice();
+      if ((!text && attachmentsToSend.length === 0) || !store.activeBotId || sending.value || updatingApprovalMode.value) {
         if (updatingApprovalMode.value) {
           showToast('正在切换审批模式，请稍候再发送');
         }
@@ -710,6 +831,27 @@ const app = createApp({
       try {
         // 发送回合前实时回源复核所有 [[kb:note:<id>]] / [[kb:ebook:<id>]] 引用，并按服务端最新内容展开
         let finalPrompt = text;
+        if (attachmentsToSend.length > 0) {
+          const uploadedLines = [];
+          for (const att of attachmentsToSend) {
+            const up = await uploadBotAttachment(store.activeBotId, {
+              filename: att.filename,
+              mimeType: att.mimeType,
+              dataBase64: att.dataBase64,
+            });
+            if (!up || !up.success || !up.path) {
+              throw new Error((up && up.error) || `附件 ${att.filename} 上传失败`);
+            }
+            if (att.kind === 'image') {
+              uploadedLines.push(`【附带图片：${att.filename}】本地路径：${up.path}（请直接读取并分析该图片）`);
+            } else {
+              uploadedLines.push(`【附带音频：${att.filename}】本地路径：${up.path}（请读取或转写该音频内容）`);
+            }
+          }
+          finalPrompt = finalPrompt
+            ? `${finalPrompt}\n\n${uploadedLines.join('\n')}`
+            : uploadedLines.join('\n');
+        }
         const noteMatches = Array.from(text.matchAll(/\[\[kb:note:(\d+)(?:\|[^\]]*)?\]\]/g));
         if (noteMatches.length > 0) {
           const uniqueIds = Array.from(new Set(noteMatches.map((m) => Number(m[1]))));
@@ -749,6 +891,7 @@ const app = createApp({
         await sendTurn(store.activeBotId, finalPrompt, src);
         promptInput.value = '';
         promptInputSource.value = 'text';
+        clearPendingAttachments();
         scrollToBottom();
       } catch (e) {
         showToast(e.message || '发送失败');
@@ -1617,6 +1760,12 @@ const app = createApp({
       handleToggleNoteNoQuote,
       handleExcludeNoteFromIndex,
       quoteNoteToInput,
+      pendingAttachments,
+      attachmentInputRef,
+      handlePromptPaste,
+      triggerAttachmentPicker,
+      handleAttachmentFileSelect,
+      removePendingAttachment,
       refreshAll,
       showToast,
     };

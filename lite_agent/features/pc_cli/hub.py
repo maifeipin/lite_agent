@@ -53,6 +53,8 @@ class PcCliHub:
         self._clients: Dict[str, Tuple[Optional[str], SendFunc]] = {}
         # req_id -> (Event, response_holder)
         self._dir_waiters: Dict[str, Tuple[threading.Event, Dict[str, Any]]] = {}
+        # req_id -> (Event, attachment_upload_holder)
+        self._attachment_waiters: Dict[str, Tuple[threading.Event, Dict[str, Any]]] = {}
         # approval_id -> (Event, ack_holder)
         self._approval_ack_waiters: Dict[str, Tuple[threading.Event, Dict[str, Any]]] = {}
         # turn_id -> conn_id（绑定回合所属的 Daemon 连接，防跨连接串扰）
@@ -78,6 +80,10 @@ class PcCliHub:
                 holder["error"] = "hub_closing"
                 ev.set()
             self._dir_waiters.clear()
+            for ev, holder in self._attachment_waiters.values():
+                holder["error"] = "hub_closing"
+                ev.set()
+            self._attachment_waiters.clear()
             for ev, holder in self._approval_ack_waiters.values():
                 holder["accepted"] = False
                 holder["reason"] = "hub_closing"
@@ -498,6 +504,34 @@ class PcCliHub:
             holder["error"] = str(payload["error"])
         ev.set()
 
+    def handle_daemon_attachment_upload_result(
+        self,
+        payload: Dict[str, Any],
+        sender_node_id: Optional[str] = None,
+        conn_id: Optional[str] = None,
+    ) -> None:
+        req_id = str(payload.get("req_id") or "")
+        with self._lock:
+            waiter = self._attachment_waiters.get(req_id)
+        if not waiter:
+            return
+        ev, holder = waiter
+        expected_node = holder.get("_expected_node_id")
+        if sender_node_id and expected_node and sender_node_id != expected_node:
+            logger.warning(f"拒绝跨节点 attachment.upload_result: sender={sender_node_id} expected={expected_node}")
+            return
+        if sender_node_id and not self._is_active_daemon_conn(sender_node_id, conn_id):
+            return
+        if payload.get("error"):
+            holder["error"] = str(payload["error"])
+        else:
+            holder["path"] = str(payload.get("path") or "")
+            holder["filename"] = str(payload.get("filename") or "")
+            holder["mime_type"] = str(payload.get("mime_type") or "")
+            holder["kind"] = str(payload.get("kind") or "")
+            holder["size"] = int(payload.get("size") or 0)
+        ev.set()
+
     def handle_job_observation(self, message: Dict[str, Any]) -> str:
         raw_bot = str(message.get("bot_id") or "")[:100]
         raw_node = str(message.get("node_id") or "")[:100]
@@ -746,6 +780,81 @@ class PcCliHub:
         finally:
             with self._lock:
                 self._dir_waiters.pop(req_id, None)
+
+    ALLOWED_ATTACHMENT_MIMES: Dict[str, Tuple[str, str]] = {
+        "image/png": ("image", "png"),
+        "image/jpeg": ("image", "jpg"),
+        "image/webp": ("image", "webp"),
+        "image/gif": ("image", "gif"),
+        "audio/mpeg": ("audio", "mp3"),
+        "audio/mp3": ("audio", "mp3"),
+        "audio/wav": ("audio", "wav"),
+        "audio/x-wav": ("audio", "wav"),
+        "audio/mp4": ("audio", "m4a"),
+        "audio/m4a": ("audio", "m4a"),
+        "audio/x-m4a": ("audio", "m4a"),
+        "audio/ogg": ("audio", "ogg"),
+        "audio/webm": ("audio", "webm"),
+        "audio/aac": ("audio", "aac"),
+        "audio/flac": ("audio", "flac"),
+    }
+    MAX_ATTACHMENT_BASE64_LEN = 3_600_000  # ~2.5 MiB binary, safely below 4 MiB WS frame limit
+
+    def upload_bot_attachment(
+        self,
+        bot_id: str,
+        *,
+        filename: str,
+        mime_type: str,
+        data_base64: str,
+        timeout: float = 15.0,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        bot = self.repo.get_bot(bot_id)
+        if not bot:
+            return False, {"error": f"Bot '{bot_id}' 不存在"}
+        node_id = str(bot.get("node_id") or "")
+        if not self.is_node_online(node_id):
+            return False, {"error": f"节点 '{node_id}' 当前不在线"}
+        mime = str(mime_type or "").split(";", 1)[0].strip().lower()
+        if mime not in self.ALLOWED_ATTACHMENT_MIMES:
+            return False, {"error": f"不支持的附件类型: {mime or 'unknown'}"}
+        b64 = str(data_base64 or "").strip()
+        if not b64 or len(b64) > self.MAX_ATTACHMENT_BASE64_LEN:
+            return False, {"error": "附件为空或超过大小限制（单文件最大 2.5 MB）"}
+        req_id = f"att_{uuid.uuid4().hex[:10]}"
+        ev = threading.Event()
+        holder: Dict[str, Any] = {"_expected_node_id": node_id}
+        with self._lock:
+            self._attachment_waiters[req_id] = (ev, holder)
+        try:
+            req_msg: Dict[str, Any] = {
+                "type": "attachment.upload_request",
+                "req_id": req_id,
+                "bot_id": bot_id,
+                "cwd": str(bot.get("cwd") or ""),
+                "filename": str(filename or "attachment")[:120],
+                "mime_type": mime,
+                "data_base64": b64,
+            }
+            sent = self._send_to_daemon(node_id, req_msg)
+            if not sent:
+                return False, {"error": f"向节点 '{node_id}' 发送附件失败"}
+            if not ev.wait(timeout=timeout):
+                return False, {"error": "上传附件到 PC 节点超时（请确认本机 Daemon 已更新并在线）"}
+            if holder.get("error"):
+                return False, {"error": holder["error"]}
+            return True, {
+                "bot_id": bot_id,
+                "node_id": node_id,
+                "path": holder.get("path", ""),
+                "filename": holder.get("filename", ""),
+                "mime_type": holder.get("mime_type", mime),
+                "kind": holder.get("kind", self.ALLOWED_ATTACHMENT_MIMES[mime][0]),
+                "size": holder.get("size", 0),
+            }
+        finally:
+            with self._lock:
+                self._attachment_waiters.pop(req_id, None)
 
     def create_bot(
         self,

@@ -16,6 +16,7 @@ from lite_agent.features.pc_cli.manager import PcCliManager
 from lite_agent.features.pc_cli.stats import collect_dashboard_stats
 
 MAX_BODY_BYTES = 2 * 1024 * 1024  # 2MB
+MAX_ATTACHMENT_BODY_BYTES = 4 * 1024 * 1024  # 4MB (~2.5MB binary base64)
 
 
 def _send_json(handler: Any, status_code: int, data: Dict[str, Any]) -> None:
@@ -27,13 +28,13 @@ def _send_json(handler: Any, status_code: int, data: Dict[str, Any]) -> None:
     handler.wfile.write(json.dumps(data, ensure_ascii=False).encode("utf-8"))
 
 
-def _read_body_json(handler: Any) -> Dict[str, Any]:
+def _read_body_json(handler: Any, max_bytes: int = MAX_BODY_BYTES) -> Dict[str, Any]:
     raw_len = handler.headers.get("Content-Length", "0")
     content_len = int(raw_len) if str(raw_len).isdigit() else 0
     if content_len <= 0:
         return {}
-    if content_len > MAX_BODY_BYTES:
-        _send_json(handler, 413, {"error": f"请求体过大 ({content_len} > {MAX_BODY_BYTES})"})
+    if content_len > max_bytes:
+        _send_json(handler, 413, {"error": f"请求体过大 ({content_len} > {max_bytes})"})
         raise ValueError("Payload too large")
     body = handler.rfile.read(content_len)
     return json.loads(body.decode("utf-8"))
@@ -190,6 +191,23 @@ def handle_bots_sub_dispatch(handler: Any, parsed_url: Any, hub: PcCliHub) -> No
             bot_id=bot_id,
             prompt=str(body.get("prompt") or ""),
             input_source=str(body.get("input_source") or "text"),
+        )
+        _send_json(handler, 201 if ok else 400, {"success": ok, **res})
+        return
+
+    if action == "attachments" and method == "POST":
+        try:
+            body = _read_body_json(handler, max_bytes=MAX_ATTACHMENT_BODY_BYTES)
+        except ValueError:
+            return
+        except Exception as e:
+            _send_json(handler, 400, {"error": f"无效 JSON: {e}"})
+            return
+        ok, res = hub.upload_bot_attachment(
+            bot_id=bot_id,
+            filename=str(body.get("filename") or ""),
+            mime_type=str(body.get("mime_type") or ""),
+            data_base64=str(body.get("data_base64") or ""),
         )
         _send_json(handler, 201 if ok else 400, {"success": ok, **res})
         return

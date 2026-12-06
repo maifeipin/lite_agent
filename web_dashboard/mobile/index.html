@@ -14,6 +14,7 @@
 <body>
   <div id="app" v-cloak>
     <div class="toast" v-if="store.toastMsg">{{ store.toastMsg }}</div>
+    <input ref="attachmentInputRef" type="file" accept="image/*,audio/*" multiple style="display:none;" @change="handleAttachmentFileSelect" />
 
     <!-- 桌面宽屏分栏工作台（左侧常驻 Bot 列表 + 右侧实时对话 / 看板 / AI 总管） -->
     <div class="desktop-shell" v-if="isDesktop">
@@ -266,14 +267,24 @@
               </div>
             </div>
 
+            <div v-if="pendingAttachments.length > 0" class="composer-attachments" style="display:flex;flex-wrap:wrap;gap:8px;padding:6px 12px 0;background:var(--surface);">
+              <div v-for="att in pendingAttachments" :key="att.id" style="display:inline-flex;align-items:center;gap:6px;padding:4px 8px;border:1px solid var(--border);border-radius:8px;background:var(--bg);font-size:12px;max-width:220px;">
+                <img v-if="att.kind === 'image' && att.previewUrl" :src="att.previewUrl" alt="" style="width:28px;height:28px;object-fit:cover;border-radius:4px;" />
+                <span v-else>🎵</span>
+                <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{{ att.filename }}</span>
+                <button type="button" class="btn btn-xs" style="padding:0 5px;line-height:1.4;" @click="removePendingAttachment(att.id)" aria-label="移除附件">×</button>
+              </div>
+            </div>
             <footer class="composer desktop-composer">
               <textarea
                 v-model="promptInput"
                 rows="2"
-                placeholder="输入指令发送给 PC CLI... (Ctrl+Enter / Cmd+Enter 发送)"
+                placeholder="输入指令发送给 PC CLI... 支持粘贴图片/音频 (Ctrl+Enter / Cmd+Enter 发送)"
+                @paste="handlePromptPaste"
                 @keydown.ctrl.enter.prevent="handleSendPrompt"
                 @keydown.meta.enter.prevent="handleSendPrompt"
               ></textarea>
+              <button type="button" class="btn btn-icon" title="上传图片或音频" aria-label="上传图片或音频" :disabled="sending" @click="triggerAttachmentPicker">📎</button>
               <button
                 v-if="hasNativeVoice"
                 class="btn btn-icon"
@@ -283,7 +294,7 @@
               >
                 {{ voiceState === 'transcribing' && voiceTarget === 'prompt' ? '⏳' : (voiceState === 'recording' && voiceTarget === 'prompt' ? '⏹' : '🎙') }}
               </button>
-              <button class="btn btn-primary desktop-send-btn" :disabled="sending || !promptInput.trim()" @click="handleSendPrompt">
+              <button class="btn btn-primary desktop-send-btn" :disabled="sending || (!promptInput.trim() && pendingAttachments.length === 0)" @click="handleSendPrompt">
                 {{ sending ? '发送中...' : '发送' }}
               </button>
             </footer>
@@ -822,14 +833,24 @@
         </div>
       </div>
 
-      <!-- 底部输入栏（预留麦克风语音按钮槽位） -->
+      <div v-if="pendingAttachments.length > 0" class="composer-attachments" style="display:flex;flex-wrap:wrap;gap:6px;padding:6px 10px 0;background:var(--surface);">
+        <div v-for="att in pendingAttachments" :key="att.id" style="display:inline-flex;align-items:center;gap:5px;padding:3px 7px;border:1px solid var(--border);border-radius:8px;background:var(--bg);font-size:12px;max-width:190px;">
+          <img v-if="att.kind === 'image' && att.previewUrl" :src="att.previewUrl" alt="" style="width:24px;height:24px;object-fit:cover;border-radius:4px;" />
+          <span v-else>🎵</span>
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">{{ att.filename }}</span>
+          <button type="button" class="btn btn-xs" style="padding:0 4px;" @click="removePendingAttachment(att.id)" aria-label="移除附件">×</button>
+        </div>
+      </div>
+      <!-- 底部输入栏（支持粘贴/选择图片与音频 + 麦克风语音按钮） -->
       <footer class="composer">
         <textarea
           v-model="promptInput"
           rows="1"
-          placeholder="输入指令发送给 PC CLI..."
+          placeholder="输入指令或粘贴图片/音频..."
+          @paste="handlePromptPaste"
           @keydown.ctrl.enter.prevent="handleSendPrompt"
         ></textarea>
+        <button type="button" class="btn btn-icon" title="上传图片或音频" aria-label="上传图片或音频" :disabled="sending" @click="triggerAttachmentPicker">📎</button>
         <button
           class="btn btn-icon"
           :class="{ 'btn-voice-recording': voiceState === 'recording' && voiceTarget === 'prompt', 'btn-voice-busy': voiceState === 'transcribing' && voiceTarget === 'prompt' }"
@@ -840,7 +861,7 @@
         >
           {{ voiceState === 'transcribing' && voiceTarget === 'prompt' ? '⏳' : (voiceState === 'recording' && voiceTarget === 'prompt' ? '⏹' : '🎙') }}
         </button>
-        <button class="btn btn-primary" :disabled="sending || updatingApprovalMode || !promptInput.trim()" @click="handleSendPrompt">
+        <button class="btn btn-primary" :disabled="sending || updatingApprovalMode || (!promptInput.trim() && pendingAttachments.length === 0)" @click="handleSendPrompt">
           发送
         </button>
       </footer>

@@ -6,12 +6,16 @@ Win/Mac 本地 PC CLI 守护进程主程序 (daemon.daemon).
 from __future__ import annotations
 
 import asyncio
+import base64
 import collections
 import json
 import logging
+import os
+import re
 import sys
+import time
 import uuid
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 from ._ws_client import StdlibWsClient
 from .adapters.agy_adapter import AgyCliAdapter
@@ -30,6 +34,78 @@ from .env_probe import (
 )
 
 logger = logging.getLogger("pc_cli.daemon")
+
+_ALLOWED_ATTACHMENT_MIMES: Dict[str, Tuple[str, str]] = {
+    "image/png": ("image", "png"),
+    "image/jpeg": ("image", "jpg"),
+    "image/webp": ("image", "webp"),
+    "image/gif": ("image", "gif"),
+    "audio/mpeg": ("audio", "mp3"),
+    "audio/mp3": ("audio", "mp3"),
+    "audio/wav": ("audio", "wav"),
+    "audio/x-wav": ("audio", "wav"),
+    "audio/mp4": ("audio", "m4a"),
+    "audio/m4a": ("audio", "m4a"),
+    "audio/x-m4a": ("audio", "m4a"),
+    "audio/ogg": ("audio", "ogg"),
+    "audio/webm": ("audio", "webm"),
+    "audio/aac": ("audio", "aac"),
+    "audio/flac": ("audio", "flac"),
+}
+_MAX_ATTACHMENT_BYTES = 2_621_440  # 2.5 MiB
+_MAX_STORED_ATTACHMENTS = 50
+_SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9._\u4e00-\u9fff-]+")
+
+
+def _save_safe_attachment(
+    cwd: str,
+    filename: str,
+    mime_type: str,
+    data_base64: str,
+    workspace_roots: list[str],
+    *,
+    pinned_roots: list[PinnedWorkspaceRoot] | None = None,
+) -> Tuple[bool, Dict[str, Any], str]:
+    safe_cwd = resolve_safe_cwd(cwd, workspace_roots, pinned_roots=pinned_roots)
+    if not safe_cwd:
+        return False, {}, "Bot 工作目录不在允许的白名单根目录内"
+    mime = str(mime_type or "").split(";", 1)[0].strip().lower()
+    if mime not in _ALLOWED_ATTACHMENT_MIMES:
+        return False, {}, f"不支持的附件类型: {mime or 'unknown'}"
+    kind, ext = _ALLOWED_ATTACHMENT_MIMES[mime]
+    try:
+        raw = base64.b64decode(str(data_base64 or ""), validate=True)
+    except Exception:
+        return False, {}, "附件 base64 数据无效"
+    if not raw or len(raw) > _MAX_ATTACHMENT_BYTES:
+        return False, {}, f"附件大小超出限制（最大 {_MAX_ATTACHMENT_BYTES // (1024 * 1024):.1f} MB）"
+
+    base_name = os.path.basename(str(filename or kind))
+    stem = os.path.splitext(base_name)[0]
+    safe_stem = _SAFE_STEM_RE.sub("_", stem).strip("._")[:50] or kind
+    attach_dir = os.path.join(safe_cwd, ".pc_cli_attachments")
+    os.makedirs(attach_dir, mode=0o700, exist_ok=True)
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    final_name = f"{ts}_{uuid.uuid4().hex[:8]}_{safe_stem}.{ext}"
+    final_path = os.path.join(attach_dir, final_name)
+    fd = os.open(final_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(raw)
+
+    # Prune oldest attachments beyond _MAX_STORED_ATTACHMENTS
+    try:
+        entries = sorted(
+            (os.path.join(attach_dir, f) for f in os.listdir(attach_dir) if not f.startswith(".")),
+            key=os.path.getmtime,
+            reverse=True,
+        )
+        for old in entries[_MAX_STORED_ATTACHMENTS:]:
+            if os.path.isfile(old):
+                os.unlink(old)
+    except OSError:
+        pass
+
+    return True, {"path": final_path, "filename": final_name, "mime_type": mime, "kind": kind, "size": len(raw)}, ""
 
 
 class PcCliDaemon:
@@ -207,6 +283,26 @@ class PcCliDaemon:
                 "type": "dir.list_result",
                 "req_id": req_id,
                 "entries": entries if ok else [],
+                "error": err if not ok else "",
+            })
+        elif mtype == "attachment.upload_request":
+            req_id = str(msg.get("req_id") or "")
+            ok, info, err = _save_safe_attachment(
+                cwd=str(msg.get("cwd") or ""),
+                filename=str(msg.get("filename") or ""),
+                mime_type=str(msg.get("mime_type") or ""),
+                data_base64=str(msg.get("data_base64") or ""),
+                workspace_roots=self.config.workspace_roots,
+                pinned_roots=self._pinned_roots,
+            )
+            await ws.send_json({
+                "type": "attachment.upload_result",
+                "req_id": req_id,
+                "path": info.get("path", "") if ok else "",
+                "filename": info.get("filename", "") if ok else "",
+                "mime_type": info.get("mime_type", "") if ok else "",
+                "kind": info.get("kind", "") if ok else "",
+                "size": info.get("size", 0) if ok else 0,
                 "error": err if not ok else "",
             })
         elif mtype == "turn.start":

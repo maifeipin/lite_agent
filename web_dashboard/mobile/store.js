@@ -670,6 +670,17 @@ export async function fetchEbookForQuote(bookId) {
   return apiFetch(`/ebooks/${encodeURIComponent(String(bookId))}/quote`, {}, false, _credentialEpoch, KB_API_BASE);
 }
 
+export async function uploadBotAttachment(botId, { filename, mimeType, dataBase64 }) {
+  return apiFetch(`/bots/${encodeURIComponent(String(botId))}/attachments`, {
+    method: 'POST',
+    body: JSON.stringify({
+      filename: String(filename || 'attachment'),
+      mime_type: String(mimeType || ''),
+      data_base64: String(dataBase64 || ''),
+    }),
+  });
+}
+
 export async function updateNoteRules(noteId, patch) {
   return apiFetch(`/notes/${encodeURIComponent(String(noteId))}/rules`, {
     method: 'POST',
