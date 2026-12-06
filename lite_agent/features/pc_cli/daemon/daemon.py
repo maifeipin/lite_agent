@@ -84,23 +84,33 @@ def _save_safe_attachment(
     stem = os.path.splitext(base_name)[0]
     safe_stem = _SAFE_STEM_RE.sub("_", stem).strip("._")[:50] or kind
     attach_dir = os.path.join(safe_cwd, ".pc_cli_attachments")
+    if os.path.islink(attach_dir):
+        return False, {}, "附件目录不允许为符号链接"
     os.makedirs(attach_dir, mode=0o700, exist_ok=True)
+    safe_attach_dir = resolve_safe_cwd(attach_dir, workspace_roots, pinned_roots=pinned_roots)
+    if not safe_attach_dir or os.path.islink(attach_dir):
+        return False, {}, "附件目录路径校验失败，超出允许的工作区范围"
     ts = time.strftime("%Y%m%d_%H%M%S")
     final_name = f"{ts}_{uuid.uuid4().hex[:8]}_{safe_stem}.{ext}"
-    final_path = os.path.join(attach_dir, final_name)
-    fd = os.open(final_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    final_path = os.path.join(safe_attach_dir, final_name)
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(final_path, open_flags, 0o600)
     with os.fdopen(fd, "wb") as fh:
         fh.write(raw)
 
     # Prune oldest attachments beyond _MAX_STORED_ATTACHMENTS
     try:
         entries = sorted(
-            (os.path.join(attach_dir, f) for f in os.listdir(attach_dir) if not f.startswith(".")),
+            (
+                os.path.join(safe_attach_dir, f)
+                for f in os.listdir(safe_attach_dir)
+                if not f.startswith(".")
+            ),
             key=os.path.getmtime,
             reverse=True,
         )
         for old in entries[_MAX_STORED_ATTACHMENTS:]:
-            if os.path.isfile(old):
+            if not os.path.islink(old) and os.path.isfile(old):
                 os.unlink(old)
     except OSError:
         pass

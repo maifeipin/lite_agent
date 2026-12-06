@@ -817,10 +817,17 @@ const app = createApp({
       pendingAttachments.value = [];
     }
 
+    watch(() => store.activeBotId, (nextId, prevId) => {
+      if (nextId !== prevId && pendingAttachments.value.length > 0) {
+        clearPendingAttachments();
+      }
+    });
+
     async function handleSendPrompt() {
+      const targetBotId = store.activeBotId;
       const text = promptInput.value.trim();
       const attachmentsToSend = pendingAttachments.value.slice();
-      if ((!text && attachmentsToSend.length === 0) || !store.activeBotId || sending.value || updatingApprovalMode.value) {
+      if ((!text && attachmentsToSend.length === 0) || !targetBotId || sending.value || updatingApprovalMode.value) {
         if (updatingApprovalMode.value) {
           showToast('正在切换审批模式，请稍候再发送');
         }
@@ -834,7 +841,10 @@ const app = createApp({
         if (attachmentsToSend.length > 0) {
           const uploadedLines = [];
           for (const att of attachmentsToSend) {
-            const up = await uploadBotAttachment(store.activeBotId, {
+            if (store.activeBotId !== targetBotId) {
+              throw new Error('已切换会话，已取消本次发送');
+            }
+            const up = await uploadBotAttachment(targetBotId, {
               filename: att.filename,
               mimeType: att.mimeType,
               dataBase64: att.dataBase64,
@@ -888,7 +898,10 @@ const app = createApp({
             return `【引用电子书：${b.title}】${meta ? `（${meta}）` : ''} book_id=${b.book_id}`;
           });
         }
-        await sendTurn(store.activeBotId, finalPrompt, src);
+        if (store.activeBotId !== targetBotId) {
+          throw new Error('已切换会话，已取消本次发送');
+        }
+        await sendTurn(targetBotId, finalPrompt, src);
         promptInput.value = '';
         promptInputSource.value = 'text';
         clearPendingAttachments();

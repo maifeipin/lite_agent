@@ -101,7 +101,7 @@ def handle_post_bots(handler: Any, parsed_url: Any, hub: PcCliHub) -> None:
 def handle_bots_sub_dispatch(handler: Any, parsed_url: Any, hub: PcCliHub) -> None:
     path = _strip_agent_prefix(parsed_url.path)
     method = handler.command.upper()
-    m = re.match(r"^/api/v1/pc-cli/bots/([^/]+)(?:/(events|turns|cancel))?$", path)
+    m = re.match(r"^/api/v1/pc-cli/bots/([^/]+)(?:/(events|turns|cancel|attachments))?$", path)
     if not m:
         _send_json(handler, 404, {"error": "Not found"})
         return

@@ -66,6 +66,99 @@ def test_save_safe_attachment_image_and_audio_and_security_guards(tmp_path):
     )
     assert not ok_mime and "不支持" in err_mime
 
+    # Reject symlinked .pc_cli_attachments pointing outside workspace_roots
+    ws_sym = tmp_path / "workspace_sym"
+    ws_sym.mkdir()
+    os.symlink(str(outside), str(ws_sym / ".pc_cli_attachments"))
+    ok_sym, _, err_sym = _save_safe_attachment(
+        cwd=str(ws_sym),
+        filename="escape.png",
+        mime_type="image/png",
+        data_base64=png_b64,
+        workspace_roots=[str(ws_sym)],
+    )
+    assert not ok_sym and "符号链接" in err_sym
+    assert list(outside.iterdir()) == []
+
+
+def test_http_route_dispatch_bots_attachments_returns_201(tmp_path):
+    """Verify real HTTP route handler handle_bots_sub_dispatch accepts POST /api/v1/pc-cli/bots/{id}/attachments."""
+    import io
+    import json
+    from urllib.parse import urlparse
+    from lite_agent.features.pc_cli.routes import handle_bots_sub_dispatch
+
+    db_path = tmp_path / "pc_cli_http.db"
+    ws = tmp_path / "ws_http"
+    ws.mkdir()
+    repo = PcCliRepository(str(db_path))
+    hub = PcCliHub(repo)
+    try:
+        conn_id = "conn_http_1"
+
+        def fake_send(msg):
+            if msg.get("type") == "attachment.upload_request":
+                ok, info, err = _save_safe_attachment(
+                    cwd=msg["cwd"],
+                    filename=msg["filename"],
+                    mime_type=msg["mime_type"],
+                    data_base64=msg["data_base64"],
+                    workspace_roots=[str(ws)],
+                )
+                threading.Thread(
+                    target=hub.handle_daemon_attachment_upload_result,
+                    args=({"req_id": msg["req_id"], **info, "error": err}, "mac-mini", conn_id),
+                    daemon=True,
+                ).start()
+            return True
+
+        hub.handle_daemon_hello(
+            conn_id,
+            fake_send,
+            {
+                "node_id": "mac-mini",
+                "display_name": "Mac mini",
+                "platform": "darwin",
+                "engines": ["agy"],
+                "workspace_roots": [str(ws)],
+            },
+        )
+        ok_b, bres = hub.create_bot(name="HttpBot", node_id="mac-mini", engine="agy", cwd=str(ws))
+        assert ok_b
+        bot_id = bres["bot"]["bot_id"]
+
+        payload = json.dumps({
+            "filename": "shot.png",
+            "mime_type": "image/png",
+            "data_base64": base64.b64encode(b"\x89PNG\r\n\x1a\nhttp").decode("ascii"),
+        }).encode("utf-8")
+
+        class FakeHandler:
+            command = "POST"
+            headers = {"Content-Length": str(len(payload))}
+            rfile = io.BytesIO(payload)
+            wfile = io.BytesIO()
+            status = None
+
+            def send_response(self, code):
+                self.status = code
+
+            def send_header(self, k, v):
+                pass
+
+            def end_headers(self):
+                pass
+
+        h = FakeHandler()
+        handle_bots_sub_dispatch(h, urlparse(f"/agent/api/v1/pc-cli/bots/{bot_id}/attachments"), hub)
+        assert h.status == 201
+        resp = json.loads(h.wfile.getvalue().decode("utf-8"))
+        assert resp["success"] is True
+        assert resp["kind"] == "image"
+        assert os.path.isfile(resp["path"])
+    finally:
+        hub.close()
+
 
 def test_hub_upload_bot_attachment_rpc_and_cross_node_guard(tmp_path):
     db_path = tmp_path / "pc_cli.db"
