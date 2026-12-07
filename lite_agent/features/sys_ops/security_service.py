@@ -10,6 +10,8 @@ import re
 import socket
 import struct
 import subprocess
+import tempfile
+import threading
 from datetime import datetime
 from collections import Counter
 from typing import Optional, List, Dict, Any
@@ -20,6 +22,29 @@ DATA_DIR = os.path.join(PROJECT_ROOT, 'data', 'sentinel')
 BASELINE_FILE = os.path.join(DATA_DIR, 'baseline.json')
 STATE_FILE = os.path.join(DATA_DIR, 'state.json')
 FINDINGS_FILE = os.path.join(DATA_DIR, 'findings.jsonl')
+_FILE_LOCK = threading.Lock()
+
+
+def _atomic_write_json(target_path: str, payload: Any) -> None:
+    """线程安全且跨进程安全的原子 JSON 写入：使用同目录唯一临时文件并原子替换。"""
+    target_dir = os.path.dirname(target_path) or "."
+    os.makedirs(target_dir, exist_ok=True)
+    prefix = f".{os.path.basename(target_path)}."
+    with _FILE_LOCK:
+        fd, tmp_path = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=target_dir)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, target_path)
+        except Exception:
+            try:
+                if os.path.exists(tmp_path):
+                    os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
 
 class Sentinel:
@@ -50,16 +75,10 @@ class Sentinel:
         return {}
 
     def _save_baseline(self):
-        tmp_file = BASELINE_FILE + '.tmp'
-        with open(tmp_file, 'w') as f:
-            json.dump(self.baseline, f, indent=2)
-        os.replace(tmp_file, BASELINE_FILE)
+        _atomic_write_json(BASELINE_FILE, self.baseline)
 
     def _save_state(self):
-        tmp_file = STATE_FILE + '.tmp'
-        with open(tmp_file, 'w') as f:
-            json.dump(self.state, f, indent=2)
-        os.replace(tmp_file, STATE_FILE)
+        _atomic_write_json(STATE_FILE, self.state)
 
     def _should_update_baseline(self):
         return self.is_baseline_run or getattr(self, 'update_baseline_mode', False)
