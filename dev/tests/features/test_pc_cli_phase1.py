@@ -623,3 +623,514 @@ def test_host_assembly_shares_user_session_service_with_pc_cli_ws():
             app.shutdown()
 
 
+def test_timeout_error_distinguishes_inactivity_turn_and_active_tool():
+    """AGY/Codex 超时报错应区分静默超时与回合总超时，并携带当前运行工具/阶段上下文。"""
+    from lite_agent.features.pc_cli.daemon.adapters.base import (
+        format_duration_brief,
+        format_turn_timeout_error,
+    )
+
+    assert format_duration_brief(1800) == "30m"
+    assert format_duration_brief(1997.26) == "33m17s"
+    assert format_duration_brief(7200) == "2h"
+    assert format_duration_brief(0.6) == "0.6s"
+
+    msg_inactivity = format_turn_timeout_error(
+        "agy",
+        kind="inactivity",
+        limit_sec=1800,
+        elapsed_sec=1997,
+        active_tool="run_command",
+    )
+    assert "agy 静默超时已强制终止" in msg_inactivity
+    assert "连续 30m 无新事件" in msg_inactivity
+    assert "总耗时 33m17s" in msg_inactivity
+    assert "当前运行工具: run_command" in msg_inactivity
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # 1. AGY 静默超时：先发出 run_command ACTIVE 事件，然后沉默超过 inactivity_timeout_sec
+        class _SilentToolAgy(AgyCliAdapter):
+            def build_args(self, **kwargs):
+                code = (
+                    "import json, sys, time; "
+                    "print(json.dumps({'event': 'step_update', 'step_update': "
+                    "{'step_index': 1, 'tool_name': 'run_command', 'state': 'ACTIVE'}}), flush=True); "
+                    "time.sleep(10)"
+                )
+                return [sys.executable, "-c", code]
+
+        agy_inactivity = _SilentToolAgy(
+            executable=sys.executable,
+            env=dict(os.environ),
+            inactivity_timeout_sec=0.8,
+            turn_timeout_sec=5.0,
+        )
+        res_inact = asyncio.run(
+            agy_inactivity.run_turn(
+                bot_id="b_inact",
+                turn_id="t_inact",
+                cwd=tmp,
+                prompt="scan",
+                native_session_id=None,
+                approval_mode="auto",
+                model=None,
+                on_event=lambda _t, _p: asyncio.sleep(0),
+            )
+        )
+        assert res_inact.status == "failed"
+        assert "静默超时已强制终止" in (res_inact.error or "")
+        assert "当前运行工具: run_command" in (res_inact.error or "")
+
+        # 2. AGY 回合总超时：持续输出事件不触发静默超时，但超过 turn_timeout_sec
+        class _ChattySlowAgy(AgyCliAdapter):
+            def build_args(self, **kwargs):
+                code = (
+                    "import json, sys, time\n"
+                    "for i in range(50):\n"
+                    "    print(json.dumps({'event': 'step_update', 'step_update': {'text_delta': 'x'}}), flush=True)\n"
+                    "    time.sleep(0.1)\n"
+                )
+                return [sys.executable, "-c", code]
+
+        agy_turn = _ChattySlowAgy(
+            executable=sys.executable,
+            env=dict(os.environ),
+            inactivity_timeout_sec=3.0,
+            turn_timeout_sec=0.9,
+        )
+        res_turn = asyncio.run(
+            agy_turn.run_turn(
+                bot_id="b_turn",
+                turn_id="t_turn",
+                cwd=tmp,
+                prompt="chatty",
+                native_session_id=None,
+                approval_mode="auto",
+                model=None,
+                on_event=lambda _t, _p: asyncio.sleep(0),
+            )
+        )
+        assert res_turn.status == "failed"
+        assert "回合总超时已强制终止" in (res_turn.error or "")
+        assert "最后事件: text_delta" in (res_turn.error or "")
+
+        # 3. Codex 关闭 stdout 后卡在进程退出，命中 turn_timeout_sec 应指明“阶段: 等待进程退出”
+        class _WaitExitCodex(CodexCliAdapter):
+            def build_args(self, **kwargs):
+                code = (
+                    "import os, sys, time\n"
+                    "sys.stdout.close()\n"
+                    "try:\n"
+                    "    os.close(1)\n"
+                    "except OSError:\n"
+                    "    pass\n"
+                    "time.sleep(10)\n"
+                )
+                return [sys.executable, "-c", code]
+
+        codex_wait = _WaitExitCodex(
+            executable=sys.executable,
+            env=dict(os.environ),
+            inactivity_timeout_sec=5.0,
+            turn_timeout_sec=1.2,
+        )
+        res_wait = asyncio.run(
+            codex_wait.run_turn(
+                bot_id="b_wait",
+                turn_id="t_wait",
+                cwd=tmp,
+                prompt="hi",
+                native_session_id=None,
+                approval_mode="auto",
+                model=None,
+                on_event=lambda _t, _p: asyncio.sleep(0),
+            )
+        )
+        assert res_wait.status == "failed"
+        assert "回合总超时已强制终止" in (res_wait.error or "")
+        assert "阶段: 等待进程退出" in (res_wait.error or "")
+
+
+def test_rpc_timeout_distinguishes_turn_budget_and_inactivity():
+    """AGY ACP 与 Codex app-server 应区分握手期耗尽回合总预算 vs 阶段超时，并支持静默超时。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        # 1. AGY ACP：initialize 挂起，turn_timeout_sec=0.8 < 30s，必须报回合总超时并保留阶段 initialize
+        class _HangingInitAcp(AgyCliAdapter):
+            def build_acp_args(self, **kwargs):
+                return [sys.executable, "-c", "import time; time.sleep(10)"]
+
+        acp_budget = _HangingInitAcp(
+            executable=sys.executable,
+            env=dict(os.environ),
+            inactivity_timeout_sec=5.0,
+            turn_timeout_sec=0.8,
+            prefer_acp=True,
+        )
+        res_acp_budget = asyncio.run(
+            acp_budget.run_turn(
+                bot_id="b_acp_init",
+                turn_id="t_acp_init",
+                cwd=tmp,
+                prompt="hi",
+                native_session_id=None,
+                approval_mode="auto",
+                model=None,
+                on_event=lambda _t, _p: asyncio.sleep(0),
+            )
+        )
+        assert res_acp_budget.status == "failed"
+        assert "agy acp 回合总超时已强制终止" in (res_acp_budget.error or "")
+        assert "阶段: initialize" in (res_acp_budget.error or "")
+        assert "阶段超时" not in (res_acp_budget.error or "")
+
+        # 2. AGY ACP：建连完成后 session/prompt 期间发出 tool_call(run_command) 后静默，应触发静默超时
+        class _SilentToolAcp(AgyCliAdapter):
+            def build_acp_args(self, **kwargs):
+                code = (
+                    "import json, sys, time\n"
+                    "for line in sys.stdin:\n"
+                    "    msg = json.loads(line)\n"
+                    "    m = msg.get('method')\n"
+                    "    mid = msg.get('id')\n"
+                    "    if m == 'initialize':\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {}}), flush=True)\n"
+                    "    elif m == 'session/new':\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': '11111111-1111-1111-1111-111111111111'}}), flush=True)\n"
+                    "    elif m == 'session/prompt':\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'update': {'sessionUpdate': 'tool_call', 'toolCallId': 'tc1', 'title': 'run_command'}}}), flush=True)\n"
+                    "        time.sleep(10)\n"
+                )
+                return [sys.executable, "-c", code]
+
+        acp_inact = _SilentToolAcp(
+            executable=sys.executable,
+            env=dict(os.environ),
+            inactivity_timeout_sec=0.8,
+            turn_timeout_sec=6.0,
+            prefer_acp=True,
+        )
+        res_acp_inact = asyncio.run(
+            acp_inact.run_turn(
+                bot_id="b_acp_inact",
+                turn_id="t_acp_inact",
+                cwd=tmp,
+                prompt="scan",
+                native_session_id=None,
+                approval_mode="auto",
+                model=None,
+                on_event=lambda _t, _p: asyncio.sleep(0),
+            )
+        )
+        assert res_acp_inact.status == "failed"
+        assert "agy acp 静默超时已强制终止" in (res_acp_inact.error or "")
+        assert "当前运行工具: run_command" in (res_acp_inact.error or "")
+
+        # 3. Codex app-server：initialize 挂起，turn_timeout_sec=0.8 < 30s，必须报回合总超时并保留阶段 initialize
+        class _HangingInitCodexRpc(CodexCliAdapter):
+            def build_app_server_args(self):
+                return [sys.executable, "-c", "import time; time.sleep(10)"]
+
+        codex_budget = _HangingInitCodexRpc(
+            executable=sys.executable,
+            env=dict(os.environ),
+            inactivity_timeout_sec=5.0,
+            turn_timeout_sec=0.8,
+            prefer_app_server=True,
+        )
+        res_codex_budget = asyncio.run(
+            codex_budget.run_turn(
+                bot_id="b_codex_init",
+                turn_id="t_codex_init",
+                cwd=tmp,
+                prompt="hi",
+                native_session_id=None,
+                approval_mode="auto",
+                model=None,
+                on_event=lambda _t, _p: asyncio.sleep(0),
+            )
+        )
+        assert res_codex_budget.status == "failed"
+        assert "codex app-server 回合总超时已强制终止" in (res_codex_budget.error or "")
+        assert "阶段: initialize" in (res_codex_budget.error or "")
+        assert "阶段超时" not in (res_codex_budget.error or "")
+
+        # 4. Codex app-server：turn/start 后发出 item/started 通知再静默超过 inactivity_timeout_sec，应触发静默超时并记录最后事件
+        class _SilentCodexRpc(CodexCliAdapter):
+            def build_app_server_args(self):
+                code = (
+                    "import json, sys, time\n"
+                    "for line in sys.stdin:\n"
+                    "    msg = json.loads(line)\n"
+                    "    m = msg.get('method')\n"
+                    "    mid = msg.get('id')\n"
+                    "    if m == 'initialize':\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {}}), flush=True)\n"
+                    "    elif m == 'thread/start':\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'thread': {'id': 'th_1'}}}), flush=True)\n"
+                    "    elif m == 'turn/start':\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'turn': {'id': 'tr_1'}}}), flush=True)\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'method': 'item/started', 'params': {'item': {'id': 'i1'}}}), flush=True)\n"
+                    "        time.sleep(10)\n"
+                )
+                return [sys.executable, "-c", code]
+
+        codex_inact = _SilentCodexRpc(
+            executable=sys.executable,
+            env=dict(os.environ),
+            inactivity_timeout_sec=0.8,
+            turn_timeout_sec=6.0,
+            prefer_app_server=True,
+        )
+        res_codex_inact = asyncio.run(
+            codex_inact.run_turn(
+                bot_id="b_codex_inact",
+                turn_id="t_codex_inact",
+                cwd=tmp,
+                prompt="hi",
+                native_session_id=None,
+                approval_mode="auto",
+                model=None,
+                on_event=lambda _t, _p: asyncio.sleep(0),
+            )
+        )
+        assert res_codex_inact.status == "failed"
+        assert "codex app-server 静默超时已强制终止" in (res_codex_inact.error or "")
+        assert "最后事件: item/started" in (res_codex_inact.error or "")
+
+
+def test_rpc_timeout_edge_cases_forwarding_exit_phase_and_approval():
+    """验证事件转发慢不误判静默、Codex提前退出/取消、单步RPC阶段超时、审批跨过静默期继续完成。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        # 1. 事件转发阻塞 0.6s > inactivity_timeout_sec=0.25s，子进程每 40ms 持续输出，不应误报静默超时
+        class _FastCodexSlowForward(CodexCliAdapter):
+            def build_app_server_args(self, **_kwargs):
+                code = (
+                    "import json, sys, time\n"
+                    "for line in sys.stdin:\n"
+                    "    msg = json.loads(line)\n"
+                    "    m = msg.get('method')\n"
+                    "    mid = msg.get('id')\n"
+                    "    if m == 'initialize':\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {}}), flush=True)\n"
+                    "    elif m == 'thread/start':\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'thread': {'id': 'th_fwd'}}}), flush=True)\n"
+                    "    elif m == 'turn/start':\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'turn': {'id': 'tr_fwd'}}}), flush=True)\n"
+                    "        for i in range(4):\n"
+                    "            print(json.dumps({'jsonrpc': '2.0', 'method': 'item/agentMessage/delta', 'params': {'delta': f'{i}'}}), flush=True)\n"
+                    "            time.sleep(0.04)\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'method': 'turn/completed', 'params': {'turn': {'status': 'completed'}}}), flush=True)\n"
+                    "        break\n"
+                )
+                return [sys.executable, "-c", code]
+
+        fwd_adapter = _FastCodexSlowForward(
+            executable=sys.executable,
+            env=dict(os.environ),
+            inactivity_timeout_sec=0.25,
+            turn_timeout_sec=8.0,
+            prefer_app_server=True,
+        )
+        first_blocked = False
+
+        async def _slow_event(etype, _payload):
+            nonlocal first_blocked
+            if etype == "text_delta" and not first_blocked:
+                first_blocked = True
+                await asyncio.sleep(0.6)
+
+        res_fwd = asyncio.run(
+            fwd_adapter.run_turn(
+                bot_id="b_fwd",
+                turn_id="t_fwd",
+                cwd=tmp,
+                prompt="hi",
+                native_session_id=None,
+                approval_mode="auto",
+                model=None,
+                on_event=_slow_event,
+            )
+        )
+        assert res_fwd.status == "completed"
+        assert res_fwd.final_text == "0123"
+
+        # 2. Codex turn/start 后立即以退出码 17 退出，应立刻报提前退出而非等到静默超时
+        class _CrashAfterStartCodex(CodexCliAdapter):
+            def build_app_server_args(self, **_kwargs):
+                code = (
+                    "import json, sys\n"
+                    "for line in sys.stdin:\n"
+                    "    msg = json.loads(line)\n"
+                    "    m = msg.get('method')\n"
+                    "    mid = msg.get('id')\n"
+                    "    if m == 'initialize':\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {}}), flush=True)\n"
+                    "    elif m == 'thread/start':\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'thread': {'id': 'th_crash'}}}), flush=True)\n"
+                    "    elif m == 'turn/start':\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'turn': {'id': 'tr_crash'}}}), flush=True)\n"
+                    "        sys.exit(17)\n"
+                )
+                return [sys.executable, "-c", code]
+
+        crash_adapter = _CrashAfterStartCodex(
+            executable=sys.executable,
+            env=dict(os.environ),
+            inactivity_timeout_sec=5.0,
+            turn_timeout_sec=10.0,
+            prefer_app_server=True,
+        )
+        t0 = time.monotonic()
+        res_crash = asyncio.run(
+            crash_adapter.run_turn(
+                bot_id="b_crash",
+                turn_id="t_crash",
+                cwd=tmp,
+                prompt="hi",
+                native_session_id=None,
+                approval_mode="auto",
+                model=None,
+                on_event=lambda _t, _p: asyncio.sleep(0),
+            )
+        )
+        assert time.monotonic() - t0 < 3.0
+        assert res_crash.status == "failed"
+        assert "退出码 17" in (res_crash.error or "")
+        assert "静默超时" not in (res_crash.error or "")
+
+        # 3. Codex turn/start 后由用户主动 cancel_turn，进程被终止后应保留 cancelled 状态
+        class _CancelableCodex(CodexCliAdapter):
+            def build_app_server_args(self, **_kwargs):
+                code = (
+                    "import json, sys, time\n"
+                    "for line in sys.stdin:\n"
+                    "    msg = json.loads(line)\n"
+                    "    m = msg.get('method')\n"
+                    "    mid = msg.get('id')\n"
+                    "    if m == 'initialize':\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {}}), flush=True)\n"
+                    "    elif m == 'thread/start':\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'thread': {'id': 'th_can'}}}), flush=True)\n"
+                    "    elif m == 'turn/start':\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'turn': {'id': 'tr_can'}}}), flush=True)\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'method': 'item/agentMessage/delta', 'params': {'delta': 'started'}}), flush=True)\n"
+                    "        time.sleep(10)\n"
+                )
+                return [sys.executable, "-c", code]
+
+        cancel_adapter = _CancelableCodex(
+            executable=sys.executable,
+            env=dict(os.environ),
+            inactivity_timeout_sec=5.0,
+            turn_timeout_sec=10.0,
+            prefer_app_server=True,
+        )
+
+        async def _run_and_cancel():
+            started = asyncio.Event()
+
+            async def _on_ev(etype, _p):
+                if etype == "text_delta":
+                    started.set()
+
+            task = asyncio.create_task(
+                cancel_adapter.run_turn(
+                    bot_id="b_can",
+                    turn_id="t_can",
+                    cwd=tmp,
+                    prompt="hi",
+                    native_session_id=None,
+                    approval_mode="auto",
+                    model=None,
+                    on_event=_on_ev,
+                )
+            )
+            await asyncio.wait_for(started.wait(), timeout=3.0)
+            await cancel_adapter.cancel_turn("b_can", "t_can")
+            return await task
+
+        res_cancel = asyncio.run(_run_and_cancel())
+        assert res_cancel.status == "cancelled"
+
+        # 4. 真实触发单步 RPC 阶段超时（rpc_phase_timeout_sec=0.4 < turn_timeout_sec=5.0）
+        class _HangingPhaseAcp(AgyCliAdapter):
+            def build_acp_args(self, **_kwargs):
+                return [sys.executable, "-c", "import time; time.sleep(10)"]
+
+        phase_adapter = _HangingPhaseAcp(
+            executable=sys.executable,
+            env=dict(os.environ),
+            inactivity_timeout_sec=5.0,
+            turn_timeout_sec=5.0,
+            prefer_acp=True,
+        )
+        phase_adapter.rpc_phase_timeout_sec = 0.4
+        res_phase = asyncio.run(
+            phase_adapter.run_turn(
+                bot_id="b_phase",
+                turn_id="t_phase",
+                cwd=tmp,
+                prompt="hi",
+                native_session_id=None,
+                approval_mode="auto",
+                model=None,
+                on_event=lambda _t, _p: asyncio.sleep(0),
+            )
+        )
+        assert res_phase.status == "failed"
+        assert "agy acp 阶段超时已强制终止" in (res_phase.error or "")
+        assert "阶段: initialize" in (res_phase.error or "")
+        assert "超时阈值 0.4s" in (res_phase.error or "")
+
+        # 5. 审批等待 0.6s 跨过 inactivity_timeout_sec=0.25s 后放行，回合正常完成
+        class _ApprovalSlowAcp(AgyCliAdapter):
+            def build_acp_args(self, **_kwargs):
+                code = (
+                    "import json, sys\n"
+                    "prompt_id = None\n"
+                    "for line in sys.stdin:\n"
+                    "    msg = json.loads(line)\n"
+                    "    m = msg.get('method')\n"
+                    "    mid = msg.get('id')\n"
+                    "    if m == 'initialize':\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {}}), flush=True)\n"
+                    "    elif m == 'session/new':\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': mid, 'result': {'sessionId': '22222222-2222-2222-2222-222222222222'}}), flush=True)\n"
+                    "    elif m == 'session/prompt':\n"
+                    "        prompt_id = mid\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': 99, 'method': 'session/request_permission', 'params': {'toolCall': {'title': 'run_command'}, 'options': [{'kind': 'allow_once', 'optionId': 'ok'}]}}), flush=True)\n"
+                    "    elif mid == 99 and prompt_id is not None:\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'method': 'session/update', 'params': {'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'text': 'approved_done'}}}}), flush=True)\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': prompt_id, 'result': {'stopReason': 'end_turn'}}), flush=True)\n"
+                    "        break\n"
+                )
+                return [sys.executable, "-c", code]
+
+        appr_adapter = _ApprovalSlowAcp(
+            executable=sys.executable,
+            env=dict(os.environ),
+            inactivity_timeout_sec=0.25,
+            turn_timeout_sec=8.0,
+            prefer_acp=True,
+        )
+
+        async def _slow_approval(_req):
+            await asyncio.sleep(0.6)
+            return "allow_once"
+
+        res_appr = asyncio.run(
+            appr_adapter.run_turn(
+                bot_id="b_appr",
+                turn_id="t_appr",
+                cwd=tmp,
+                prompt="run",
+                native_session_id=None,
+                approval_mode="ask",
+                model=None,
+                on_event=lambda _t, _p: asyncio.sleep(0),
+                on_approval=_slow_approval,
+            )
+        )
+        assert res_appr.status == "completed"
+        assert res_appr.final_text == "approved_done"
+

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..env_probe import build_spawn_argv
@@ -16,11 +17,15 @@ from .base import (
     ApprovalCallback,
     BaseCliAdapter,
     EventCallback,
+    InactivityTimeoutError,
+    PhaseTimeoutError,
     TurnResult,
     apply_execution_mode_prompt,
+    format_turn_timeout_error,
     normalize_execution_mode,
     normalize_reasoning_effort,
     truncate_text,
+    wait_with_inactivity,
 )
 
 _CODEX_APPROVAL_METHODS = frozenset({
@@ -115,6 +120,7 @@ class CodexCliAdapter(BaseCliAdapter):
         self.inactivity_timeout_sec = inactivity_timeout_sec
         self.turn_timeout_sec = turn_timeout_sec
         self.prefer_app_server = prefer_app_server
+        self.rpc_phase_timeout_sec = 30.0
         self._active_procs: Dict[Tuple[str, str], asyncio.subprocess.Process] = {}
         self._active_rpcs: Dict[Tuple[str, str], Tuple[StdioJsonRpcClient, Optional[str], Optional[str]]] = {}
         self._cancelled: set[Tuple[str, str]] = set()
@@ -256,29 +262,42 @@ class CodexCliAdapter(BaseCliAdapter):
         turn_error: Optional[str] = None
         turn_status = "completed"
         turn_done = asyncio.Event()
+        t_start = time.monotonic()
+        last_activity = t_start
+        pending_approvals = 0
+        last_event_desc: Optional[str] = None
+        phase = "initialize"
 
         async def _on_notification(method: str, params: Dict[str, Any]) -> None:
-            nonlocal last_message, turn_error, turn_status
+            nonlocal last_message, turn_error, turn_status, last_event_desc, last_activity
+            last_activity = time.monotonic()
+            if method:
+                last_event_desc = method
             if method == "item/agentMessage/delta":
                 delta = str(params.get("delta") or "")
                 if delta:
+                    last_event_desc = "text_delta"
                     streamed_parts.append(delta)
                     await on_event("text_delta", {"delta": delta})
             elif method == "item/completed":
                 item = params.get("item") if isinstance(params.get("item"), dict) else {}
                 itype = str(item.get("type") or "")
                 if itype == "reasoning" and item.get("text"):
+                    last_event_desc = "thinking"
                     await on_event("thinking", {"text": truncate_text(item["text"])})
                 elif itype in ("agent_message", "agentMessage") and item.get("text"):
+                    last_event_desc = "assistant_message"
                     last_message = str(item["text"])
                     await on_event("assistant_message", {"text": truncate_text(last_message)})
                 elif itype == "error":
                     msg = str(item.get("message") or item.get("text") or "").strip()
                     if msg:
+                        last_event_desc = "error"
                         await on_event("error", {"message": truncate_text(msg, 2000), "non_fatal": True})
                 else:
                     tool_payload = extract_codex_tool_payload(item)
                     if tool_payload:
+                        last_event_desc = f"tool_end({tool_payload['tool_name']})"
                         await on_event("tool_start", {
                             "tool_id": tool_payload["tool_id"],
                             "tool_name": tool_payload["tool_name"],
@@ -309,6 +328,8 @@ class CodexCliAdapter(BaseCliAdapter):
                 turn_done.set()
 
         async def _on_server_request(method: str, params: Dict[str, Any]) -> Dict[str, Any]:
+            nonlocal last_activity, pending_approvals
+            last_activity = time.monotonic()
             if method in _CODEX_APPROVAL_METHODS:
                 if mode in ("plan", "chat"):
                     # 只读模式禁止任何写入/提权审批（fail-closed）
@@ -322,11 +343,16 @@ class CodexCliAdapter(BaseCliAdapter):
                         "file_change" if "file" in method.lower() or "patch" in method.lower() else method
                     )
                     summary = truncate_text(cmd, 500)
-                    decision = await on_approval({
-                        "tool_name": tool_name,
-                        "summary": summary,
-                        "raw_request": params,
-                    })
+                    pending_approvals += 1
+                    try:
+                        decision = await on_approval({
+                            "tool_name": tool_name,
+                            "summary": summary,
+                            "raw_request": params,
+                        })
+                    finally:
+                        pending_approvals = max(0, pending_approvals - 1)
+                        last_activity = time.monotonic()
                 if method == "item/permissions/requestApproval":
                     return build_codex_permissions_response(decision, params)
                 return {"decision": map_decision_to_codex(decision)}
@@ -335,12 +361,44 @@ class CodexCliAdapter(BaseCliAdapter):
         rpc = StdioJsonRpcClient(proc, on_notification=_on_notification, on_server_request=_on_server_request)
         rpc.start()
         try:
+            async def _call_phase(method: str, params: Dict[str, Any], *, timeout: Optional[float] = None) -> Any:
+                nonlocal phase
+                phase = method
+                limit = self.rpc_phase_timeout_sec if timeout is None else timeout
+                try:
+                    return await rpc.call(method, params, timeout=limit)
+                except asyncio.TimeoutError as exc:
+                    raise PhaseTimeoutError(method, limit) from exc
+
+            async def _wait_turn_or_eof() -> None:
+                done_waiter = asyncio.create_task(turn_done.wait())
+                eof_waiter = asyncio.create_task(rpc.closed_event.wait())
+                try:
+                    _, pending = await asyncio.wait(
+                        {done_waiter, eof_waiter},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for p in pending:
+                        p.cancel()
+                        try:
+                            await p
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                except asyncio.CancelledError:
+                    for t in (done_waiter, eof_waiter):
+                        if not t.done():
+                            t.cancel()
+                            try:
+                                await t
+                            except (asyncio.CancelledError, Exception):
+                                pass
+                    raise
+
             async def _execute_rpc_turn() -> None:
-                nonlocal thread_id, native_turn_id
-                await rpc.call(
+                nonlocal thread_id, native_turn_id, phase, last_activity
+                await _call_phase(
                     "initialize",
                     {"clientInfo": {"name": "lite-agent-pc-cli", "version": "1.0.0"}},
-                    timeout=30.0,
                 )
                 await rpc.notify("initialized", {})
 
@@ -354,28 +412,23 @@ class CodexCliAdapter(BaseCliAdapter):
                     }
                     if model:
                         resume_params["model"] = model
-                    th_res = await rpc.call(
-                        "thread/resume",
-                        resume_params,
-                        timeout=30.0,
-                    )
+                    th_res = await _call_phase("thread/resume", resume_params)
                 else:
                     start_params: Dict[str, Any] = {"cwd": cwd, "approvalPolicy": policy, "sandbox": sandbox}
                     if model:
                         start_params["model"] = model
-                    th_res = await rpc.call("thread/start", start_params, timeout=30.0)
+                    th_res = await _call_phase("thread/start", start_params)
                 if isinstance(th_res, dict):
                     th_obj = th_res.get("thread") if isinstance(th_res.get("thread"), dict) else th_res
                     if th_obj.get("id"):
                         thread_id = str(th_obj["id"])
 
-                turn_res = await rpc.call(
+                turn_res = await _call_phase(
                     "turn/start",
                     {
                         "threadId": thread_id,
                         "input": [{"type": "text", "text": effective_prompt}],
                     },
-                    timeout=30.0,
                 )
                 if isinstance(turn_res, dict):
                     t_obj = turn_res.get("turn") if isinstance(turn_res.get("turn"), dict) else turn_res
@@ -383,7 +436,14 @@ class CodexCliAdapter(BaseCliAdapter):
                         native_turn_id = str(t_obj["id"])
                 self._active_rpcs[key] = (rpc, thread_id, native_turn_id)
 
-                await turn_done.wait()
+                phase = "running"
+                last_activity = time.monotonic()
+                await wait_with_inactivity(
+                    _wait_turn_or_eof(),
+                    inactivity_timeout_sec=self.inactivity_timeout_sec,
+                    get_last_activity=lambda: max(last_activity, rpc.last_rx_at),
+                    is_paused=lambda: pending_approvals > 0 or rpc.is_forwarding_notification,
+                )
 
             await asyncio.wait_for(_execute_rpc_turn(), timeout=self.turn_timeout_sec)
 
@@ -395,10 +455,60 @@ class CodexCliAdapter(BaseCliAdapter):
                 return TurnResult(status="cancelled", native_session_id=thread_id, final_text=answer)
             if turn_error or turn_status == "failed":
                 return TurnResult(status="failed", native_session_id=thread_id, final_text=answer, error=turn_error or "Codex failed")
+            if not turn_done.is_set():
+                try:
+                    rc = await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    rc = proc.returncode
+                if rc is None:
+                    err_msg = "codex app-server stdout 已关闭，未收到 turn/completed 完成事件"
+                elif rc != 0:
+                    err_msg = f"codex app-server 提前退出（退出码 {rc}）"
+                else:
+                    err_msg = "codex app-server 进程提前退出，未收到 turn/completed 完成事件"
+                return TurnResult(status="failed", native_session_id=thread_id, final_text=answer, error=err_msg)
             return TurnResult(status="completed", native_session_id=thread_id, final_text=answer)
+        except PhaseTimeoutError as exc:
+            await kill_process_tree(proc)
+            return TurnResult(
+                status="failed",
+                native_session_id=thread_id,
+                error=format_turn_timeout_error(
+                    "codex app-server",
+                    kind="phase",
+                    limit_sec=exc.limit_sec,
+                    elapsed_sec=time.monotonic() - t_start,
+                    last_event=last_event_desc,
+                    phase=exc.phase,
+                ),
+            )
+        except InactivityTimeoutError:
+            await kill_process_tree(proc)
+            return TurnResult(
+                status="failed",
+                native_session_id=thread_id,
+                error=format_turn_timeout_error(
+                    "codex app-server",
+                    kind="inactivity",
+                    limit_sec=self.inactivity_timeout_sec,
+                    elapsed_sec=time.monotonic() - t_start,
+                    last_event=last_event_desc,
+                ),
+            )
         except asyncio.TimeoutError:
             await kill_process_tree(proc)
-            return TurnResult(status="failed", native_session_id=thread_id, error="codex app-server 执行超时已强制终止")
+            return TurnResult(
+                status="failed",
+                native_session_id=thread_id,
+                error=format_turn_timeout_error(
+                    "codex app-server",
+                    kind="turn",
+                    limit_sec=self.turn_timeout_sec,
+                    elapsed_sec=time.monotonic() - t_start,
+                    last_event=last_event_desc,
+                    phase=phase if phase != "running" else None,
+                ),
+            )
         except Exception as e:
             if key in self._cancelled:
                 return TurnResult(status="cancelled", native_session_id=thread_id)
@@ -446,6 +556,9 @@ class CodexCliAdapter(BaseCliAdapter):
         last_error: Optional[str] = None
         turn_completed = False
         stderr_chunks: List[str] = []
+        t_start = time.monotonic()
+        last_event_desc: Optional[str] = None
+        phase = "streaming"
 
         async def _drain_stderr() -> None:
             if not proc.stderr:
@@ -461,7 +574,7 @@ class CodexCliAdapter(BaseCliAdapter):
 
         try:
             async def _execute_full_turn() -> int:
-                nonlocal thread_id, last_message, last_error, turn_completed
+                nonlocal thread_id, last_message, last_error, turn_completed, last_event_desc, phase
                 if proc.stdin:
                     proc.stdin.write((prompt + "\n").encode("utf-8"))
                     await proc.stdin.drain()
@@ -469,30 +582,39 @@ class CodexCliAdapter(BaseCliAdapter):
 
                 assert proc.stdout is not None
                 while True:
-                    raw = await asyncio.wait_for(proc.stdout.readline(), timeout=self.inactivity_timeout_sec)
+                    try:
+                        raw = await asyncio.wait_for(proc.stdout.readline(), timeout=self.inactivity_timeout_sec)
+                    except asyncio.TimeoutError as exc:
+                        raise InactivityTimeoutError() from exc
                     if not raw:
                         break
                     ev = parse_codex_json_line(raw.decode("utf-8", errors="replace"))
                     if not ev:
                         continue
                     etype = str(ev.get("type") or "")
+                    if etype:
+                        last_event_desc = etype
                     if etype == "thread.started" and ev.get("thread_id"):
                         thread_id = str(ev["thread_id"])
                     elif etype == "item.completed" and isinstance(ev.get("item"), dict):
                         item = ev["item"]
                         itype = str(item.get("type") or "")
                         if itype == "reasoning" and item.get("text"):
+                            last_event_desc = "thinking"
                             await on_event("thinking", {"text": truncate_text(item["text"])})
                         elif itype == "agent_message" and item.get("text"):
+                            last_event_desc = "assistant_message"
                             last_message = str(item["text"])
                             await on_event("assistant_message", {"text": truncate_text(last_message)})
                         elif itype == "error":
                             msg = str(item.get("message") or item.get("text") or "").strip()
                             if msg:
+                                last_event_desc = "error"
                                 await on_event("error", {"message": truncate_text(msg, 2000), "non_fatal": True})
                         else:
                             tool_payload = extract_codex_tool_payload(item)
                             if tool_payload:
+                                last_event_desc = f"tool_end({tool_payload['tool_name']})"
                                 await on_event("tool_start", {
                                     "tool_id": tool_payload["tool_id"],
                                     "tool_name": tool_payload["tool_name"],
@@ -513,6 +635,7 @@ class CodexCliAdapter(BaseCliAdapter):
                     elif etype == "turn.completed":
                         turn_completed = True
 
+                phase = "等待进程退出"
                 rc_inner = await proc.wait()
                 try:
                     await asyncio.wait_for(stderr_task, timeout=2.0)
@@ -538,9 +661,33 @@ class CodexCliAdapter(BaseCliAdapter):
                 return TurnResult(status="failed", native_session_id=thread_id, final_text=last_message,
                                   error="Codex 进程已退出，但未收到 turn.completed 完成事件")
             return TurnResult(status="completed", native_session_id=thread_id, final_text=last_message)
+        except InactivityTimeoutError:
+            await kill_process_tree(proc)
+            return TurnResult(
+                status="failed",
+                native_session_id=thread_id,
+                error=format_turn_timeout_error(
+                    "codex",
+                    kind="inactivity",
+                    limit_sec=self.inactivity_timeout_sec,
+                    elapsed_sec=time.monotonic() - t_start,
+                    last_event=last_event_desc,
+                ),
+            )
         except asyncio.TimeoutError:
             await kill_process_tree(proc)
-            return TurnResult(status="failed", native_session_id=thread_id, error="codex 执行超时已强制终止")
+            return TurnResult(
+                status="failed",
+                native_session_id=thread_id,
+                error=format_turn_timeout_error(
+                    "codex",
+                    kind="turn",
+                    limit_sec=self.turn_timeout_sec,
+                    elapsed_sec=time.monotonic() - t_start,
+                    last_event=last_event_desc,
+                    phase=phase if phase != "streaming" else None,
+                ),
+            )
         finally:
             self._active_procs.pop(key, None)
             self._cancelled.discard(key)

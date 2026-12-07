@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from typing import Any, Awaitable, Callable, Dict, Optional
 
 NotificationHandler = Callable[[str, Dict[str, Any]], Awaitable[None]]
@@ -36,6 +37,13 @@ class StdioJsonRpcClient:
         self._reader_task: Optional[asyncio.Task[Any]] = None
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
+        self.closed_event = asyncio.Event()
+        self.last_rx_at = time.monotonic()
+        self._forwarding_count = 0
+
+    @property
+    def is_forwarding_notification(self) -> bool:
+        return self._forwarding_count > 0
 
     def start(self) -> None:
         if self._reader_task is None:
@@ -43,6 +51,7 @@ class StdioJsonRpcClient:
 
     async def stop(self) -> None:
         self._closed = True
+        self.closed_event.set()
         for fut in list(self._pending.values()):
             if not fut.done():
                 fut.set_exception(ConnectionError("JSON-RPC 会话已关闭"))
@@ -112,6 +121,7 @@ class StdioJsonRpcClient:
                 raw = await self.proc.stdout.readline()
                 if not raw:
                     break
+                self.last_rx_at = time.monotonic()
                 text = raw.decode("utf-8", errors="replace").strip()
                 if not text or not text.startswith("{"):
                     continue
@@ -143,11 +153,16 @@ class StdioJsonRpcClient:
                     self._bg_tasks.add(task)
                     task.add_done_callback(self._bg_tasks.discard)
                 elif has_method and self.on_notification is not None:
+                    self._forwarding_count += 1
                     try:
                         await self.on_notification(msg["method"], msg.get("params") or {})
                     except Exception:
                         pass
+                    finally:
+                        self._forwarding_count = max(0, self._forwarding_count - 1)
+                        self.last_rx_at = time.monotonic()
         finally:
+            self.closed_event.set()
             for fut in list(self._pending.values()):
                 if not fut.done():
                     fut.set_exception(ConnectionError("子进程 stdout 已关闭"))

@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from ..env_probe import build_spawn_argv
@@ -17,10 +18,14 @@ from .base import (
     ApprovalCallback,
     BaseCliAdapter,
     EventCallback,
+    InactivityTimeoutError,
+    PhaseTimeoutError,
     TurnResult,
     apply_execution_mode_prompt,
+    format_turn_timeout_error,
     normalize_execution_mode,
     truncate_text,
+    wait_with_inactivity,
 )
 
 _AGY_CONV_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
@@ -87,6 +92,7 @@ class AgyCliAdapter(BaseCliAdapter):
         self.inactivity_timeout_sec = inactivity_timeout_sec
         self.turn_timeout_sec = turn_timeout_sec
         self.prefer_acp = prefer_acp
+        self.rpc_phase_timeout_sec = 30.0
         self._active_procs: Dict[Tuple[str, str], asyncio.subprocess.Process] = {}
         self._active_rpcs: Dict[Tuple[str, str], Tuple[StdioJsonRpcClient, Optional[str]]] = {}
         self._cancelled: set[Tuple[str, str]] = set()
@@ -222,8 +228,21 @@ class AgyCliAdapter(BaseCliAdapter):
         self._active_procs[key] = proc
         session_id = native_session_id
         streamed_parts: List[str] = []
+        t_start = time.monotonic()
+        last_activity = t_start
+        pending_approvals = 0
+        active_tools: Dict[str, str] = {}
+        last_event_desc: Optional[str] = None
+        phase = "initialize"
+
+        def _current_active_tool() -> Optional[str]:
+            if not active_tools:
+                return None
+            return list(active_tools.values())[-1]
 
         async def _on_notification(method: str, params: Dict[str, Any]) -> None:
+            nonlocal last_event_desc, last_activity
+            last_activity = time.monotonic()
             if method != "session/update":
                 return
             update = params.get("update") if isinstance(params.get("update"), dict) else params
@@ -232,30 +251,42 @@ class AgyCliAdapter(BaseCliAdapter):
                 content = update.get("content") if isinstance(update.get("content"), dict) else {}
                 text = str(content.get("text") or update.get("text") or "")
                 if text:
+                    last_event_desc = "text_delta"
                     streamed_parts.append(text)
                     await on_event("text_delta", {"delta": text})
             elif utype == "agent_thought_chunk":
                 content = update.get("content") if isinstance(update.get("content"), dict) else {}
                 text = str(content.get("text") or update.get("text") or "")
                 if text:
+                    last_event_desc = "thinking"
                     await on_event("thinking", {"text": truncate_text(text)})
             elif utype == "tool_call":
+                tid = str(update.get("toolCallId") or "")
+                tname = str(update.get("title") or update.get("kind") or "tool")
+                active_tools[tid or tname] = tname
+                last_event_desc = f"tool_start({tname})"
                 await on_event("tool_start", {
-                    "tool_id": str(update.get("toolCallId") or ""),
-                    "tool_name": str(update.get("title") or update.get("kind") or "tool"),
+                    "tool_id": tid,
+                    "tool_name": tname,
                     "command": truncate_text(update.get("rawInput") or "", 2000),
                 })
             elif utype == "tool_call_update":
                 st = str(update.get("status") or "")
                 if st in ("completed", "failed"):
+                    tid = str(update.get("toolCallId") or "")
+                    tname = str(update.get("title") or "tool")
+                    active_tools.pop(tid or tname, None)
+                    last_event_desc = f"tool_end({tname})"
                     await on_event("tool_end", {
-                        "tool_id": str(update.get("toolCallId") or ""),
-                        "tool_name": str(update.get("title") or "tool"),
+                        "tool_id": tid,
+                        "tool_name": tname,
                         "output": truncate_text(update.get("rawOutput") or update.get("content") or ""),
                         "is_error": st == "failed",
                     })
 
         async def _on_server_request(method: str, params: Dict[str, Any]) -> Dict[str, Any]:
+            nonlocal last_activity, pending_approvals
+            last_activity = time.monotonic()
             if method == "session/request_permission":
                 options = params.get("options") if isinstance(params.get("options"), list) else []
                 if mode in ("plan", "chat"):
@@ -267,38 +298,52 @@ class AgyCliAdapter(BaseCliAdapter):
                     tc = params.get("toolCall") if isinstance(params.get("toolCall"), dict) else {}
                     tool_name = str(tc.get("title") or tc.get("kind") or "tool")
                     summary = truncate_text(tc.get("rawInput") or tool_name, 500)
-                    decision = await on_approval({
-                        "tool_name": tool_name,
-                        "summary": summary,
-                        "raw_request": params,
-                    })
+                    pending_approvals += 1
+                    try:
+                        decision = await on_approval({
+                            "tool_name": tool_name,
+                            "summary": summary,
+                            "raw_request": params,
+                        })
+                    finally:
+                        pending_approvals = max(0, pending_approvals - 1)
+                        last_activity = time.monotonic()
                 return select_acp_permission_outcome(decision, options)
             return {}
 
         rpc = StdioJsonRpcClient(proc, on_notification=_on_notification, on_server_request=_on_server_request)
         rpc.start()
         try:
+            async def _call_phase(method: str, params: Dict[str, Any], *, timeout: Optional[float] = None) -> Any:
+                nonlocal phase
+                phase = method
+                limit = self.rpc_phase_timeout_sec if timeout is None else timeout
+                try:
+                    return await rpc.call(method, params, timeout=limit)
+                except asyncio.TimeoutError as exc:
+                    raise PhaseTimeoutError(method, limit) from exc
+
             async def _execute_acp() -> Any:
-                nonlocal session_id
-                await rpc.call(
+                nonlocal session_id, phase, last_activity
+                await _call_phase(
                     "initialize",
                     {"protocolVersion": 1, "clientCapabilities": {}},
-                    timeout=30.0,
                 )
                 if session_id and _AGY_CONV_UUID_RE.match(session_id.strip()):
                     try:
-                        await rpc.call("session/load", {"sessionId": session_id, "cwd": cwd, "mcpServers": []}, timeout=30.0)
+                        await _call_phase("session/load", {"sessionId": session_id, "cwd": cwd, "mcpServers": []})
                     except Exception:
-                        created = await rpc.call("session/new", {"cwd": cwd, "mcpServers": []}, timeout=30.0)
+                        created = await _call_phase("session/new", {"cwd": cwd, "mcpServers": []})
                         if isinstance(created, dict) and created.get("sessionId"):
                             session_id = str(created["sessionId"])
                 else:
-                    created = await rpc.call("session/new", {"cwd": cwd, "mcpServers": []}, timeout=30.0)
+                    created = await _call_phase("session/new", {"cwd": cwd, "mcpServers": []})
                     if isinstance(created, dict) and created.get("sessionId"):
                         session_id = str(created["sessionId"])
 
                 if model and session_id:
                     try:
+                        phase = "session/set_model"
                         await rpc.call(
                             "session/set_model",
                             {"sessionId": session_id, "modelId": model},
@@ -314,10 +359,17 @@ class AgyCliAdapter(BaseCliAdapter):
                         )
 
                 self._active_rpcs[key] = (rpc, session_id)
-                return await rpc.call(
-                    "session/prompt",
-                    {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]},
-                    timeout=self.turn_timeout_sec,
+                phase = "session/prompt"
+                last_activity = time.monotonic()
+                return await wait_with_inactivity(
+                    rpc.call(
+                        "session/prompt",
+                        {"sessionId": session_id, "prompt": [{"type": "text", "text": prompt}]},
+                        timeout=self.turn_timeout_sec,
+                    ),
+                    inactivity_timeout_sec=self.inactivity_timeout_sec,
+                    get_last_activity=lambda: max(last_activity, rpc.last_rx_at),
+                    is_paused=lambda: pending_approvals > 0 or rpc.is_forwarding_notification,
                 )
 
             prompt_res = await asyncio.wait_for(_execute_acp(), timeout=self.turn_timeout_sec)
@@ -329,9 +381,50 @@ class AgyCliAdapter(BaseCliAdapter):
             if key in self._cancelled or stop_reason == "cancelled":
                 return TurnResult(status="cancelled", native_session_id=session_id, final_text=answer)
             return TurnResult(status="completed", native_session_id=session_id, final_text=answer)
+        except PhaseTimeoutError as exc:
+            await kill_process_tree(proc)
+            return TurnResult(
+                status="failed",
+                native_session_id=session_id,
+                error=format_turn_timeout_error(
+                    "agy acp",
+                    kind="phase",
+                    limit_sec=exc.limit_sec,
+                    elapsed_sec=time.monotonic() - t_start,
+                    active_tool=_current_active_tool(),
+                    last_event=last_event_desc,
+                    phase=exc.phase,
+                ),
+            )
+        except InactivityTimeoutError:
+            await kill_process_tree(proc)
+            return TurnResult(
+                status="failed",
+                native_session_id=session_id,
+                error=format_turn_timeout_error(
+                    "agy acp",
+                    kind="inactivity",
+                    limit_sec=self.inactivity_timeout_sec,
+                    elapsed_sec=time.monotonic() - t_start,
+                    active_tool=_current_active_tool(),
+                    last_event=last_event_desc,
+                ),
+            )
         except asyncio.TimeoutError:
             await kill_process_tree(proc)
-            return TurnResult(status="failed", native_session_id=session_id, error="agy acp 执行超时已强制终止")
+            return TurnResult(
+                status="failed",
+                native_session_id=session_id,
+                error=format_turn_timeout_error(
+                    "agy acp",
+                    kind="turn",
+                    limit_sec=self.turn_timeout_sec,
+                    elapsed_sec=time.monotonic() - t_start,
+                    active_tool=_current_active_tool(),
+                    last_event=last_event_desc,
+                    phase=phase if phase != "session/prompt" else None,
+                ),
+            )
         except Exception as e:
             if key in self._cancelled:
                 return TurnResult(status="cancelled", native_session_id=session_id)
@@ -379,6 +472,15 @@ class AgyCliAdapter(BaseCliAdapter):
         final_response: str = ""
         finished_error: Optional[str] = None
         stderr_chunks: List[str] = []
+        t_start = time.monotonic()
+        active_tools: Dict[str, str] = {}
+        last_event_desc: Optional[str] = None
+        phase = "streaming"
+
+        def _current_active_tool() -> Optional[str]:
+            if not active_tools:
+                return None
+            return list(active_tools.values())[-1]
 
         async def _drain_stderr() -> None:
             if not proc.stderr:
@@ -394,7 +496,7 @@ class AgyCliAdapter(BaseCliAdapter):
 
         try:
             async def _execute_full_turn() -> int:
-                nonlocal conv_id, final_response, finished_error
+                nonlocal conv_id, final_response, finished_error, last_event_desc, phase
                 if proc.stdin:
                     proc.stdin.write((prompt + "\n").encode("utf-8"))
                     await proc.stdin.drain()
@@ -402,7 +504,10 @@ class AgyCliAdapter(BaseCliAdapter):
 
                 assert proc.stdout is not None
                 while True:
-                    raw = await asyncio.wait_for(proc.stdout.readline(), timeout=self.inactivity_timeout_sec)
+                    try:
+                        raw = await asyncio.wait_for(proc.stdout.readline(), timeout=self.inactivity_timeout_sec)
+                    except asyncio.TimeoutError as exc:
+                        raise InactivityTimeoutError() from exc
                     if not raw:
                         break
                     ev = parse_agy_json_line(raw.decode("utf-8", errors="replace"))
@@ -412,6 +517,8 @@ class AgyCliAdapter(BaseCliAdapter):
 
                     if body.get("conversation_id") or ev.get("conversation_id"):
                         conv_id = str(body.get("conversation_id") or ev.get("conversation_id"))
+                        if last_event_desc is None:
+                            last_event_desc = str(ev.get("event") or "init")
 
                     step_type = str(body.get("step_type") or "")
                     state = str(body.get("state") or "")
@@ -419,19 +526,25 @@ class AgyCliAdapter(BaseCliAdapter):
                     if body.get("text_delta"):
                         delta = str(body["text_delta"])
                         streamed_parts.append(delta)
+                        last_event_desc = "text_delta"
                         await on_event("text_delta", {"delta": delta})
 
                     if body.get("tool_name") or isinstance(body.get("tool_info"), dict):
                         tinfo = body.get("tool_info") if isinstance(body.get("tool_info"), dict) else {}
                         tname = str(body.get("tool_name") or tinfo.get("name") or "tool")
                         tid = str(body.get("step_index") or "")
+                        tool_key = tid or tname
                         if state == "ACTIVE":
+                            active_tools[tool_key] = tname
+                            last_event_desc = f"tool_start({tname})"
                             await on_event("tool_start", {
                                 "tool_id": tid,
                                 "tool_name": tname,
                                 "parameters": truncate_text(tinfo.get("parameters") or "", 2000),
                             })
                         elif state in ("DONE", "ERROR"):
+                            active_tools.pop(tool_key, None)
+                            last_event_desc = f"tool_end({tname})"
                             await on_event("tool_end", {
                                 "tool_id": tid,
                                 "tool_name": tname,
@@ -440,16 +553,19 @@ class AgyCliAdapter(BaseCliAdapter):
                             })
 
                     if step_type == "thinking" and body.get("text"):
+                        last_event_desc = "thinking"
                         await on_event("thinking", {"text": truncate_text(body["text"])})
 
                     # 终态回执校验（借鉴 tarobird：优先以 finished_reason 为准）
                     if "finished_reason" in body or "response" in body:
+                        last_event_desc = "result"
                         if body.get("finished_reason") == "error":
                             finished_error = truncate_text(body.get("error") or "AGY returned error", 1000)
                             await on_event("error", {"message": finished_error})
                         if isinstance(body.get("response"), str) and body["response"].strip():
                             final_response = body["response"]
 
+                phase = "等待进程退出"
                 rc_inner = await proc.wait()
                 try:
                     await asyncio.wait_for(stderr_task, timeout=2.0)
@@ -478,9 +594,35 @@ class AgyCliAdapter(BaseCliAdapter):
                     error=f"agy 退出码 {rc}" + (f": {diag}" if diag else ""),
                 )
             return TurnResult(status="completed", native_session_id=conv_id, final_text=answer)
+        except InactivityTimeoutError:
+            await kill_process_tree(proc)
+            return TurnResult(
+                status="failed",
+                native_session_id=conv_id,
+                error=format_turn_timeout_error(
+                    "agy",
+                    kind="inactivity",
+                    limit_sec=self.inactivity_timeout_sec,
+                    elapsed_sec=time.monotonic() - t_start,
+                    active_tool=_current_active_tool(),
+                    last_event=last_event_desc,
+                ),
+            )
         except asyncio.TimeoutError:
             await kill_process_tree(proc)
-            return TurnResult(status="failed", native_session_id=conv_id, error="agy 执行超时已强制终止")
+            return TurnResult(
+                status="failed",
+                native_session_id=conv_id,
+                error=format_turn_timeout_error(
+                    "agy",
+                    kind="turn",
+                    limit_sec=self.turn_timeout_sec,
+                    elapsed_sec=time.monotonic() - t_start,
+                    active_tool=_current_active_tool(),
+                    last_event=last_event_desc,
+                    phase=phase if phase != "streaming" else None,
+                ),
+            )
         finally:
             self._active_procs.pop(key, None)
             self._cancelled.discard(key)
