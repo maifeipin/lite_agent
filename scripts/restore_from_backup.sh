@@ -17,10 +17,14 @@
 
 set -euo pipefail
 
+MANIFEST_FILE=""
 CORE_ARCHIVE=""
 CORE_SHA256=""
 VW_ARCHIVE=""
 VW_SHA256=""
+CONFIG_ENC=""
+CONFIG_ENC_SHA256=""
+PASSPHRASE_ENV="BACKUP_CONFIG_PASSPHRASE"
 CONFIG_DIR=""
 TARGET_DIR="./restore_staging"
 APP_UID="${LITE_AGENT_APP_UID:-1000}"
@@ -30,17 +34,21 @@ POSITIONAL=()
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --manifest) MANIFEST_FILE="${2:-}"; shift 2 ;;
         --core-archive) CORE_ARCHIVE="${2:-}"; shift 2 ;;
         --core-sha256|--sha256) CORE_SHA256="${2:-}"; shift 2 ;;
         --vw-archive) VW_ARCHIVE="${2:-}"; shift 2 ;;
         --vw-sha256) VW_SHA256="${2:-}"; shift 2 ;;
+        --config-enc) CONFIG_ENC="${2:-}"; shift 2 ;;
+        --config-enc-sha256) CONFIG_ENC_SHA256="${2:-}"; shift 2 ;;
+        --passphrase-env) PASSPHRASE_ENV="${2:-}"; shift 2 ;;
         --config-dir) CONFIG_DIR="${2:-}"; shift 2 ;;
         --target) TARGET_DIR="${2:-}"; shift 2 ;;
         --app-uid) APP_UID="${2:-}"; shift 2 ;;
         --app-gid) APP_GID="${2:-}"; shift 2 ;;
         --clean) CLEAN_TARGET=1; shift ;;
         -h|--help)
-            echo "用法: $0 --core-archive <file> [--core-sha256 <hex>] [--vw-archive <file> [--vw-sha256 <hex>]] [--config-dir <dir>] [--target <dir>] [--clean]"
+            echo "用法: $0 [--manifest <manifest.json>] [--core-archive <file> [--core-sha256 <hex>]] [--vw-archive <file> [--vw-sha256 <hex>]] [--config-enc <file> [--config-enc-sha256 <hex>]] [--passphrase-env <ENV>] [--config-dir <dir>] [--target <dir>] [--clean]"
             exit 0
             ;;
         *)
@@ -49,6 +57,46 @@ while [ "$#" -gt 0 ]; do
             ;;
     esac
 done
+
+PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || command -v python)}"
+
+# 若指定 --manifest，自动解析预期归档路径与 SHA-256（显式 CLI 参数优先）
+if [ -n "$MANIFEST_FILE" ]; then
+    if [ ! -f "$MANIFEST_FILE" ]; then
+        echo "❌ 找不到批次清单文件: $MANIFEST_FILE" >&2
+        exit 1
+    fi
+    MANIFEST_DIR="$(cd "$(dirname "$MANIFEST_FILE")" && pwd)"
+    MANIFEST_PARSED="$("$PYTHON_BIN" -c '
+import json, os, sys
+m = json.load(open(sys.argv[1], "r", encoding="utf-8"))
+arts = m.get("artifacts") or {}
+base = sys.argv[2]
+for k in ("core", "vaultwarden", "config_enc"):
+    entry = arts.get(k) or {}
+    rel = entry.get("relpath") or entry.get("filename") or ""
+    sha = entry.get("sha256") or ""
+    path = os.path.join(base, rel) if rel else ""
+    print(f"{k}\t{path}\t{sha}")
+' "$MANIFEST_FILE" "$MANIFEST_DIR")"
+    while IFS=$'\t' read -r m_key m_path m_sha; do
+        case "$m_key" in
+            core)
+                [ -z "$CORE_ARCHIVE" ] && [ -n "$m_path" ] && CORE_ARCHIVE="$m_path"
+                [ -z "$CORE_SHA256" ] && [ -n "$m_sha" ] && CORE_SHA256="$m_sha"
+                ;;
+            vaultwarden)
+                [ -z "$VW_ARCHIVE" ] && [ -n "$m_path" ] && VW_ARCHIVE="$m_path"
+                [ -z "$VW_SHA256" ] && [ -n "$m_sha" ] && VW_SHA256="$m_sha"
+                ;;
+            config_enc)
+                [ -z "$CONFIG_ENC" ] && [ -n "$m_path" ] && CONFIG_ENC="$m_path"
+                [ -z "$CONFIG_ENC_SHA256" ] && [ -n "$m_sha" ] && CONFIG_ENC_SHA256="$m_sha"
+                ;;
+        esac
+    done <<< "$MANIFEST_PARSED"
+    echo "📋 已加载批次清单: $MANIFEST_FILE"
+fi
 
 if [ -z "$CORE_ARCHIVE" ] && [ "${#POSITIONAL[@]}" -ge 1 ]; then
     CORE_ARCHIVE="${POSITIONAL[0]}"
@@ -65,6 +113,10 @@ if [ -n "$VW_ARCHIVE" ] && [ ! -f "$VW_ARCHIVE" ]; then
     echo "❌ 找不到 Vaultwarden 备份归档: $VW_ARCHIVE" >&2
     exit 1
 fi
+if [ -n "$CONFIG_ENC" ] && [ ! -f "$CONFIG_ENC" ]; then
+    echo "❌ 找不到加密配置包: $CONFIG_ENC" >&2
+    exit 1
+fi
 if [ -n "$CONFIG_DIR" ] && [ ! -d "$CONFIG_DIR" ]; then
     echo "❌ 找不到配置目录: $CONFIG_DIR" >&2
     exit 1
@@ -75,7 +127,7 @@ if ! command -v sqlite3 >/dev/null 2>&1; then
 fi
 
 resolve_path() {
-    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+    "$PYTHON_BIN" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
 }
 
 calc_sha256() {
@@ -130,6 +182,9 @@ verify_archive_hash "$CORE_ARCHIVE" "$CORE_SHA256"
 if [ -n "$VW_ARCHIVE" ]; then
     verify_archive_hash "$VW_ARCHIVE" "$VW_SHA256"
 fi
+if [ -n "$CONFIG_ENC" ]; then
+    verify_archive_hash "$CONFIG_ENC" "$CONFIG_ENC_SHA256"
+fi
 
 # 2. 安全防误删校验与目标目录准备
 MARKER_FILE=".lite_agent_restore_staging"
@@ -150,7 +205,7 @@ if [ -d "$TARGET_DIR" ] && [ -n "$(ls -A "$TARGET_DIR" 2>/dev/null || true)" ]; 
         exit 5
     fi
 
-    for inp in "$CORE_ARCHIVE" "$VW_ARCHIVE" "$CONFIG_DIR"; do
+    for inp in "$MANIFEST_FILE" "$CORE_ARCHIVE" "$VW_ARCHIVE" "$CONFIG_ENC" "$CONFIG_DIR"; do
         [ -n "$inp" ] || continue
         INP_REAL="$(resolve_path "$inp")"
         case "$INP_REAL" in
@@ -206,7 +261,58 @@ if [ -n "$VW_BACKUP_SRC" ]; then
     echo "🔐 已将本轮 Vaultwarden 快照归位至: $TARGET_ABS/vw-data/db.sqlite3"
 fi
 
-# 4. 可选注入独立准备的 config.json / conf.d
+# 4. 解密并注入加密配置包（--config-enc）或注入明文配置目录（--config-dir）
+if [ -n "$CONFIG_ENC" ]; then
+    if ! command -v openssl >/dev/null 2>&1; then
+        echo "❌ 缺少 openssl 命令，无法解密 $CONFIG_ENC" >&2
+        exit 1
+    fi
+    if [ -z "${!PASSPHRASE_ENV:-}" ]; then
+        echo "❌ 解密 $CONFIG_ENC 需要设置环境变量 ${PASSPHRASE_ENV}（禁止在命令行传口令）" >&2
+        exit 1
+    fi
+    DEC_TMP="$(mktemp -d)"
+    chmod 700 "$DEC_TMP"
+    trap 'rm -rf "$DEC_TMP"' EXIT
+    echo "🔓 正在解密配置包: $CONFIG_ENC"
+    openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -md sha256 \
+        -in "$CONFIG_ENC" -out "$DEC_TMP/config_bundle.tar.gz" \
+        -pass "env:${PASSPHRASE_ENV}"
+    mkdir -p "$DEC_TMP/extracted"
+    tar -xzf "$DEC_TMP/config_bundle.tar.gz" -C "$DEC_TMP/extracted"
+
+    if [ -f "$DEC_TMP/extracted/config.json" ]; then
+        cp -fp "$DEC_TMP/extracted/config.json" "$TARGET_ABS/config.json"
+        chmod 600 "$TARGET_ABS/config.json"
+        echo "⚙️ 已解密注入 config.json"
+    fi
+    if [ -d "$DEC_TMP/extracted/conf.d" ]; then
+        rm -rf "$TARGET_ABS/conf.d"
+        cp -a "$DEC_TMP/extracted/conf.d" "$TARGET_ABS/conf.d"
+        echo "⚙️ 已解密注入 conf.d/"
+    fi
+    if [ -f "$DEC_TMP/extracted/dashboard.htpasswd" ]; then
+        cp -fp "$DEC_TMP/extracted/dashboard.htpasswd" "$TARGET_ABS/data/dashboard.htpasswd"
+        chmod 640 "$TARGET_ABS/data/dashboard.htpasswd"
+        echo "🔑 已解密注入 data/dashboard.htpasswd"
+    fi
+    if [ -d "$DEC_TMP/extracted/env" ]; then
+        rm -rf "$TARGET_ABS/env"
+        cp -a "$DEC_TMP/extracted/env" "$TARGET_ABS/env"
+        chmod 700 "$TARGET_ABS/env"
+        find "$TARGET_ABS/env" -type f -exec chmod 600 {} +
+        echo "🌿 已解密注入生产环境文件至 env/"
+    fi
+    if [ -d "$DEC_TMP/extracted/vw-secrets" ]; then
+        mkdir -p "$TARGET_ABS/vw-data"
+        cp -a "$DEC_TMP/extracted/vw-secrets/." "$TARGET_ABS/vw-data/"
+        find "$TARGET_ABS/vw-data" -maxdepth 1 -name 'rsa_key*' -type f -exec chmod 600 {} +
+        echo "🔐 已解密注入 Vaultwarden 私钥至 vw-data/"
+    fi
+    rm -rf "$DEC_TMP"
+    trap - EXIT
+fi
+
 if [ -n "$CONFIG_DIR" ]; then
     if [ -f "$CONFIG_DIR/config.json" ]; then
         cp -fp "$CONFIG_DIR/config.json" "$TARGET_ABS/config.json"

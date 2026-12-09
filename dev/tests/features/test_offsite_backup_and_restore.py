@@ -1,0 +1,758 @@
+"""合成数据端到端测试：Vaultwarden 同点归档、加密配置包、整批 manifest 发布与 bdpan 上传顺序。"""
+
+import hashlib
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import zipfile
+from pathlib import Path
+
+from lite_agent.features.sys_ops import backup_service
+
+
+def _make_sqlite_db(path: Path, table: str = "items", value: str = "hello") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    con = sqlite3.connect(str(path))
+    con.execute(f"CREATE TABLE {table} (id INTEGER PRIMARY KEY, val TEXT)")
+    con.execute(f"INSERT INTO {table} (val) VALUES (?)", (value,))
+    con.commit()
+    con.close()
+
+
+def test_sanitize_env_file_strips_recovery_passphrase():
+    raw = (
+        "# prod env\n"
+        "DEEPSEEK_API_KEY=ds-test-123\n"
+        "BACKUP_CONFIG_PASSPHRASE=never-include-me\n"
+        "export BACKUP_CONFIG_PASSPHRASE=\"also-strip-me\"\n"
+        "ARK_API_KEY=ark-456\n"
+    )
+    sanitized = backup_service._sanitize_env_file_content(raw)
+    assert "DEEPSEEK_API_KEY=ds-test-123" in sanitized
+    assert "ARK_API_KEY=ark-456" in sanitized
+    assert "BACKUP_CONFIG_PASSPHRASE" not in sanitized
+    assert "never-include-me" not in sanitized
+    assert "also-strip-me" not in sanitized
+
+
+def test_vaultwarden_bundle_includes_attachments_sends_and_excludes_rsa_key(tmp_path: Path):
+    vw_dir = tmp_path / "vw-data"
+    _make_sqlite_db(vw_dir / "db.sqlite3", table="ciphers", value="vault-entry-1")
+    att_file = vw_dir / "attachments" / "cipher-abc" / "receipt.txt"
+    att_file.parent.mkdir(parents=True, exist_ok=True)
+    att_file.write_text("encrypted-attachment-bytes", encoding="utf-8")
+
+    send_file = vw_dir / "sends" / "send-xyz" / "payload.bin"
+    send_file.parent.mkdir(parents=True, exist_ok=True)
+    send_file.write_bytes(b"\x01\x02\x03send-data")
+
+    rsa_key = vw_dir / "rsa_key.pem"
+    rsa_key.write_text("-----BEGIN PRIVATE KEY-----\nDUMMY\n-----END PRIVATE KEY-----\n", encoding="utf-8")
+
+    out_zip = tmp_path / "vaultwarden_20261209_210000.zip"
+    res = backup_service._backup_vaultwarden_bundle(
+        vw_data_dir=str(vw_dir),
+        out_zip_path=str(out_zip),
+        stop_for_consistency=False,
+    )
+    assert res["ok"] is True
+    assert res["consistency_mode"] == "online_sqlite_backup"
+    assert res["attachment_count"] == 1
+    assert res["sends_count"] == 1
+    assert [Path(p).name for p in res["rsa_key_files"]] == ["rsa_key.pem"]
+
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        names = set(zf.namelist())
+        assert "db_backup.sqlite3" in names
+        assert "attachments/cipher-abc/receipt.txt" in names
+        assert "sends/send-xyz/payload.bin" in names
+        # 私钥绝不能落入明文 vaultwarden zip
+        assert "rsa_key.pem" not in names
+
+
+def test_encrypted_config_bundle_and_manifest_roundtrip(monkeypatch, tmp_path: Path):
+    base_dir = tmp_path / "lite_agent"
+    (base_dir / "conf.d").mkdir(parents=True)
+    (base_dir / "data").mkdir(parents=True)
+    (base_dir / "config.json").write_text('{"app": {"mode": "full"}}', encoding="utf-8")
+    (base_dir / "conf.d" / "llm.json").write_text('{"default_model": "flash"}', encoding="utf-8")
+    (base_dir / "conf.d" / "llm.json.example").write_text('{"example": true}', encoding="utf-8")
+    (base_dir / "conf.d" / ".switch-model.lock").write_text("", encoding="utf-8")
+    (base_dir / "data" / "dashboard.htpasswd").write_text("admin:$apr1$dummy\n", encoding="utf-8")
+    (base_dir / ".env").write_text(
+        "LLM_PROD_KEY=prod-only-val\nBACKUP_CONFIG_PASSPHRASE=top-secret-passphrase\n",
+        encoding="utf-8",
+    )
+
+    rsa_key = tmp_path / "vw-data" / "rsa_key.pem"
+    rsa_key.parent.mkdir(parents=True)
+    rsa_key.write_text("RSA_PRIVATE_KEY_CONTENT", encoding="utf-8")
+
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    enc_path = backup_dir / "config_enc_20261209_210000.tar.gz.enc"
+
+    monkeypatch.setenv("BACKUP_CONFIG_PASSPHRASE", "top-secret-passphrase")
+    enc_res = backup_service._create_encrypted_config_bundle(
+        base_dir=str(base_dir),
+        out_enc_path=str(enc_path),
+        htpasswd_path=str(base_dir / "data" / "dashboard.htpasswd"),
+        env_files=[str(base_dir / ".env")],
+        vw_secret_files=[str(rsa_key)],
+    )
+    assert enc_res["ok"] is True
+    raw_cipher = enc_path.read_bytes()
+    assert b"prod-only-val" not in raw_cipher
+    assert b"RSA_PRIVATE_KEY_CONTENT" not in raw_cipher
+
+    # 正确口令解密并校验内容完整性 + 恢复口令已剔除
+    openssl_bin = backup_service._find_openssl_bin()
+    dec_tar = tmp_path / "decrypted.tar.gz"
+    env_ok = os.environ.copy()
+    env_ok["BACKUP_CONFIG_PASSPHRASE"] = "top-secret-passphrase"
+    dec_run = subprocess.run(
+        [
+            openssl_bin, "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "100000",
+            "-md", "sha256", "-in", str(enc_path), "-out", str(dec_tar),
+            "-pass", "env:BACKUP_CONFIG_PASSPHRASE",
+        ],
+        capture_output=True, text=True, env=env_ok,
+    )
+    assert dec_run.returncode == 0, dec_run.stderr
+
+    extract_dir = tmp_path / "extracted"
+    with tarfile.open(dec_tar, "r:gz") as tf:
+        tf.extractall(extract_dir, filter="data")
+    assert (extract_dir / "config.json").is_file()
+    assert (extract_dir / "conf.d" / "llm.json").is_file()
+    assert not (extract_dir / "conf.d" / "llm.json.example").exists()
+    assert not (extract_dir / "conf.d" / ".switch-model.lock").exists()
+    assert (extract_dir / "dashboard.htpasswd").read_text(encoding="utf-8").startswith("admin:")
+    assert (extract_dir / "vw-secrets" / "rsa_key.pem").read_text(encoding="utf-8") == "RSA_PRIVATE_KEY_CONTENT"
+    env_restored = (extract_dir / "env" / "00_env").read_text(encoding="utf-8")
+    assert "LLM_PROD_KEY=prod-only-val" in env_restored
+    assert "BACKUP_CONFIG_PASSPHRASE" not in env_restored
+    assert "top-secret-passphrase" not in env_restored
+
+    # 错误口令必须解密失败
+    env_bad = os.environ.copy()
+    env_bad["BACKUP_CONFIG_PASSPHRASE"] = "wrong-passphrase"
+    bad_run = subprocess.run(
+        [
+            openssl_bin, "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "100000",
+            "-md", "sha256", "-in", str(enc_path), "-out", str(tmp_path / "bad.tar.gz"),
+            "-pass", "env:BACKUP_CONFIG_PASSPHRASE",
+        ],
+        capture_output=True, text=True, env=env_bad,
+    )
+    assert bad_run.returncode != 0
+
+    # 生成整批 manifest 并核对 SHA-256
+    core_zip = backup_dir / "data_20261209_210000.zip"
+    core_zip.write_bytes(b"synthetic-core-zip")
+    manifest_path = backup_service._build_and_publish_manifest(
+        backup_dir=str(backup_dir),
+        batch_id="20261209_210000",
+        artifacts={"core": str(core_zip), "config_enc": str(enc_path)},
+        base_dir=str(base_dir),
+        billing_dir=str(tmp_path),
+        vw_consistency_mode="stopped_snapshot",
+        vw_attachment_count=1,
+        vw_sends_count=0,
+        config_enc_included=enc_res["included"],
+    )
+    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    assert manifest["batch_id"] == "20261209_210000"
+    assert manifest["artifacts"]["core"]["sha256"] == hashlib.sha256(b"synthetic-core-zip").hexdigest()
+    assert manifest["artifacts"]["config_enc"]["sha256"] == hashlib.sha256(raw_cipher).hexdigest()
+
+
+def test_bdpan_sync_publishes_manifest_last_and_skips_when_archive_fails(monkeypatch, tmp_path: Path):
+    monkeypatch.delenv("DRILL_MODE", raising=False)
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir()
+    (backup_dir / "data_20261209_210000.zip").write_bytes(b"core")
+    (backup_dir / "vaultwarden_20261209_210000.zip").write_bytes(b"vw")
+    (backup_dir / "config_enc_20261209_210000.tar.gz.enc").write_bytes(b"enc")
+    (backup_dir / "manifest_20261209_210000.json").write_text('{"batch_id":"20261209_210000"}', encoding="utf-8")
+
+    fake_bdpan = tmp_path / "bdpan"
+    fake_bdpan.write_text("", encoding="utf-8")
+    monkeypatch.setattr(backup_service, "_BDPAN_BIN", str(fake_bdpan))
+    monkeypatch.setattr(backup_service, "_BDPAN_SYNC_LOG", str(tmp_path / "bdpan_sync.log"))
+
+    uploaded_order = []
+
+    def _fake_run_ok(cmd, **kwargs):
+        if len(cmd) >= 4 and cmd[1] == "upload":
+            uploaded_order.append(Path(cmd[2]).name)
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(backup_service.subprocess, "run", _fake_run_ok)
+    ok, _ = backup_service._bdpan_sync_dir(str(backup_dir))
+    assert ok is True
+    assert uploaded_order[-1] == "manifest_20261209_210000.json"
+    assert set(uploaded_order[:-1]) == {
+        "data_20261209_210000.zip",
+        "vaultwarden_20261209_210000.zip",
+        "config_enc_20261209_210000.tar.gz.enc",
+    }
+
+    # 当任一归档失败时，绝不上传 manifest
+    uploaded_fail = []
+
+    def _fake_run_fail(cmd, **kwargs):
+        if len(cmd) >= 4 and cmd[1] == "upload":
+            name = Path(cmd[2]).name
+            uploaded_fail.append(name)
+            if name.startswith("config_enc_"):
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="network error")
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(backup_service.subprocess, "run", _fake_run_fail)
+    monkeypatch.setattr(backup_service.time, "sleep", lambda _s: None)
+    ok2, _ = backup_service._bdpan_sync_dir(str(backup_dir))
+    assert ok2 is False
+    assert "manifest_20261209_210000.json" not in uploaded_fail
+
+
+def test_vaultwarden_stop_failure_aborts_without_online_fallback(monkeypatch, tmp_path: Path):
+    vw_dir = tmp_path / "vw-data"
+    _make_sqlite_db(vw_dir / "db.sqlite3", table="ciphers", value="v1")
+    out_zip = tmp_path / "vw.zip"
+
+    calls = []
+
+    def _fake_run(cmd, **kwargs):
+        calls.append(cmd[:2])
+        if cmd[:2] == ["docker", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+        if cmd[:2] == ["docker", "stop"]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="permission denied")
+        if cmd[:2] == ["docker", "start"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="vaultwarden\n", stderr="")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(backup_service.subprocess, "run", _fake_run)
+    res = backup_service._backup_vaultwarden_bundle(
+        vw_data_dir=str(vw_dir),
+        out_zip_path=str(out_zip),
+        container_name="vaultwarden",
+        stop_for_consistency=True,
+    )
+    assert res["ok"] is False
+    assert res["consistency_mode"] == "stop_failed"
+    assert not out_zip.exists()
+    # 已标记 needs_restart，stop 非零时仍尝试确认拉起避免半停机状态
+    assert ["docker", "start"] in calls
+
+
+def test_vaultwarden_inspect_failure_does_not_fallback_to_online_read(monkeypatch, tmp_path: Path):
+    vw_dir = tmp_path / "vw-data"
+    _make_sqlite_db(vw_dir / "db.sqlite3", table="ciphers", value="v1")
+    out_zip = tmp_path / "vw.zip"
+
+    def _fake_run(cmd, **kwargs):
+        if cmd[:2] == ["docker", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Got permission denied while trying to connect to the Docker daemon socket")
+        raise AssertionError(f"should not run after unknown inspect: {cmd}")
+
+    monkeypatch.setattr(backup_service.subprocess, "run", _fake_run)
+    res = backup_service._backup_vaultwarden_bundle(
+        vw_data_dir=str(vw_dir),
+        out_zip_path=str(out_zip),
+        container_name="vaultwarden",
+        stop_for_consistency=True,
+    )
+    assert res["ok"] is False
+    assert res["consistency_mode"] == "inspect_failed"
+    assert not out_zip.exists()
+
+
+def test_vaultwarden_stop_timeout_still_attempts_restart(monkeypatch, tmp_path: Path):
+    vw_dir = tmp_path / "vw-data"
+    _make_sqlite_db(vw_dir / "db.sqlite3", table="ciphers", value="v1")
+    out_zip = tmp_path / "vw.zip"
+    calls = []
+
+    def _fake_run(cmd, **kwargs):
+        calls.append(cmd[:2])
+        if cmd[:2] == ["docker", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+        if cmd[:2] == ["docker", "stop"]:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
+        if cmd[:2] == ["docker", "start"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="vaultwarden\n", stderr="")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(backup_service.subprocess, "run", _fake_run)
+    res = backup_service._backup_vaultwarden_bundle(
+        vw_data_dir=str(vw_dir),
+        out_zip_path=str(out_zip),
+        container_name="vaultwarden",
+        stop_for_consistency=True,
+    )
+    assert res["ok"] is False
+    assert res["consistency_mode"] == "stop_timeout"
+    assert ["docker", "start"] in calls
+    assert not out_zip.exists()
+
+
+def test_encrypted_config_bundle_fails_when_missing_required_config_or_htpasswd(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("BACKUP_CONFIG_PASSPHRASE", "pass-req-check")
+
+    # 场景 A：缺少 config.json（有 conf.d 和 dashboard.htpasswd）
+    base_a = tmp_path / "base_a"
+    (base_a / "conf.d").mkdir(parents=True)
+    (base_a / "data").mkdir(parents=True)
+    (base_a / "conf.d" / "llm.json").write_text("{}", encoding="utf-8")
+    (base_a / "data" / "dashboard.htpasswd").write_text("admin:x\n", encoding="utf-8")
+    enc_a = tmp_path / "enc_a.tar.gz.enc"
+    res_a = backup_service._create_encrypted_config_bundle(
+        base_dir=str(base_a),
+        out_enc_path=str(enc_a),
+        htpasswd_path=str(base_a / "data" / "dashboard.htpasswd"),
+    )
+    assert res_a["ok"] is False
+    assert "config.json" in res_a["error"]
+    assert not enc_a.exists()
+
+    # 场景 B：缺少 dashboard.htpasswd（有 config.json 和 conf.d）
+    base_b = tmp_path / "base_b"
+    (base_b / "conf.d").mkdir(parents=True)
+    (base_b / "config.json").write_text("{}", encoding="utf-8")
+    (base_b / "conf.d" / "llm.json").write_text("{}", encoding="utf-8")
+    enc_b = tmp_path / "enc_b.tar.gz.enc"
+    res_b = backup_service._create_encrypted_config_bundle(
+        base_dir=str(base_b),
+        out_enc_path=str(enc_b),
+        htpasswd_path=str(tmp_path / "missing.htpasswd"),
+    )
+    assert res_b["ok"] is False
+    assert "dashboard.htpasswd" in res_b["error"]
+    assert not enc_b.exists()
+
+
+def test_encrypted_config_bundle_uses_top_level_dashboard_htpasswd_path_and_blocks_missing_explicit_env(monkeypatch, tmp_path: Path):
+    """验证与登录端一致的顶层 dashboard_htpasswd_path 取件，以及显式 BACKUP_ENV_FILES 缺失时阻断发布。"""
+    monkeypatch.setenv("BACKUP_CONFIG_PASSPHRASE", "pass-login-align")
+    monkeypatch.delenv("LITE_AGENT_HTPASSWD_PATH", raising=False)
+
+    custom_ht = tmp_path / "nginx_conf_d" / "dashboard.htpasswd"
+    custom_ht.parent.mkdir(parents=True)
+    custom_ht.write_text("admin:$apr1$login_aligned\n", encoding="utf-8")
+
+    prod_env = tmp_path / "lite_agent.env"
+    prod_env.write_text("SERVICE_KEY=ok\nBACKUP_CONFIG_PASSPHRASE=pass-login-align\n", encoding="utf-8")
+
+    base = tmp_path / "base"
+    (base / "conf.d").mkdir(parents=True)
+    (base / "config.json").write_text(
+        json.dumps({"app": {"mode": "full"}, "dashboard_htpasswd_path": str(custom_ht)}),
+        encoding="utf-8",
+    )
+    (base / "conf.d" / "llm.json").write_text("{}", encoding="utf-8")
+
+    # 1. 不传 htpasswd_path 参数，仅靠顶层 config.json 的 dashboard_htpasswd_path 完成加密与解密还原
+    monkeypatch.setenv("BACKUP_ENV_FILES", str(prod_env))
+    enc_ok = tmp_path / "config_enc_ok.tar.gz.enc"
+    res_ok = backup_service._create_encrypted_config_bundle(
+        base_dir=str(base),
+        out_enc_path=str(enc_ok),
+    )
+    assert res_ok["ok"] is True
+    assert "dashboard.htpasswd" in res_ok["included"]
+
+    openssl_bin = backup_service._find_openssl_bin()
+    dec_tar = tmp_path / "dec_ok.tar.gz"
+    env_run = os.environ.copy()
+    env_run["BACKUP_CONFIG_PASSPHRASE"] = "pass-login-align"
+    dec = subprocess.run(
+        [
+            openssl_bin, "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "100000",
+            "-md", "sha256", "-in", str(enc_ok), "-out", str(dec_tar),
+            "-pass", "env:BACKUP_CONFIG_PASSPHRASE",
+        ],
+        capture_output=True, text=True, env=env_run,
+    )
+    assert dec.returncode == 0, dec.stderr
+    ext = tmp_path / "ext_ok"
+    with tarfile.open(dec_tar, "r:gz") as tf:
+        tf.extractall(ext, filter="data")
+    assert (ext / "dashboard.htpasswd").read_text(encoding="utf-8").strip() == "admin:$apr1$login_aligned"
+
+    # 2. 移除显式列入 BACKUP_ENV_FILES 的环境文件 -> 加密包必须失败，阻断新 manifest 发布且保住上一批
+    backup_dir = tmp_path / "backups"
+    backup_dir.mkdir()
+    prev_core = backup_dir / "data_20261210_010000.zip"
+    prev_vw = backup_dir / "vaultwarden_20261210_010000.zip"
+    prev_enc = backup_dir / "config_enc_20261210_010000.tar.gz.enc"
+    prev_core.write_bytes(b"core1")
+    prev_vw.write_bytes(b"vw1")
+    prev_enc.write_bytes(enc_ok.read_bytes())
+    prev_m = Path(
+        backup_service._build_and_publish_manifest(
+            backup_dir=str(backup_dir),
+            batch_id="20261210_010000",
+            artifacts={"core": str(prev_core), "vaultwarden": str(prev_vw), "config_enc": str(prev_enc)},
+            base_dir=str(base),
+            billing_dir=str(tmp_path),
+        )
+    )
+
+    prod_env.unlink()
+    enc_fail = backup_dir / "config_enc_20261210_020000.tar.gz.enc"
+    res_fail = backup_service._create_encrypted_config_bundle(
+        base_dir=str(base),
+        out_enc_path=str(enc_fail),
+    )
+    assert res_fail["ok"] is False
+    assert "missing explicit env file(s)" in res_fail["error"]
+    assert not enc_fail.exists()
+    assert not (backup_dir / "manifest_20261210_020000.json").exists()
+    protected = backup_service._collect_latest_manifest_referenced_files(str(backup_dir))
+    assert {prev_m.name, prev_core.name, prev_vw.name, prev_enc.name}.issubset(protected)
+
+
+def test_manifest_preserves_nested_webmusic_relpath_and_separate_hedgedoc_keys(tmp_path: Path):
+    backup_dir = tmp_path / "backup"
+    (backup_dir / "webmusic_media").mkdir(parents=True)
+    core_p = backup_dir / "data_20261210_030000.zip"
+    hd_db = backup_dir / "hedgedoc_db_20261210_030000.zip"
+    hd_up = backup_dir / "hedgedoc_uploads_20261210_030000.zip"
+    wm_p = backup_dir / "webmusic_media" / "webmusic_20261210.zip"
+    for p, content in ((core_p, b"core"), (hd_db, b"hddb"), (hd_up, b"hdup"), (wm_p, b"wm")):
+        p.write_bytes(content)
+
+    m_path = backup_service._build_and_publish_manifest(
+        backup_dir=str(backup_dir),
+        batch_id="20261210_030000",
+        artifacts={
+            "core": str(core_p),
+            "hedgedoc_db": str(hd_db),
+            "hedgedoc_uploads": str(hd_up),
+            "webmusic_media": str(wm_p),
+        },
+        base_dir=str(tmp_path),
+        billing_dir=str(tmp_path),
+    )
+    manifest = json.loads(Path(m_path).read_text(encoding="utf-8"))
+    arts = manifest["artifacts"]
+    assert arts["hedgedoc_db"]["relpath"] == "hedgedoc_db_20261210_030000.zip"
+    assert arts["hedgedoc_uploads"]["relpath"] == "hedgedoc_uploads_20261210_030000.zip"
+    assert arts["webmusic_media"]["relpath"] == "webmusic_media/webmusic_20261210.zip"
+    assert arts["webmusic_media"]["filename"] == "webmusic_20261210.zip"
+
+
+def test_vaultwarden_exception_after_stop_still_restarts_container(monkeypatch, tmp_path: Path):
+    import tempfile as _tempfile
+
+    vw_dir = tmp_path / "vw-data"
+    _make_sqlite_db(vw_dir / "db.sqlite3", table="ciphers", value="v1")
+    out_zip = tmp_path / "vw.zip"
+
+    calls = []
+
+    def _fake_run(cmd, **kwargs):
+        calls.append(cmd[:2])
+        if cmd[:2] == ["docker", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+        if cmd[:2] in (["docker", "stop"], ["docker", "start"]):
+            return subprocess.CompletedProcess(cmd, 0, stdout="vaultwarden\n", stderr="")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(backup_service.subprocess, "run", _fake_run)
+    monkeypatch.setattr(_tempfile, "mkdtemp", lambda **kwargs: (_ for _ in ()).throw(OSError("simulated disk full")))
+    res = backup_service._backup_vaultwarden_bundle(
+        vw_data_dir=str(vw_dir),
+        out_zip_path=str(out_zip),
+        container_name="vaultwarden",
+        stop_for_consistency=True,
+    )
+    assert res["ok"] is False
+    assert "simulated disk full" in res["error"]
+    assert ["docker", "stop"] in calls
+    assert ["docker", "start"] in calls
+
+
+def test_vaultwarden_restart_failure_marks_batch_failed(monkeypatch, tmp_path: Path):
+    vw_dir = tmp_path / "vw-data"
+    _make_sqlite_db(vw_dir / "db.sqlite3", table="ciphers", value="v1")
+    out_zip = tmp_path / "vw.zip"
+
+    def _fake_run(cmd, **kwargs):
+        if cmd[:2] == ["docker", "inspect"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="true\n", stderr="")
+        if cmd[:2] == ["docker", "stop"]:
+            return subprocess.CompletedProcess(cmd, 0, stdout="vaultwarden\n", stderr="")
+        if cmd[:2] == ["docker", "start"]:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="daemon unavailable")
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    monkeypatch.setattr(backup_service.subprocess, "run", _fake_run)
+    res = backup_service._backup_vaultwarden_bundle(
+        vw_data_dir=str(vw_dir),
+        out_zip_path=str(out_zip),
+        container_name="vaultwarden",
+        stop_for_consistency=True,
+    )
+    assert res["ok"] is False
+    assert res.get("restart_failed") is True
+    assert "docker start vaultwarden failed" in res["error"]
+
+
+def test_core_staging_excludes_dashboard_htpasswd(tmp_path: Path):
+    base_dir = tmp_path / "lite_agent"
+    data_dir = base_dir / "data"
+    _make_sqlite_db(data_dir / "pc_cli.db", table="nodes", value="n1")
+    (data_dir / "dashboard.htpasswd").write_text("admin:$apr1$secret\n", encoding="utf-8")
+    (data_dir / "extra.htpasswd").write_text("u:$apr1$x\n", encoding="utf-8")
+    (data_dir / "notes.txt").write_text("keep-me", encoding="utf-8")
+
+    tree_dir = tmp_path / "tree"
+    tree_dir.mkdir()
+    ok, snaps, failed, non_db = backup_service._stage_core_backup_tree(
+        base_dir=str(base_dir),
+        billing_dir=str(tmp_path / "no_billing"),
+        tree_dir=str(tree_dir),
+    )
+    assert ok is True
+    assert failed == []
+    assert "data/pc_cli.db" in snaps
+    assert "data/notes.txt" in non_db
+    assert "data/dashboard.htpasswd" not in non_db
+    assert "data/extra.htpasswd" not in non_db
+    assert not (tree_dir / "data" / "dashboard.htpasswd").exists()
+    assert not (tree_dir / "data" / "extra.htpasswd").exists()
+
+
+def test_two_batch_atomic_publish_pull_and_restore_end_to_end(monkeypatch, tmp_path: Path):
+    """两批次端到端测试：第一批拉取+还原全通过；第二批加密失败不发布清单且不删旧件，current 仍可还原。"""
+    import shutil
+
+    bash_bin = shutil.which("bash") or (
+        r"C:\Program Files\Git\bin\bash.exe" if os.path.exists(r"C:\Program Files\Git\bin\bash.exe") else None
+    )
+    assert bash_bin, "bash is required for pull/restore script end-to-end verification"
+
+    repo_root = Path(__file__).resolve().parents[3]
+    pull_script = repo_root / "scripts" / "pull_offsite_backup.sh"
+    restore_script = repo_root / "scripts" / "restore_from_backup.sh"
+
+    # 1. 构造合成生产数据与 Vaultwarden（含附件 + rsa_key.pem）
+    prod_base = tmp_path / "prod_base"
+    _make_sqlite_db(prod_base / "data" / "pc_cli.db", table="nodes", value="node-1")
+    (prod_base / "data" / "dashboard.htpasswd").write_text("admin:$apr1$hash123\n", encoding="utf-8")
+    (prod_base / "config.json").write_text('{"app": {"mode": "full"}}', encoding="utf-8")
+    (prod_base / "conf.d").mkdir(parents=True)
+    (prod_base / "conf.d" / "llm.json").write_text('{"default_model": "flash"}', encoding="utf-8")
+    (prod_base / ".env").write_text(
+        "PROD_API_KEY=real-key\nBACKUP_CONFIG_PASSPHRASE=batch-secret-pass\n",
+        encoding="utf-8",
+    )
+
+    vw_dir = tmp_path / "prod_vw"
+    _make_sqlite_db(vw_dir / "db.sqlite3", table="ciphers", value="cipher-1")
+    att = vw_dir / "attachments" / "cipher-1" / "invoice.txt"
+    att.parent.mkdir(parents=True)
+    att.write_text("attachment-payload-v1", encoding="utf-8")
+    (vw_dir / "rsa_key.pem").write_text("VW_RSA_PRIVATE_KEY_V1", encoding="utf-8")
+
+    remote_backup_dir = tmp_path / "remote_backup"
+    remote_backup_dir.mkdir()
+
+    def _pack_core_zip(out_zip: Path) -> None:
+        stage = tmp_path / f"core_stage_{out_zip.stem}"
+        stage.mkdir()
+        ok, _, failed, _ = backup_service._stage_core_backup_tree(
+            base_dir=str(prod_base),
+            billing_dir=str(tmp_path / "empty_billing"),
+            tree_dir=str(stage),
+        )
+        assert ok and not failed
+        with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for root, _, files in os.walk(stage):
+                for fn in sorted(files):
+                    full = Path(root) / fn
+                    rel = full.relative_to(stage).as_posix()
+                    zf.write(full, arcname=rel)
+
+    # ---- Batch 1: 完整成功 ----
+    b1 = "20261210_010000"
+    core1 = remote_backup_dir / f"data_{b1}.zip"
+    vw1 = remote_backup_dir / f"vaultwarden_{b1}.zip"
+    enc1 = remote_backup_dir / f"config_enc_{b1}.tar.gz.enc"
+    _pack_core_zip(core1)
+    with zipfile.ZipFile(core1, "r") as zf:
+        assert "data/dashboard.htpasswd" not in zf.namelist()
+
+    vw1_res = backup_service._backup_vaultwarden_bundle(
+        vw_data_dir=str(vw_dir), out_zip_path=str(vw1), stop_for_consistency=False
+    )
+    assert vw1_res["ok"] is True
+
+    monkeypatch.setenv("BACKUP_CONFIG_PASSPHRASE", "batch-secret-pass")
+    enc1_res = backup_service._create_encrypted_config_bundle(
+        base_dir=str(prod_base),
+        out_enc_path=str(enc1),
+        htpasswd_path=str(prod_base / "data" / "dashboard.htpasswd"),
+        env_files=[str(prod_base / ".env")],
+        vw_secret_files=vw1_res["rsa_key_files"],
+    )
+    assert enc1_res["ok"] is True
+
+    manifest1 = Path(
+        backup_service._build_and_publish_manifest(
+            backup_dir=str(remote_backup_dir),
+            batch_id=b1,
+            artifacts={"core": str(core1), "vaultwarden": str(vw1), "config_enc": str(enc1)},
+            base_dir=str(prod_base),
+            billing_dir=str(tmp_path),
+            vw_consistency_mode=vw1_res["consistency_mode"],
+            vw_attachment_count=vw1_res["attachment_count"],
+            vw_sends_count=vw1_res["sends_count"],
+            config_enc_included=enc1_res["included"],
+        )
+    )
+    assert manifest1.is_file()
+
+    # 准备本地 mock ssh / scp / sqlite3（使真实 bash 脚本可在无远端主机环境下端到端执行）
+    shim_bin = tmp_path / "shim_bin"
+    shim_bin.mkdir()
+    (shim_bin / "ssh").write_text(
+        "#!/usr/bin/env bash\n"
+        "# 最后参数是远端命令\n"
+        "cmd=\"${!#}\"\n"
+        "exec bash -c \"$cmd\"\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (shim_bin / "scp").write_text(
+        "#!/usr/bin/env bash\n"
+        "args=(\"$@\")\n"
+        "n=${#args[@]}\n"
+        "src=\"${args[$((n-2))]}\"\n"
+        "dst=\"${args[$((n-1))]}\"\n"
+        "src=\"${src#*:}\"\n"
+        "cp -f \"$src\" \"$dst\"\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    (shim_bin / "sqlite3").write_text(
+        "#!/usr/bin/env bash\n"
+        f"exec \"{sys.executable}\" -c 'import sqlite3,sys; con=sqlite3.connect(sys.argv[1]); "
+        "print(\"\\n\".join(str(r[0]) for r in con.execute(sys.argv[2]).fetchall())); con.close()' \"$1\" \"$2\"\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    for p in (shim_bin / "ssh", shim_bin / "scp", shim_bin / "sqlite3"):
+        try:
+            os.chmod(p, 0o755)
+        except Exception:
+            pass
+
+    def _to_posix(p: Path) -> str:
+        s = str(p).replace("\\", "/")
+        if len(s) >= 2 and s[1] == ":":
+            return f"/{s[0].lower()}{s[2:]}"
+        return s
+
+    script_env = os.environ.copy()
+    script_env["PATH"] = f"{_to_posix(shim_bin)}:{script_env.get('PATH', '')}" if os.name != "nt" else f"{shim_bin};{script_env.get('PATH', '')}"
+    script_env["PYTHON_BIN"] = _to_posix(Path(sys.executable)) if os.name == "nt" else sys.executable
+    script_env["BACKUP_CONFIG_PASSPHRASE"] = "batch-secret-pass"
+    # Windows Git Bash 需要 MSYS=winsymlinks:nativestrict 或 fallback，若宿主机无符号链接权限则校验非链接路径
+    dest_dir = tmp_path / "mac_offsite"
+
+    # 若当前环境支持 os.symlink（Linux/macOS/Windows 开发者模式），验证完整 pull + restore
+    can_symlink = True
+    try:
+        test_link = tmp_path / "_symlink_probe"
+        os.symlink(str(prod_base), str(test_link))
+        test_link.unlink()
+    except OSError:
+        can_symlink = False
+
+    if can_symlink:
+        pull_run1 = subprocess.run(
+            [
+                bash_bin, _to_posix(pull_script),
+                "--remote", "mock-vps1",
+                "--remote-dir", _to_posix(remote_backup_dir),
+                "--dest", _to_posix(dest_dir),
+            ],
+            capture_output=True, text=True, env=script_env,
+        )
+        assert pull_run1.returncode == 0, f"pull1 failed: {pull_run1.stdout}\n{pull_run1.stderr}"
+        current_dir = dest_dir / "current"
+        assert (current_dir / ".verified").is_file()
+        assert (current_dir / f"manifest_{b1}.json").is_file()
+
+        restore1 = tmp_path / "restore_b1"
+        rest_run1 = subprocess.run(
+            [
+                bash_bin, _to_posix(restore_script),
+                "--manifest", _to_posix(current_dir / f"manifest_{b1}.json"),
+                "--target", _to_posix(restore1),
+            ],
+            capture_output=True, text=True, env=script_env,
+        )
+        assert rest_run1.returncode == 0, f"restore1 failed: {rest_run1.stdout}\n{rest_run1.stderr}"
+        assert (restore1 / "data" / "dashboard.htpasswd").read_text(encoding="utf-8").startswith("admin:")
+        assert (restore1 / "vw-data" / "attachments" / "cipher-1" / "invoice.txt").read_text(encoding="utf-8") == "attachment-payload-v1"
+        assert (restore1 / "vw-data" / "rsa_key.pem").read_text(encoding="utf-8") == "VW_RSA_PRIVATE_KEY_V1"
+        restored_env = (restore1 / "env" / "00_env").read_text(encoding="utf-8")
+        assert "PROD_API_KEY=real-key" in restored_env
+        assert "BACKUP_CONFIG_PASSPHRASE" not in restored_env
+
+    # ---- Batch 2: 故意让加密失败（缺少口令） -> 不发布 manifest_2，且清理不能删 Batch 1 文件 ----
+    b2 = "20261210_020000"
+    core2 = remote_backup_dir / f"data_{b2}.zip"
+    vw2 = remote_backup_dir / f"vaultwarden_{b2}.zip"
+    _pack_core_zip(core2)
+    vw2_res = backup_service._backup_vaultwarden_bundle(
+        vw_data_dir=str(vw_dir), out_zip_path=str(vw2), stop_for_consistency=False
+    )
+    assert vw2_res["ok"] is True
+
+    monkeypatch.delenv("BACKUP_CONFIG_PASSPHRASE", raising=False)
+    enc2_res = backup_service._create_encrypted_config_bundle(
+        base_dir=str(prod_base),
+        out_enc_path=str(remote_backup_dir / f"config_enc_{b2}.tar.gz.enc"),
+    )
+    assert enc2_res["ok"] is False and enc2_res.get("skipped") is True
+    assert not (remote_backup_dir / f"manifest_{b2}.json").exists()
+
+    # 模拟 do_backup 清理旧件：受保护清单必须保住 Batch 1 全部归档
+    protected = backup_service._collect_latest_manifest_referenced_files(str(remote_backup_dir))
+    assert {manifest1.name, core1.name, vw1.name, enc1.name}.issubset(protected)
+    backup_service._prune_old_archives(str(remote_backup_dir), ("data_",), {core2.name} | protected)
+    backup_service._prune_old_archives(str(remote_backup_dir), ("vaultwarden_",), {vw2.name} | protected)
+    assert core1.is_file() and vw1.is_file() and enc1.is_file() and manifest1.is_file()
+
+    if can_symlink:
+        pull_run2 = subprocess.run(
+            [
+                bash_bin, _to_posix(pull_script),
+                "--remote", "mock-vps1",
+                "--remote-dir", _to_posix(remote_backup_dir),
+                "--dest", _to_posix(dest_dir),
+            ],
+            capture_output=True, text=True, env=script_env,
+        )
+        assert pull_run2.returncode == 0, f"pull2 failed: {pull_run2.stdout}\n{pull_run2.stderr}"
+        restore2 = tmp_path / "restore_after_b2_fail"
+        rest_run2 = subprocess.run(
+            [
+                bash_bin, _to_posix(restore_script),
+                "--manifest", _to_posix(dest_dir / "current" / f"manifest_{b1}.json"),
+                "--target", _to_posix(restore2),
+            ],
+            capture_output=True, text=True, env=script_env,
+        )
+        assert rest_run2.returncode == 0, f"restore2 failed: {rest_run2.stdout}\n{rest_run2.stderr}"
+        assert (restore2 / "vw-data" / "attachments" / "cipher-1" / "invoice.txt").read_text(encoding="utf-8") == "attachment-payload-v1"
+

@@ -42,6 +42,8 @@ _BDPAN_CATEGORIES = {
     "halo": "halo",
     "hedgedoc": "hedgedoc",
     "vaultwarden": "vaultwarden",
+    "config_enc": "config_enc",
+    "manifest": "manifest",
     "webmusic_media": "webmusic_media",
 }
 
@@ -55,8 +57,476 @@ _BDPAN_SYNC_LOG = os.path.join(_BASE_DIR, "data", "bdpan_sync.log")
 _BDPAN_REMOTE_SUBDIRS = [
     "lite-agent/data", "lite-agent/meilisearch", "lite-agent/rsslite",
     "lite-agent/halo", "lite-agent/hedgedoc", "lite-agent/vaultwarden",
+    "lite-agent/config_enc", "lite-agent/manifest",
     "lite-agent/webmusic_media",
 ]
+
+_DEFAULT_BACKUP_PASSPHRASE_ENV = "BACKUP_CONFIG_PASSPHRASE"
+_DEFAULT_VW_CONTAINER = os.environ.get("VAULTWARDEN_CONTAINER_NAME") or "vaultwarden"
+_VW_SECRET_BASENAMES = ("rsa_key.pem", "rsa_key.pub.pem", "rsa_key.der")
+
+
+def _find_openssl_bin() -> str:
+    import shutil
+    found = shutil.which("openssl")
+    if found:
+        return found
+    win_git_openssl = r"C:\Program Files\Git\usr\bin\openssl.exe"
+    if os.path.exists(win_git_openssl):
+        return win_git_openssl
+    return "openssl"
+
+
+def _sha256_file(file_path: str) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _get_git_head_sha(repo_dir: str) -> Optional[str]:
+    if not repo_dir or not os.path.isdir(repo_dir):
+        return None
+    try:
+        res = subprocess.run(
+            ["git", "-C", repo_dir, "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if res.returncode == 0:
+            sha = (res.stdout or "").strip()
+            return sha or None
+    except Exception:
+        pass
+    return None
+
+
+def _sanitize_env_file_content(
+    raw_text: str,
+    excluded_keys: Tuple[str, ...] = (_DEFAULT_BACKUP_PASSPHRASE_ENV,),
+) -> str:
+    """剔除恢复口令等敏感键，确保加密配置包内部绝不包含解密口令自身。"""
+    import re
+    excluded = {k.strip() for k in excluded_keys if k and k.strip()}
+    kept_lines: List[str] = []
+    for line in raw_text.splitlines(keepends=True):
+        m = re.match(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=", line)
+        if m and m.group(1) in excluded:
+            continue
+        kept_lines.append(line)
+    return "".join(kept_lines)
+
+
+def _inspect_docker_container_state(container_name: str) -> str:
+    """严格区分容器运行状态：返回 'running' | 'stopped' | 'not_found' | 'unknown'。
+
+    权限不足、docker 不可达或超时一律返回 'unknown'，绝不误判为已停止。
+    """
+    try:
+        res = subprocess.run(
+            ["docker", "inspect", "-f", "{{.State.Running}}", container_name],
+            capture_output=True, text=True, timeout=10,
+        )
+        if res.returncode == 0:
+            val = (res.stdout or "").strip().lower()
+            if val == "true":
+                return "running"
+            if val == "false":
+                return "stopped"
+            return "unknown"
+        err = (res.stderr or res.stdout or "").lower()
+        if "no such object" in err or "no such container" in err:
+            return "not_found"
+        return "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _backup_vaultwarden_bundle(
+    vw_data_dir: Optional[str] = None,
+    out_zip_path: Optional[str] = None,
+    *,
+    container_name: str = _DEFAULT_VW_CONTAINER,
+    stop_for_consistency: bool = True,
+) -> Dict[str, Any]:
+    """生成 Vaultwarden 同恢复点归档（db_backup.sqlite3 + attachments/ + sends/）。
+
+    - 严格区分容器状态：
+      * `unknown`（inspect 失败/无权限/超时）：直接失败，不降级热读；
+      * `running`：在调用 `docker stop` 前即标记 `needs_restart=True`，即使 `docker stop` 超时或异常，
+        `finally` 仍会检查并执行 `docker start` 恢复服务，且本批标为失败不发布清单；
+      * `stopped` / `not_found` 或 `stop_for_consistency=False`：执行一致性 SQLite 在线快照；
+    - `rsa_key.pem*` 私钥文件**不放入**明文 `vaultwarden_*.zip`，而是返回其路径由加密配置包纳入。
+    """
+    import shutil
+    import tempfile
+    import zipfile
+
+    data_dir = vw_data_dir or _VAULTWARDEN_DATA
+    db_path = os.path.join(data_dir, "db.sqlite3")
+    if not os.path.isfile(db_path):
+        return {"ok": False, "error": f"db.sqlite3 not found in {data_dir}"}
+
+    needs_restart = False
+    consistency_mode = "online_sqlite_backup"
+    tmp_dir: Optional[str] = None
+    attachment_count = 0
+    sends_count = 0
+    rsa_key_files: List[str] = []
+    result: Dict[str, Any] = {"ok": False, "error": "uninitialized"}
+
+    try:
+        if stop_for_consistency and container_name:
+            state = _inspect_docker_container_state(container_name)
+            if state == "unknown":
+                result = {
+                    "ok": False,
+                    "error": f"cannot determine state of container {container_name} (status=unknown)",
+                    "consistency_mode": "inspect_failed",
+                }
+                return result
+            if state == "running":
+                # 先标记需要恢复：即使 docker stop 已生效但客户端超时，finally 仍确保拉起服务
+                needs_restart = True
+                stop_res = subprocess.run(
+                    ["docker", "stop", "-t", "10", container_name],
+                    capture_output=True, text=True, timeout=30,
+                )
+                if stop_res.returncode != 0:
+                    err_msg = (stop_res.stderr or stop_res.stdout or f"exit {stop_res.returncode}").strip()[:200]
+                    result = {
+                        "ok": False,
+                        "error": f"docker stop {container_name} failed: {err_msg}",
+                        "consistency_mode": "stop_failed",
+                    }
+                    return result
+                consistency_mode = "stopped_snapshot"
+
+        tmp_dir = tempfile.mkdtemp(prefix="backup_vw_bundle_")
+        snapshot_db = os.path.join(tmp_dir, "db_backup.sqlite3")
+        snap_res = _snapshot_sqlite_db(db_path, snapshot_db)
+        if snap_res.get("status") != "verified":
+            result = {
+                "ok": False,
+                "error": f"vaultwarden sqlite snapshot failed: {snap_res.get('error')}",
+                "consistency_mode": consistency_mode,
+            }
+            return result
+
+        for secret_name in _VW_SECRET_BASENAMES:
+            sec_path = os.path.join(data_dir, secret_name)
+            if os.path.isfile(sec_path):
+                rsa_key_files.append(sec_path)
+
+        zip_target = out_zip_path or os.path.join(tmp_dir, "vaultwarden.zip")
+        with zipfile.ZipFile(zip_target, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.write(snapshot_db, arcname="db_backup.sqlite3")
+            for sub_name in ("attachments", "sends"):
+                sub_dir = os.path.join(data_dir, sub_name)
+                if not os.path.isdir(sub_dir):
+                    continue
+                for root, _, filenames in os.walk(sub_dir):
+                    for fn in sorted(filenames):
+                        full = os.path.join(root, fn)
+                        if not os.path.isfile(full):
+                            continue
+                        rel = os.path.relpath(full, data_dir).replace("\\", "/")
+                        zf.write(full, arcname=rel)
+                        if sub_name == "attachments":
+                            attachment_count += 1
+                        else:
+                            sends_count += 1
+
+        if not (os.path.isfile(zip_target) and os.path.getsize(zip_target) > 0):
+            result = {"ok": False, "error": "generated vaultwarden zip is empty"}
+            return result
+
+        result = {
+            "ok": True,
+            "zip_path": zip_target,
+            "consistency_mode": consistency_mode,
+            "attachment_count": attachment_count,
+            "sends_count": sends_count,
+            "rsa_key_files": rsa_key_files,
+        }
+    except Exception as e:
+        result = {
+            "ok": False,
+            "error": f"vaultwarden backup exception: {e}",
+            "consistency_mode": "stop_timeout" if isinstance(e, subprocess.TimeoutExpired) else consistency_mode,
+        }
+    finally:
+        if needs_restart:
+            restart_err = None
+            try:
+                start_res = subprocess.run(
+                    ["docker", "start", container_name],
+                    capture_output=True, text=True, timeout=30, check=False,
+                )
+                if start_res.returncode != 0:
+                    restart_err = (start_res.stderr or start_res.stdout or f"exit {start_res.returncode}").strip()[:200]
+            except Exception as e:
+                restart_err = str(e)
+            if restart_err:
+                print(f"  [vaultwarden] ERROR: failed to restart container {container_name}: {restart_err}")
+                prev_err = result.get("error")
+                result["ok"] = False
+                result["restart_failed"] = True
+                result["error"] = (
+                    f"{prev_err}; docker start {container_name} failed: {restart_err}"
+                    if prev_err else f"docker start {container_name} failed: {restart_err}"
+                )
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    return result
+
+
+def _create_encrypted_config_bundle(
+    base_dir: str,
+    out_enc_path: str,
+    *,
+    passphrase_env: str = _DEFAULT_BACKUP_PASSPHRASE_ENV,
+    htpasswd_path: Optional[str] = None,
+    env_files: Optional[List[str]] = None,
+    vw_secret_files: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """将配置、鉴权、白名单环境文件与 Vaultwarden 私钥打成 AES-256-CBC-PBKDF2 加密包。
+
+    安全硬规则：
+    - 加密口令仅从环境变量读取（`openssl -pass env:<VAR>`），绝不出现在命令行或包内；
+    - 纳入的环境文件会自动剔除 `BACKUP_CONFIG_PASSPHRASE`（及 `passphrase_env`）自身。
+    """
+    import shutil
+    import tarfile
+    import tempfile
+
+    passphrase = os.environ.get(passphrase_env, "")
+    if not passphrase or not passphrase.strip():
+        return {"ok": False, "skipped": True, "reason": f"{passphrase_env} not set"}
+
+    tmp_dir = tempfile.mkdtemp(prefix="backup_cfg_enc_")
+    try:
+        try:
+            os.chmod(tmp_dir, 0o700)
+        except Exception:
+            pass
+
+        stage_dir = os.path.join(tmp_dir, "stage")
+        os.makedirs(stage_dir, exist_ok=True)
+        included: List[str] = []
+
+        # 1. config.json
+        cfg_src = os.path.join(base_dir, "config.json")
+        if os.path.isfile(cfg_src):
+            shutil.copy2(cfg_src, os.path.join(stage_dir, "config.json"))
+            included.append("config.json")
+
+        # 2. conf.d/*.json（排除 .example / .bak / 锁文件）
+        conf_d_src = os.path.join(base_dir, "conf.d")
+        if os.path.isdir(conf_d_src):
+            conf_d_dst = os.path.join(stage_dir, "conf.d")
+            os.makedirs(conf_d_dst, exist_ok=True)
+            for fn in sorted(os.listdir(conf_d_src)):
+                if fn.startswith(".") or fn.endswith((".example", ".bak", ".lock")):
+                    continue
+                full = os.path.join(conf_d_src, fn)
+                if os.path.isfile(full):
+                    shutil.copy2(full, os.path.join(conf_d_dst, fn))
+                    included.append(f"conf.d/{fn}")
+
+        # 3. dashboard.htpasswd（与登录端 http_adapter.py 复用同一路径规则：顶层 dashboard_htpasswd_path，默认 /etc/nginx/conf.d/dashboard.htpasswd）
+        import json as _json
+        runtime_cfg: Dict[str, Any] = {}
+        if os.path.isfile(cfg_src):
+            try:
+                with open(cfg_src, "r", encoding="utf-8") as cf:
+                    loaded_cfg = _json.load(cf)
+                if isinstance(loaded_cfg, dict):
+                    runtime_cfg = loaded_cfg
+            except Exception:
+                runtime_cfg = {}
+        if not runtime_cfg and isinstance(_cfg, dict):
+            runtime_cfg = _cfg
+
+        ht_candidates: List[str] = []
+        if htpasswd_path:
+            ht_candidates.append(htpasswd_path)
+        if os.environ.get("LITE_AGENT_HTPASSWD_PATH"):
+            ht_candidates.append(os.environ["LITE_AGENT_HTPASSWD_PATH"].strip())
+        top_ht = runtime_cfg.get("dashboard_htpasswd_path")
+        if top_ht:
+            ht_candidates.append(str(top_ht).strip())
+        api_ht = ((runtime_cfg.get("channels", {}) or {}).get("api", {}) or {}).get("htpasswd_path")
+        if api_ht:
+            ht_candidates.append(str(api_ht).strip())
+        ht_candidates.extend([
+            "/etc/nginx/conf.d/dashboard.htpasswd",
+            os.path.join(base_dir, "data", "dashboard.htpasswd"),
+            "/etc/nginx/dashboard.htpasswd",
+        ])
+        for cand in ht_candidates:
+            if cand and os.path.isfile(cand):
+                shutil.copy2(cand, os.path.join(stage_dir, "dashboard.htpasswd"))
+                included.append("dashboard.htpasswd")
+                break
+
+        # 4. 白名单生产环境文件（强制剔除恢复口令自身；显式指定时缺失即报错阻断发布，默认候选保持可选）
+        explicit_env_files = False
+        if env_files is not None:
+            explicit_env_files = True
+        else:
+            raw_env_list = os.environ.get("BACKUP_ENV_FILES", "").strip()
+            if raw_env_list:
+                explicit_env_files = True
+                sep = os.pathsep
+                env_files = [
+                    p.strip()
+                    for part in raw_env_list.split(",")
+                    for p in part.split(sep)
+                    if p.strip()
+                ]
+            else:
+                env_files = [
+                    os.path.join(base_dir, ".env"),
+                    "/etc/lite_agent/lite_agent.env",
+                    "/etc/default/lite-agent",
+                ]
+        excluded_env_keys = tuple({passphrase_env, _DEFAULT_BACKUP_PASSPHRASE_ENV})
+        env_dst_dir = os.path.join(stage_dir, "env")
+        missing_explicit_env: List[str] = []
+        for idx, env_path in enumerate(env_files):
+            if not env_path or not os.path.isfile(env_path):
+                if explicit_env_files:
+                    missing_explicit_env.append(str(env_path))
+                continue
+            os.makedirs(env_dst_dir, exist_ok=True)
+            base_name = os.path.basename(env_path).lstrip(".") or f"env_{idx}"
+            dst_name = f"{idx:02d}_{base_name}"
+            with open(env_path, "r", encoding="utf-8", errors="replace") as rf:
+                sanitized = _sanitize_env_file_content(rf.read(), excluded_keys=excluded_env_keys)
+            with open(os.path.join(env_dst_dir, dst_name), "w", encoding="utf-8", newline="\n") as wf:
+                wf.write(sanitized)
+            included.append(f"env/{dst_name}")
+
+        if missing_explicit_env:
+            return {
+                "ok": False,
+                "error": f"missing explicit env file(s): {', '.join(missing_explicit_env)}",
+                "included": included,
+            }
+
+        # 5. Vaultwarden 私钥文件（rsa_key.pem 等，绝不放入明文 zip）
+        if vw_secret_files:
+            vw_sec_dst = os.path.join(stage_dir, "vw-secrets")
+            for sec_path in vw_secret_files:
+                if sec_path and os.path.isfile(sec_path):
+                    os.makedirs(vw_sec_dst, exist_ok=True)
+                    sec_name = os.path.basename(sec_path)
+                    shutil.copy2(sec_path, os.path.join(vw_sec_dst, sec_name))
+                    included.append(f"vw-secrets/{sec_name}")
+
+        # 逐项强校验必需恢复物料：缺失主配置、conf.d 或面板鉴权文件均不得标为 OK
+        missing_required: List[str] = []
+        if "config.json" not in included:
+            missing_required.append("config.json")
+        if not any(item.startswith("conf.d/") for item in included):
+            missing_required.append("conf.d/*")
+        if "dashboard.htpasswd" not in included:
+            missing_required.append("dashboard.htpasswd")
+        if missing_required:
+            return {
+                "ok": False,
+                "error": f"missing required config items: {', '.join(missing_required)}",
+                "included": included,
+            }
+
+        tar_path = os.path.join(tmp_dir, "config_bundle.tar.gz")
+        with tarfile.open(tar_path, "w:gz") as tf:
+            for item in sorted(os.listdir(stage_dir)):
+                tf.add(os.path.join(stage_dir, item), arcname=item)
+
+        openssl_bin = _find_openssl_bin()
+        enc_env = os.environ.copy()
+        enc_env[passphrase_env] = passphrase
+        res = subprocess.run(
+            [
+                openssl_bin, "enc", "-aes-256-cbc", "-pbkdf2", "-iter", "100000",
+                "-md", "sha256", "-salt",
+                "-in", tar_path,
+                "-out", out_enc_path,
+                "-pass", f"env:{passphrase_env}",
+            ],
+            capture_output=True, text=True, timeout=60, env=enc_env,
+        )
+        if res.returncode != 0 or not os.path.isfile(out_enc_path) or os.path.getsize(out_enc_path) == 0:
+            err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()[:300]
+            return {"ok": False, "error": f"openssl encrypt failed: {err}"}
+
+        try:
+            os.chmod(out_enc_path, 0o600)
+        except Exception:
+            pass
+        return {"ok": True, "path": out_enc_path, "included": included}
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _build_and_publish_manifest(
+    backup_dir: str,
+    batch_id: str,
+    artifacts: Dict[str, str],
+    *,
+    base_dir: str,
+    billing_dir: str,
+    vw_consistency_mode: Optional[str] = None,
+    vw_attachment_count: Optional[int] = None,
+    vw_sends_count: Optional[int] = None,
+    config_enc_included: Optional[List[str]] = None,
+) -> str:
+    """最后一步原子发布整批清单 manifest_<batch_id>.json（含 SHA-256 与提交 SHA）。"""
+    artifact_entries: Dict[str, Dict[str, Any]] = {}
+    backup_root_abs = os.path.abspath(backup_dir)
+    for key, fpath in sorted(artifacts.items()):
+        if not fpath or not os.path.isfile(fpath):
+            continue
+        fpath_abs = os.path.abspath(fpath)
+        try:
+            relpath = os.path.relpath(fpath_abs, backup_root_abs).replace("\\", "/")
+        except ValueError:
+            relpath = os.path.basename(fpath_abs)
+        if relpath.startswith("../") or relpath == "..":
+            relpath = os.path.basename(fpath_abs)
+        artifact_entries[key] = {
+            "filename": os.path.basename(fpath_abs),
+            "relpath": relpath,
+            "sha256": _sha256_file(fpath_abs),
+            "size_bytes": os.path.getsize(fpath_abs),
+        }
+
+    manifest = {
+        "schema_version": 1,
+        "batch_id": batch_id,
+        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "git_commits": {
+            "lite_agent": _get_git_head_sha(base_dir),
+            "mail_statement_parser": _get_git_head_sha(billing_dir),
+        },
+        "vaultwarden": {
+            "consistency_mode": vw_consistency_mode,
+            "attachment_count": vw_attachment_count,
+            "sends_count": vw_sends_count,
+        },
+        "config_enc_included": list(config_enc_included or []),
+        "artifacts": artifact_entries,
+    }
+    manifest_path = os.path.join(backup_dir, f"manifest_{batch_id}.json")
+    _write_json_atomic(manifest_path, manifest)
+    return manifest_path
 
 
 def _backup_vaultwarden() -> Optional[str]:
@@ -286,9 +756,44 @@ def _backup_hedgedoc(include_uploads: bool = True) -> list:
     return results
 
 
+def _collect_latest_manifest_referenced_files(backup_dir: str) -> set:
+    """收集 backup_dir 中最新已发布 manifest 及其引用的全部归档文件名，清理旧件时严禁误删。"""
+    import json
+
+    protected = set()
+    if not os.path.isdir(backup_dir):
+        return protected
+    manifests = sorted(
+        fn for fn in os.listdir(backup_dir)
+        if fn.startswith("manifest_") and fn.endswith(".json")
+    )
+    if not manifests:
+        return protected
+    latest_name = manifests[-1]
+    latest_path = os.path.join(backup_dir, latest_name)
+    try:
+        with open(latest_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        arts = data.get("artifacts") if isinstance(data, dict) else None
+        if isinstance(arts, dict) and arts:
+            protected.add(latest_name)
+            for entry in arts.values():
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("filename"):
+                    protected.add(str(entry["filename"]))
+                if entry.get("relpath"):
+                    protected.add(str(entry["relpath"]))
+    except Exception:
+        pass
+    return protected
+
+
 def _is_excluded_core_entry(name: str) -> bool:
-    """排除在线 SQLite WAL/SHM/journal 附属文件及运行态锁文件（.pre-* 迁移备份先保留待盘点）"""
+    """排除在线 SQLite WAL/SHM/journal 附属文件、运行态锁文件及鉴权凭据文件（由加密包单独纳入）"""
     lower = name.lower()
+    if lower == "dashboard.htpasswd" or lower.endswith(".htpasswd"):
+        return True
     return any(lower.endswith(suffix) for suffix in _SQLITE_EXCLUDED_SUFFIXES)
 
 
@@ -655,23 +1160,34 @@ def _bdpan_sync_dir(backup_dir: str) -> Tuple[bool, str]:
         for fname in names:
             files.append((os.path.join(root, fname), os.path.relpath(os.path.join(root, fname), backup_dir)))
     files.sort(key=lambda item: item[1])
-    uploads, skipped, failed = [], [], []
+    non_manifest_files = []
+    manifest_files = []
     for fpath, relative_name in files:
         fname = os.path.basename(relative_name)
-        if not (fname.endswith(".zip") or fname.endswith(".dump")):
-            continue
+        if fname.startswith("manifest_") and fname.endswith(".json"):
+            manifest_files.append((fpath, relative_name))
+        elif fname.endswith((".zip", ".dump", ".enc")):
+            non_manifest_files.append((fpath, relative_name))
+
+    uploads, skipped, failed = [], [], []
+
+    def _upload_one(fpath: str, relative_name: str) -> None:
+        fname = os.path.basename(relative_name)
         if not os.path.isfile(fpath):
-            continue
+            return
         if os.path.getsize(fpath) == 0:
             failed.append((fname, "本地文件大小为 0 字节，跳过上传"))
-            continue
+            return
 
         remote_subdir = None
         if relative_name.startswith("webmusic_media/"):
             remote_subdir = "lite-agent/webmusic_media"
-        for prefix, category in [("data_", "data"), ("meilisearch_", "meilisearch"),
+        for prefix, category in [
+            ("data_", "data"), ("meilisearch_", "meilisearch"),
             ("rsslite_", "rsslite"), ("halo_", "halo"),
-            ("hedgedoc_", "hedgedoc"), ("vaultwarden_", "vaultwarden")]:
+            ("hedgedoc_", "hedgedoc"), ("vaultwarden_", "vaultwarden"),
+            ("config_enc_", "config_enc"), ("manifest_", "manifest"),
+        ]:
             if fname.startswith(prefix):
                 remote_subdir = f"lite-agent/{category}"
                 break
@@ -713,6 +1229,17 @@ def _bdpan_sync_dir(backup_dir: str) -> Tuple[bool, str]:
 
         if not file_uploaded:
             failed.append((fname, last_err))
+
+    # 1. 先上传全部业务归档与加密配置包
+    for fpath, relative_name in non_manifest_files:
+        _upload_one(fpath, relative_name)
+
+    # 2. 仅当全部归档上传成功时，最后发布 manifest 清单（原子整批发布）
+    if not failed:
+        for fpath, relative_name in manifest_files:
+            _upload_one(fpath, relative_name)
+    elif manifest_files:
+        print("  [bdpan] 存在归档上传失败，暂缓发布 manifest 清单以防止远端出现半批状态")
 
     try:
         os.makedirs(os.path.dirname(_BDPAN_SYNC_LOG), exist_ok=True)
@@ -1012,29 +1539,34 @@ def do_backup() -> str:
                 pass
         print(f"rsslite MongoDB backup failed: {e}")
 
-    # C. Vaultwarden
+    # C. Vaultwarden（同恢复点一致性快照：db_backup.sqlite3 + attachments/ + sends/；rsa_key.pem 进入加密包）
     vw_zip = os.path.join(backup_dir, f"vaultwarden_{timestamp}.zip")
+    vw_consistency_mode = None
+    vw_attachment_count = None
+    vw_sends_count = None
+    vw_rsa_key_files: List[str] = []
     try:
-        vw_db = _backup_vaultwarden()
-        if vw_db:
-            tree_dir = tempfile.mkdtemp(prefix="backup_vw_")
-            _safe_symlink(vw_db, os.path.join(tree_dir, "db_backup.sqlite3"))
-            subprocess.run(
-                ["zip", "-r", vw_zip, "."],
-                cwd=tree_dir, check=True, capture_output=True, timeout=120
-            )
-            if not (os.path.isfile(vw_zip) and os.path.getsize(vw_zip) > 0):
-                raise RuntimeError("generated vaultwarden zip is empty")
+        vw_res = _backup_vaultwarden_bundle(
+            vw_data_dir=_VAULTWARDEN_DATA,
+            out_zip_path=vw_zip,
+        )
+        if vw_res.get("ok"):
+            vw_consistency_mode = vw_res.get("consistency_mode")
+            vw_attachment_count = vw_res.get("attachment_count")
+            vw_sends_count = vw_res.get("sends_count")
+            vw_rsa_key_files = list(vw_res.get("rsa_key_files") or [])
             total_size_mb += os.path.getsize(vw_zip) / (1024 * 1024)
             backup_files.append((vw_zip, "vaultwarden"))
             checklist["vaultwarden"] = "OK"
             pending_prunes.append((("vaultwarden_",), {os.path.basename(vw_zip)}))
-            shutil.rmtree(tree_dir, ignore_errors=True)
-            if "db_backup.sqlite3" in vw_db and os.path.exists(vw_db):
+        elif vw_res.get("error"):
+            if os.path.exists(vw_zip):
                 try:
-                    os.remove(vw_db)
+                    os.remove(vw_zip)
                 except Exception:
                     pass
+            checklist["vaultwarden"] = f"Failed ({vw_res.get('error')})"
+            print(f"Vaultwarden backup failed: {vw_res.get('error')}")
     except Exception as e:
         if os.path.exists(vw_zip):
             try:
@@ -1042,6 +1574,34 @@ def do_backup() -> str:
             except Exception:
                 pass
         print(f"Vaultwarden backup failed: {e}")
+
+    # C2. 加密配置包（config.json + conf.d/ + dashboard.htpasswd + 白名单 env + Vaultwarden rsa_key.pem）
+    config_enc_path = os.path.join(backup_dir, f"config_enc_{timestamp}.tar.gz.enc")
+    config_enc_included: List[str] = []
+    try:
+        enc_res = _create_encrypted_config_bundle(
+            base_dir=base_dir,
+            out_enc_path=config_enc_path,
+            vw_secret_files=vw_rsa_key_files,
+        )
+        if enc_res.get("ok"):
+            config_enc_included = list(enc_res.get("included") or [])
+            total_size_mb += os.path.getsize(config_enc_path) / (1024 * 1024)
+            backup_files.append((config_enc_path, "config_enc"))
+            checklist["config_enc"] = "OK"
+            pending_prunes.append((("config_enc_",), {os.path.basename(config_enc_path)}))
+        elif enc_res.get("skipped"):
+            checklist["config_enc"] = f"Skipped ({enc_res.get('reason')})"
+        else:
+            checklist["config_enc"] = f"Failed ({enc_res.get('error')})"
+    except Exception as e:
+        if os.path.exists(config_enc_path):
+            try:
+                os.remove(config_enc_path)
+            except Exception:
+                pass
+        checklist["config_enc"] = f"Failed ({e})"
+        print(f"Encrypted config backup failed: {e}")
 
     # D. Meilisearch
     meili_zip = os.path.join(backup_dir, f"meilisearch_{timestamp}.zip")
@@ -1106,7 +1666,7 @@ def do_backup() -> str:
                     raise RuntimeError("generated hedgedoc_db zip is empty")
                 size_mb = os.path.getsize(zip_path) / (1024 * 1024)
                 total_size_mb += size_mb
-                backup_files.append((zip_path, "hedgedoc"))
+                backup_files.append((zip_path, "hedgedoc_db"))
                 checklist["hedgedoc_db"] = "OK"
                 hedgedoc_status["db"] = {"status": "OK", "last_ok_time": now_str}
                 pending_prunes.append((("hedgedoc_db_",), {os.path.basename(zip_path)}))
@@ -1136,7 +1696,7 @@ def do_backup() -> str:
                         raise RuntimeError("generated hedgedoc_uploads zip is empty")
                     size_mb = os.path.getsize(zip_path) / (1024 * 1024)
                     total_size_mb += size_mb
-                    backup_files.append((zip_path, "hedgedoc"))
+                    backup_files.append((zip_path, "hedgedoc_uploads"))
                     checklist["hedgedoc_uploads"] = "OK"
                     hedgedoc_status["uploads"] = {"status": "OK", "last_ok_time": now_str}
                     pending_prunes.append((("hedgedoc_uploads_",), {os.path.basename(zip_path)}))
@@ -1210,9 +1770,48 @@ def do_backup() -> str:
                     pass
             print(f"Halo backup failed: {e}")
 
+    # 最后发布整批 manifest 清单（严格要求 Tier-1 三件套 core + vaultwarden + config_enc 全部成功）
+    manifest_path = None
+    core_ready = any(cat == "data" for _, cat in backup_files) and checklist.get("lite_agent_core") == "OK"
+    vw_ready = any(cat == "vaultwarden" for _, cat in backup_files) and checklist.get("vaultwarden") == "OK"
+    enc_ready = any(cat == "config_enc" for _, cat in backup_files) and checklist.get("config_enc") == "OK"
+    if backup_files and core_ready and vw_ready and enc_ready:
+        try:
+            artifact_map = {}
+            for fpath, category in backup_files:
+                base_key = "core" if category == "data" else category
+                key = base_key
+                suffix = 2
+                while key in artifact_map:
+                    key = f"{base_key}_{suffix}"
+                    suffix += 1
+                artifact_map[key] = fpath
+            manifest_path = _build_and_publish_manifest(
+                backup_dir=backup_dir,
+                batch_id=timestamp,
+                artifacts=artifact_map,
+                base_dir=base_dir,
+                billing_dir=_BILLING_DIR,
+                vw_consistency_mode=vw_consistency_mode,
+                vw_attachment_count=vw_attachment_count,
+                vw_sends_count=vw_sends_count,
+                config_enc_included=config_enc_included,
+            )
+            backup_files.append((manifest_path, "manifest"))
+            pending_prunes.append((("manifest_",), {os.path.basename(manifest_path)}))
+        except Exception as e:
+            print(f"Manifest publish failed: {e}")
+    else:
+        missing_tier1 = [
+            name for name, ok_flag in (("core", core_ready), ("vaultwarden", vw_ready), ("config_enc", enc_ready))
+            if not ok_flag
+        ]
+        print(f"  [manifest] Tier-1 批次不完整（缺失/失败: {', '.join(missing_tier1)}），暂不发布 manifest，保留上一批可恢复快照")
+
     # 保存状态（backup_status.json 仅由 do_backup() 独占原子写入；上传状态独立存放于 backup_upload_status.json）
     status_data = {
         "backup_batch_id": timestamp,
+        "manifest_file": os.path.abspath(manifest_path) if manifest_path else None,
         "last_backup_time": now_str,
         "local_files": [os.path.abspath(p) for p, _ in backup_files],
         "total_size_mb": round(total_size_mb, 2),
@@ -1233,8 +1832,9 @@ def do_backup() -> str:
     }
     _write_json_atomic(status_file, status_data)
 
+    protected_manifest_files = _collect_latest_manifest_referenced_files(backup_dir)
     for prefixes, keep_names in pending_prunes:
-        _prune_old_archives(backup_dir, prefixes, keep_names)
+        _prune_old_archives(backup_dir, prefixes, set(keep_names) | protected_manifest_files)
 
     has_abnormal = any(
         not (str(v) == "OK" or str(v).startswith("Skipped"))
@@ -1326,6 +1926,10 @@ __all__ = [
     "do_backup_and_sync",
     "_bdpan_sync_dir",
     "_backup_vaultwarden",
+    "_backup_vaultwarden_bundle",
+    "_create_encrypted_config_bundle",
+    "_build_and_publish_manifest",
+    "_sanitize_env_file_content",
     "_backup_mongodb",
     "_backup_halo",
     "_backup_hedgedoc",
