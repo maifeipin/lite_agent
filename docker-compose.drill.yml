@@ -8,6 +8,8 @@ networks:
   drill_isolated:
     driver: bridge
     internal: true
+  drill_ingress:
+    driver: bridge
 
 services:
   lite-agent:
@@ -26,9 +28,7 @@ services:
       WECOM_PUSH_URL: ""
       HEDGEDOC_INTERNAL_URL: ""
       HALO_URL: ""
-    ports: !override
-      - "127.0.0.1:18887:8887"
-      - "127.0.0.1:18889:8889"
+    ports: !override []
     volumes: !override
       - "${DRILL_STAGING_DIR:?必须显式指定 DRILL_STAGING_DIR 演练目录，禁止读写生产数据}/config.json:/app/config.json:ro"
       - "${DRILL_STAGING_DIR:?必须显式指定 DRILL_STAGING_DIR 演练目录}/conf.d:/app/conf.d:ro"
@@ -40,7 +40,57 @@ services:
     restart: "no"
     networks: !override
       - drill_isolated
-    ports: !override
-      - "127.0.0.1:18222:80"
+    ports: !override []
     volumes: !override
       - "${DRILL_STAGING_DIR:?必须显式指定 DRILL_STAGING_DIR 演练目录}/vw-data:/data"
+
+  # 无状态回环端口转发代理：规避 Docker Engine / Moby #53256（仅挂 internal 网络时跳过宿主机端口发布）
+  # lite-agent-drill 与 vaultwarden-drill 仍仅位于 drill_isolated (internal: true)，完全无公网出站能力
+  drill-proxy:
+    image: lite-agent:${LITE_AGENT_TAG:-latest}
+    container_name: lite-agent-drill-proxy
+    restart: "no"
+    healthcheck:
+      disable: true
+    depends_on:
+      - lite-agent
+      - vaultwarden
+    networks:
+      - drill_isolated
+      - drill_ingress
+    ports:
+      - "127.0.0.1:18887:18887"
+      - "127.0.0.1:18889:18889"
+      - "127.0.0.1:18222:18222"
+    entrypoint:
+      - python
+      - -c
+      - |
+        import asyncio
+        ROUTES = [(18887, "lite-agent", 8887), (18889, "lite-agent", 8889), (18222, "vaultwarden", 80)]
+        async def pipe(r, w):
+            try:
+                while chunk := await r.read(65536):
+                    w.write(chunk)
+                    await w.drain()
+            except Exception:
+                pass
+            finally:
+                try:
+                    w.close()
+                except Exception:
+                    pass
+        async def serve(listen_port, host, port):
+            async def handle(cr, cw):
+                try:
+                    ur, uw = await asyncio.open_connection(host, port)
+                except Exception:
+                    cw.close()
+                    return
+                await asyncio.gather(pipe(cr, uw), pipe(ur, cw))
+            srv = await asyncio.start_server(handle, "0.0.0.0", listen_port)
+            async with srv:
+                await srv.serve_forever()
+        async def main():
+            await asyncio.gather(*(serve(*r) for r in ROUTES))
+        asyncio.run(main())

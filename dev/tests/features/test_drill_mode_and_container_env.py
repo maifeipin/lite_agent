@@ -229,3 +229,27 @@ def test_api_serves_static_dashboard_when_web_dist_dir_configured(monkeypatch, t
     finally:
         srv.stop()
 
+
+def test_drill_mode_injects_dummy_llm_api_key_when_missing(monkeypatch):
+    from lite_agent.cli import _apply_runtime_env_overrides
+
+    monkeypatch.delenv("MISSING_DRILL_KEY_ENV", raising=False)
+    monkeypatch.setenv("PRESENT_KEY_ENV", "real-test-key")
+    cfg = {
+        "llm": {
+            "models": {
+                "flash": {"driver": "deepseek", "api_key_env": "MISSING_DRILL_KEY_ENV"},
+                "with_env": {"driver": "openai", "api_key_env": "PRESENT_KEY_ENV"},
+                "with_inline": {"driver": "openai", "api_key": "inline-key"},
+            },
+            "endpoints": {
+                "ep1": {"driver": "ark", "api_key_env": "MISSING_DRILL_KEY_ENV"},
+            },
+        }
+    }
+    _apply_runtime_env_overrides(cfg, drill_mode=True)
+    assert cfg["llm"]["models"]["flash"]["api_key"] == "drill-mode-disabled-no-outbound"
+    assert "api_key" not in cfg["llm"]["models"]["with_env"]
+    assert cfg["llm"]["models"]["with_inline"]["api_key"] == "inline-key"
+    assert cfg["llm"]["endpoints"]["ep1"]["api_key"] == "drill-mode-disabled-no-outbound"
+

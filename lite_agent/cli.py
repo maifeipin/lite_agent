@@ -65,6 +65,22 @@ def _apply_runtime_env_overrides(config: Dict[str, Any], *, drill_mode: bool = F
         hc_cfg = config.get("hedgedoc")
         if isinstance(hc_cfg, dict):
             hc_cfg["enabled"] = False
+        # 隔离演练不携带生产 LLM 密钥：为缺失凭据的 endpoint/model 注入仅占位假密钥，
+        # 既允许完整拉起本地 Dashboard/PC CLI Hub/数据库校验，又确保无真实外部凭据。
+        llm_cfg = config.get("llm")
+        if isinstance(llm_cfg, dict):
+            for section in ("endpoints", "models"):
+                entries = llm_cfg.get(section)
+                if not isinstance(entries, dict):
+                    continue
+                for entry in entries.values():
+                    if not isinstance(entry, dict):
+                        continue
+                    env_name = str(entry.get("api_key_env") or "").strip()
+                    has_env_key = bool(env_name and os.environ.get(env_name, "").strip())
+                    has_inline_key = bool(str(entry.get("api_key") or "").strip())
+                    if not has_env_key and not has_inline_key:
+                        entry["api_key"] = "drill-mode-disabled-no-outbound"
 
     return config
 
@@ -380,10 +396,13 @@ def main():
         print("🧪 [DRILL_MODE] 演练安全隔离模式已启用：外部 IM 通道、定时 Cron、云备份上传与外部告警已全部禁用")
     print(f"🤖 正在启动 Lite Agent (模式: {mode.upper()})...")
 
-    # 2. 模型配置校验 (仅在 full 模式或显式配置 llm 时执行强阻断)
+    # 2. 模型配置校验 (仅在 full 模式或显式配置 llm 时执行强阻断；DRILL_MODE 允许无生产 API Key 启动)
     from lite_agent.core.model_config import validate_and_print
     if config.get("llm") and not validate_and_print(config):
-        sys.exit(1)
+        if drill_mode:
+            print("⚠️ [DRILL_MODE] 隔离演练允许缺少外部 LLM API Key，跳过强阻断继续启动（仅验证本地服务与数据恢复）")
+        else:
+            sys.exit(1)
 
     # 3. 插件启用/禁用列表解析与合法性强校验
     known_plugins = {p["name"]: p for p in FULL_MODE_PLUGINS}

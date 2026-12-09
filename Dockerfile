@@ -29,11 +29,10 @@ RUN pip install --no-cache-dir -r "/app/${REQUIREMENTS_FILE}"
 
 COPY main.py /app/main.py
 COPY lite_agent/ /app/lite_agent/
-COPY skills/ /app/skills/
 COPY web_dashboard/ /app/web_dashboard/
 COPY scripts/build_web_assets.py /app/scripts/build_web_assets.py
 
-RUN mkdir -p /app/data/logs /app/conf.d /app/vendor /app/web_dashboard_dist \
+RUN mkdir -p /app/data/logs /app/conf.d /app/skills /app/vendor /app/web_dashboard_dist \
     && python /app/scripts/build_web_assets.py /app/web_dashboard_dist "${BUILD_SHA}" --src /app/web_dashboard \
     && chown -R ${APP_UID}:${APP_GID} /app
 

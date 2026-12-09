@@ -23,6 +23,8 @@ VW_ARCHIVE=""
 VW_SHA256=""
 CONFIG_DIR=""
 TARGET_DIR="./restore_staging"
+APP_UID="${LITE_AGENT_APP_UID:-1000}"
+APP_GID="${LITE_AGENT_APP_GID:-1000}"
 CLEAN_TARGET=0
 POSITIONAL=()
 
@@ -34,6 +36,8 @@ while [ "$#" -gt 0 ]; do
         --vw-sha256) VW_SHA256="${2:-}"; shift 2 ;;
         --config-dir) CONFIG_DIR="${2:-}"; shift 2 ;;
         --target) TARGET_DIR="${2:-}"; shift 2 ;;
+        --app-uid) APP_UID="${2:-}"; shift 2 ;;
+        --app-gid) APP_GID="${2:-}"; shift 2 ;;
         --clean) CLEAN_TARGET=1; shift ;;
         -h|--help)
             echo "用法: $0 --core-archive <file> [--core-sha256 <hex>] [--vw-archive <file> [--vw-sha256 <hex>]] [--config-dir <dir>] [--target <dir>] [--clean]"
@@ -268,6 +272,16 @@ fi
 if [ "$MISSING_REQ" -gt 0 ]; then
     echo "❌ 核心恢复物料不完整，还原校验失败！（可通过 --config-dir 注入独立配置）" >&2
     exit 4
+fi
+
+# 7. 若当前以 root 执行，对齐 Lite Agent 容器运行账号 (默认 1000:1000) 属主权限
+if [ "$(id -u)" -eq 0 ]; then
+    for item in config.json conf.d data; do
+        if [ -e "$TARGET_ABS/$item" ]; then
+            chown -R "${APP_UID}:${APP_GID}" "$TARGET_ABS/$item"
+        fi
+    done
+    echo "🔑 已将 config.json / conf.d / data 属主对齐为 ${APP_UID}:${APP_GID}（适配容器 liteagent 用户）"
 fi
 
 echo ""
