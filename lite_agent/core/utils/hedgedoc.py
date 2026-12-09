@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import os
 import re
 from urllib.parse import quote
 
@@ -188,6 +189,9 @@ def upload_to_hedgedoc(markdown_text: str, hc_config: dict, public: bool = False
     :param share_readers: 额外共享只读的账号（留空则用 hc_config["share_readers"]）
     :return: 成功返回笔记 URL（/n/{alias}），失败返回空字符串 ""
     """
+    from lite_agent.core.constants import is_drill_mode
+    if is_drill_mode():
+        return ""
     if not hc_config or not hc_config.get("enabled"):
         return ""
 
@@ -199,7 +203,7 @@ def upload_to_hedgedoc(markdown_text: str, hc_config: dict, public: bool = False
 
     s = requests.Session()
     public_url = hc_config.get("public_url", "https://md.maifeipin.com").rstrip('/')
-    base_url = hc_config.get("internal_url", "http://127.0.0.1:3031").rstrip('/')
+    base_url = (os.environ.get("HEDGEDOC_INTERNAL_URL") or hc_config.get("internal_url", "http://127.0.0.1:3031")).rstrip('/')
     # HedgeDoc v2 后端通常在 3031 端口；如果配置了 3030，尝试连接 3031 或原地址
     candidate_urls = [base_url]
     if ":3030" in base_url:

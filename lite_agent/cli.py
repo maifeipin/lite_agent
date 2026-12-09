@@ -17,9 +17,56 @@ from typing import Dict, Any, List
 from lite_agent.agent import Agent
 from lite_agent.app.bootstrap import create_app
 from lite_agent.app.manifests import FULL_MODE_PLUGINS, CORE_MODE_PLUGINS
+from lite_agent.core.constants import is_drill_mode
 from lite_agent.core.skill_engine import SkillEngine
 
 logger = logging.getLogger("main")
+
+_EXTERNAL_IM_CHANNELS = ("feishu", "telegram", "dingtalk", "wecom", "wechat")
+
+
+def _apply_runtime_env_overrides(config: Dict[str, Any], *, drill_mode: bool = False) -> Dict[str, Any]:
+    """应用容器化与演练隔离相关的运行时环境变量覆写（不修改磁盘配置文件）。"""
+    channels = config.setdefault("channels", {})
+    if isinstance(channels, dict):
+        api_cfg = channels.setdefault("api", {})
+        if isinstance(api_cfg, dict):
+            if os.environ.get("LITE_AGENT_API_HOST"):
+                api_cfg["host"] = os.environ["LITE_AGENT_API_HOST"].strip()
+            if os.environ.get("LITE_AGENT_API_PORT"):
+                api_cfg["port"] = int(os.environ["LITE_AGENT_API_PORT"].strip())
+        if drill_mode:
+            for ch_name in _EXTERNAL_IM_CHANNELS:
+                ch_cfg = channels.get(ch_name)
+                if isinstance(ch_cfg, dict):
+                    ch_cfg["enabled"] = False
+
+    pc_cli_cfg = config.get("pc_cli")
+    if isinstance(pc_cli_cfg, dict):
+        if os.environ.get("LITE_AGENT_PC_CLI_WS_HOST"):
+            pc_cli_cfg["ws_host"] = os.environ["LITE_AGENT_PC_CLI_WS_HOST"].strip()
+        if os.environ.get("LITE_AGENT_PC_CLI_WS_PORT"):
+            pc_cli_cfg["ws_port"] = int(os.environ["LITE_AGENT_PC_CLI_WS_PORT"].strip())
+        if os.environ.get("LITE_AGENT_PC_CLI_DAEMON_TOKEN"):
+            pc_cli_cfg["daemon_token"] = os.environ["LITE_AGENT_PC_CLI_DAEMON_TOKEN"].strip()
+
+    if os.environ.get("LITE_AGENT_HTPASSWD_PATH"):
+        config["dashboard_htpasswd_path"] = os.environ["LITE_AGENT_HTPASSWD_PATH"].strip()
+
+    if os.environ.get("MAIL_STATEMENT_PARSER_DIR") or os.environ.get("LITE_AGENT_STATEMENT_DB_PATH"):
+        billing_cfg = config.setdefault("billing", {})
+        if isinstance(billing_cfg, dict):
+            if os.environ.get("MAIL_STATEMENT_PARSER_DIR"):
+                billing_cfg["script_dir"] = os.environ["MAIL_STATEMENT_PARSER_DIR"].strip()
+            if os.environ.get("LITE_AGENT_STATEMENT_DB_PATH"):
+                billing_cfg["statement_db_path"] = os.environ["LITE_AGENT_STATEMENT_DB_PATH"].strip()
+
+    if drill_mode:
+        hc_cfg = config.get("hedgedoc")
+        if isinstance(hc_cfg, dict):
+            hc_cfg["enabled"] = False
+
+    return config
 
 
 def parse_args() -> argparse.Namespace:
@@ -318,6 +365,8 @@ def main():
 
     # 1. 配置加载与优先级解析
     config = load_config(args.config)
+    drill_mode = is_drill_mode()
+    _apply_runtime_env_overrides(config, drill_mode=drill_mode)
 
     # 模式优先级: CLI 参数 > 环境变量 LITE_AGENT_MODE > config.app.mode > 默认 full
     mode = (
@@ -327,6 +376,8 @@ def main():
         or "full"
     )
 
+    if drill_mode:
+        print("🧪 [DRILL_MODE] 演练安全隔离模式已启用：外部 IM 通道、定时 Cron、云备份上传与外部告警已全部禁用")
     print(f"🤖 正在启动 Lite Agent (模式: {mode.upper()})...")
 
     # 2. 模型配置校验 (仅在 full 模式或显式配置 llm 时执行强阻断)
@@ -459,11 +510,14 @@ def main():
 
         agent.channels = channels
 
-        if mode == "full":
-            # 注册通用配置级 cron 作业并启动 cron 引擎
-            _register_configured_cron_jobs(app, agent, config)
+        if drill_mode:
+            print("🧪 [DRILL_MODE] 跳过注册与启动全部定时任务 (Cron)")
+        else:
+            if mode == "full":
+                # 注册通用配置级 cron 作业并启动 cron 引擎
+                _register_configured_cron_jobs(app, agent, config)
 
-        app.cron_service.start()
+            app.cron_service.start()
 
         print("✨ Lite Agent 启动就绪！按 Ctrl+C 优雅停止")
 

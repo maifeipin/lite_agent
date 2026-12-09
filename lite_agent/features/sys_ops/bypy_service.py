@@ -32,11 +32,17 @@ def bypy_info() -> str:
 
 def bypy_mkdir(remote_dir: str) -> str:
     """在百度网盘上创建目录"""
+    from lite_agent.core.constants import is_drill_mode
+    if is_drill_mode():
+        return f"🧪 [DRILL_MODE] 已拦截云端目录创建: {remote_dir}"
     return run_bypy_cmd(["bypy", "mkdir", remote_dir], timeout=60)
 
 
 def bypy_syncup(local_dir: str, remote_dir: str) -> str:
     """将本地目录同步/备份到百度网盘"""
+    from lite_agent.core.constants import is_drill_mode
+    if is_drill_mode():
+        return f"🧪 [DRILL_MODE] 已拦截云端备份上传: {local_dir} -> {remote_dir}"
     return run_bypy_cmd(["bypy", "syncup", local_dir, remote_dir], timeout=3600)
 
 

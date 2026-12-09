@@ -137,6 +137,24 @@ def ops_read_journal(service_name: str = '', keyword: str = '', lines: int = 50,
         if not cleaned.isalnum():
             return f'❌ 拒绝访问: 非法的服务名称 ({target_service})'
 
+    import shutil
+    from lite_agent.core.constants import get_data_dir
+
+    if not shutil.which('journalctl'):
+        log_file = os.path.join(get_data_dir(), 'logs', 'lite_agent.log')
+        if os.path.isfile(log_file):
+            try:
+                with open(log_file, 'r', encoding='utf-8', errors='replace') as f:
+                    all_lines = [ln.rstrip('\r\n') for ln in f]
+                if keyword:
+                    kw_lower = keyword.lower()
+                    all_lines = [ln for ln in all_lines if kw_lower in ln.lower()]
+                tail_lines = all_lines[-max(1, int(lines)):]
+                return '\n'.join(tail_lines) if tail_lines else '无匹配日志'
+            except Exception as e:
+                return f'❌ 读取本地日志文件失败: {e}'
+        return 'ℹ️ 当前环境无 systemd/journalctl，且未找到本地日志文件 (data/logs/lite_agent.log)'
+
     try:
         cmd = ['journalctl', '--no-pager', '-n', str(lines)]
         if target_service:

@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# scripts/restore_from_backup.sh
+#
+# Tier 1 灾备还原与 SQLite 一致性自检脚本 (Fail-Closed，支持多归档还原)
+#
+# 用法：
+#   ./scripts/restore_from_backup.sh \
+#     --core-archive <core_backup.(tar.gz|tgz|zip)> [--core-sha256 <hex>] \
+#     [--vw-archive <vaultwarden_backup.zip> [--vw-sha256 <hex>]] \
+#     [--config-dir <dir_with_config_json_and_conf_d>] \
+#     [--target <target_dir>] [--clean]
+#
+# 兼容简写：
+#   ./scripts/restore_from_backup.sh <core_backup.(tar.gz|tgz|zip)> [target_dir]
+# ==============================================================================
+
+set -euo pipefail
+
+CORE_ARCHIVE=""
+CORE_SHA256=""
+VW_ARCHIVE=""
+VW_SHA256=""
+CONFIG_DIR=""
+TARGET_DIR="./restore_staging"
+CLEAN_TARGET=0
+POSITIONAL=()
+
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --core-archive) CORE_ARCHIVE="${2:-}"; shift 2 ;;
+        --core-sha256|--sha256) CORE_SHA256="${2:-}"; shift 2 ;;
+        --vw-archive) VW_ARCHIVE="${2:-}"; shift 2 ;;
+        --vw-sha256) VW_SHA256="${2:-}"; shift 2 ;;
+        --config-dir) CONFIG_DIR="${2:-}"; shift 2 ;;
+        --target) TARGET_DIR="${2:-}"; shift 2 ;;
+        --clean) CLEAN_TARGET=1; shift ;;
+        -h|--help)
+            echo "用法: $0 --core-archive <file> [--core-sha256 <hex>] [--vw-archive <file> [--vw-sha256 <hex>]] [--config-dir <dir>] [--target <dir>] [--clean]"
+            exit 0
+            ;;
+        *)
+            POSITIONAL+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if [ -z "$CORE_ARCHIVE" ] && [ "${#POSITIONAL[@]}" -ge 1 ]; then
+    CORE_ARCHIVE="${POSITIONAL[0]}"
+fi
+if [ "${#POSITIONAL[@]}" -ge 2 ] && [ "$TARGET_DIR" = "./restore_staging" ]; then
+    TARGET_DIR="${POSITIONAL[1]}"
+fi
+
+if [ -z "$CORE_ARCHIVE" ] || [ ! -f "$CORE_ARCHIVE" ]; then
+    echo "❌ 找不到核心备份归档: ${CORE_ARCHIVE:-<未提供>}" >&2
+    exit 1
+fi
+if [ -n "$VW_ARCHIVE" ] && [ ! -f "$VW_ARCHIVE" ]; then
+    echo "❌ 找不到 Vaultwarden 备份归档: $VW_ARCHIVE" >&2
+    exit 1
+fi
+if [ -n "$CONFIG_DIR" ] && [ ! -d "$CONFIG_DIR" ]; then
+    echo "❌ 找不到配置目录: $CONFIG_DIR" >&2
+    exit 1
+fi
+if ! command -v sqlite3 >/dev/null 2>&1; then
+    echo "❌ 缺少 sqlite3 命令，无法执行数据库完整性校验" >&2
+    exit 1
+fi
+
+resolve_path() {
+    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
+calc_sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$1" | awk '{print $1}'
+    else
+        echo "❌ 缺少 sha256sum / shasum 命令" >&2
+        exit 1
+    fi
+}
+
+HASH_VERIFIED_ALL=1
+verify_archive_hash() {
+    local file="$1"
+    local expected="$2"
+    local actual
+    actual="$(calc_sha256 "$file")"
+    echo "📦 归档 SHA-256 ($file): $actual"
+    if [ -z "$expected" ] && [ -f "${file}.sha256" ]; then
+        expected="$(awk '{print $1}' "${file}.sha256" | tr -d '[:space:]')"
+    fi
+    if [ -n "$expected" ]; then
+        if [ "${actual,,}" != "${expected,,}" ]; then
+            echo "❌ SHA-256 校验失败 ($file)！预期: $expected，实际: $actual" >&2
+            exit 3
+        fi
+        echo "  ✅ SHA-256 与预期一致"
+    else
+        HASH_VERIFIED_ALL=0
+        echo "  ⚠️ 未提供预期 SHA-256 且无 ${file}.sha256，仅记录实测哈希（跳过比对）"
+    fi
+}
+
+extract_archive() {
+    local file="$1"
+    local dest="$2"
+    mkdir -p "$dest"
+    case "$file" in
+        *.tar.gz|*.tgz) tar -xzf "$file" -C "$dest" ;;
+        *.zip) unzip -oq "$file" -d "$dest" ;;
+        *)
+            echo "❌ 不支持的归档格式（仅支持 .tar.gz / .tgz / .zip）: $file" >&2
+            exit 1
+            ;;
+    esac
+}
+
+# 1. 哈希校验
+verify_archive_hash "$CORE_ARCHIVE" "$CORE_SHA256"
+if [ -n "$VW_ARCHIVE" ]; then
+    verify_archive_hash "$VW_ARCHIVE" "$VW_SHA256"
+fi
+
+# 2. 安全防误删校验与目标目录准备
+MARKER_FILE=".lite_agent_restore_staging"
+if [ -d "$TARGET_DIR" ] && [ -n "$(ls -A "$TARGET_DIR" 2>/dev/null || true)" ]; then
+    if [ "$CLEAN_TARGET" -ne 1 ]; then
+        echo "❌ 目标目录非空: $TARGET_DIR（为防混入旧演练快照，请指定新目录或显式传 --clean）" >&2
+        exit 5
+    fi
+
+    TARGET_REAL="$(resolve_path "$TARGET_DIR")"
+    HOME_REAL="$(resolve_path "${HOME:-/}")"
+    if [ "$TARGET_REAL" = "/" ] || [ "$TARGET_REAL" = "$HOME_REAL" ]; then
+        echo "❌ 拒绝清理受保护目录: $TARGET_REAL" >&2
+        exit 5
+    fi
+    if [ ! -f "$TARGET_REAL/$MARKER_FILE" ]; then
+        echo "❌ 拒绝 --clean：目标目录缺少演练标记文件 ($MARKER_FILE)，无法确认其为还原脚本创建的演练目录！" >&2
+        exit 5
+    fi
+
+    for inp in "$CORE_ARCHIVE" "$VW_ARCHIVE" "$CONFIG_DIR"; do
+        [ -n "$inp" ] || continue
+        INP_REAL="$(resolve_path "$inp")"
+        case "$INP_REAL" in
+            "$TARGET_REAL"|"$TARGET_REAL"/*)
+                echo "❌ 拒绝 --clean：输入路径位于目标目录内部 ($INP_REAL)，继续清理会删除还原输入！" >&2
+                exit 5
+                ;;
+        esac
+    done
+
+    echo "🧹 --clean 已通过安全校验，清空既有演练目录: $TARGET_REAL"
+    rm -rf "$TARGET_REAL"
+fi
+
+mkdir -p "$TARGET_DIR"
+TARGET_ABS="$(cd "$TARGET_DIR" && pwd)"
+touch "$TARGET_ABS/$MARKER_FILE"
+
+# 3. 解压核心归档与可选 Vaultwarden 归档
+echo "📂 正在解压核心备份至: $TARGET_ABS"
+extract_archive "$CORE_ARCHIVE" "$TARGET_ABS"
+
+# 在创建任何子目录前，先强校验核心归档本身确实包含 data/ 目录（防止后续 mkdir 掩盖缺失）
+if [ ! -d "$TARGET_ABS/data" ]; then
+    echo "❌ 核心归档中缺少必需的 data/ 目录，拒绝报告还原成功！" >&2
+    exit 4
+fi
+
+# 将归档根目录中的账单/邮件解析库归位至 data/mail-parser/，供容器统一挂载
+mkdir -p "$TARGET_ABS/data/mail-parser"
+for mf in statements.db emailsummaries.db email-config.local.json token_gmail.json; do
+    if [ -f "$TARGET_ABS/$mf" ]; then
+        cp -fp "$TARGET_ABS/$mf" "$TARGET_ABS/data/mail-parser/$mf"
+        echo "📬 已归位邮件/账单数据至: $TARGET_ABS/data/mail-parser/$mf"
+    fi
+done
+
+if [ -n "$VW_ARCHIVE" ]; then
+    echo "🔐 正在解压 Vaultwarden 备份至: $TARGET_ABS/vw-data"
+    extract_archive "$VW_ARCHIVE" "$TARGET_ABS/vw-data"
+fi
+
+# 无条件将本轮解压出的 db_backup.sqlite3 归位至 vw-data/db.sqlite3
+VW_BACKUP_SRC=""
+if [ -f "$TARGET_ABS/vw-data/db_backup.sqlite3" ]; then
+    VW_BACKUP_SRC="$TARGET_ABS/vw-data/db_backup.sqlite3"
+elif [ -f "$TARGET_ABS/db_backup.sqlite3" ]; then
+    VW_BACKUP_SRC="$TARGET_ABS/db_backup.sqlite3"
+fi
+if [ -n "$VW_BACKUP_SRC" ]; then
+    mkdir -p "$TARGET_ABS/vw-data"
+    cp -fp "$VW_BACKUP_SRC" "$TARGET_ABS/vw-data/db.sqlite3"
+    echo "🔐 已将本轮 Vaultwarden 快照归位至: $TARGET_ABS/vw-data/db.sqlite3"
+fi
+
+# 4. 可选注入独立准备的 config.json / conf.d
+if [ -n "$CONFIG_DIR" ]; then
+    if [ -f "$CONFIG_DIR/config.json" ]; then
+        cp -fp "$CONFIG_DIR/config.json" "$TARGET_ABS/config.json"
+        echo "⚙️ 已注入 config.json (来源: $CONFIG_DIR)"
+    fi
+    if [ -d "$CONFIG_DIR/conf.d" ]; then
+        rm -rf "$TARGET_ABS/conf.d"
+        cp -a "$CONFIG_DIR/conf.d" "$TARGET_ABS/conf.d"
+        echo "⚙️ 已注入 conf.d/ (来源: $CONFIG_DIR)"
+    fi
+fi
+
+# 5. 校验全部 SQLite 数据库完整性（至少存在 1 个库且 0 失败）
+echo "🔍 正在校验全部 SQLite 数据库完整性 (PRAGMA integrity_check)..."
+DB_COUNT=0
+FAIL_COUNT=0
+while IFS= read -r -d '' db_file; do
+    DB_COUNT=$((DB_COUNT + 1))
+    res="$(sqlite3 "$db_file" "PRAGMA integrity_check;" 2>&1 || true)"
+    if [ "$res" = "ok" ]; then
+        echo "  ✅ OK: $db_file"
+    else
+        echo "  ❌ FAILED: $db_file => $res" >&2
+        FAIL_COUNT=$((FAIL_COUNT + 1))
+    fi
+done < <(find "$TARGET_ABS" -type f \( -name "*.db" -o -name "*.sqlite" -o -name "*.sqlite3" \) -print0)
+
+echo "📊 SQLite 校验完成: 共 ${DB_COUNT} 个库，失败 ${FAIL_COUNT} 个"
+if [ "$DB_COUNT" -eq 0 ]; then
+    echo "❌ 归档中未发现任何 SQLite 数据库文件，拒绝报告还原成功！" >&2
+    exit 2
+fi
+if [ "$FAIL_COUNT" -gt 0 ]; then
+    echo "❌ 存在损坏的 SQLite 数据库，已中止还原！" >&2
+    exit 2
+fi
+
+# 6. 强校验必需核心物料
+MISSING_REQ=0
+echo "📋 核心恢复物料强校验:"
+for req in config.json conf.d data; do
+    if [ -e "$TARGET_ABS/$req" ]; then
+        echo "  ✅ 必需项存在: $req"
+    else
+        echo "  ❌ 缺失必需恢复物料: $req" >&2
+        MISSING_REQ=$((MISSING_REQ + 1))
+    fi
+done
+
+if [ -n "$VW_ARCHIVE" ]; then
+    if [ -f "$TARGET_ABS/vw-data/db.sqlite3" ]; then
+        echo "  ✅ Vaultwarden 必需库已就位: vw-data/db.sqlite3"
+    else
+        echo "  ❌ 已指定 --vw-archive，但未生成 vw-data/db.sqlite3！" >&2
+        MISSING_REQ=$((MISSING_REQ + 1))
+    fi
+elif [ -f "$TARGET_ABS/vw-data/db.sqlite3" ]; then
+    echo "  ✅ Vaultwarden 库已就位: vw-data/db.sqlite3"
+else
+    echo "  ⚠️ 未传 --vw-archive，跳过 Vaultwarden 校验"
+fi
+
+if [ "$MISSING_REQ" -gt 0 ]; then
+    echo "❌ 核心恢复物料不完整，还原校验失败！（可通过 --config-dir 注入独立配置）" >&2
+    exit 4
+fi
+
+echo ""
+if [ "$HASH_VERIFIED_ALL" -eq 1 ]; then
+    echo "✅ 备份解压、预期 SHA-256 比对与 SQLite 完整性校验全部通过！"
+else
+    echo "✅ 备份解压与 SQLite 完整性校验通过（注：未提供预期 SHA-256，已跳过哈希比对）。"
+fi
+echo "🚀 隔离演练拉起命令（独立项目名 + 独立数据卷 + 内部隔离网络，零生产干扰）："
+echo "   DRILL_STAGING_DIR=$TARGET_ABS \\"
+echo "   docker compose -p lite-agent-drill -f docker-compose.yml -f docker-compose.drill.yml up -d --build"

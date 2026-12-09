@@ -32,6 +32,11 @@ class SMTPClient:
         发送一封 MIME multipart/alternative 格式的邮件。
         :param sender_conn_factory: 可选的 SMTP 连接工厂，用于单元测试注入 Fake SMTP。
         """
+        from lite_agent.core.constants import is_drill_mode
+        if is_drill_mode():
+            logger.info(f"[DRILL_MODE] 已拦截真实 SMTP 邮件外发: to={recipient}, subject={subject}")
+            return False
+
         if not self.host or not self.username or not recipient:
             raise ValueError(f"SMTP 配置不全: host={self.host}, user={self.username}, to={recipient}")
 
@@ -171,6 +176,11 @@ def send_email_delivery(
     纯基于标准协议，解耦 Parser。
     成功返回 provider 标识，失败返回空字符串。
     """
+    from lite_agent.core.constants import is_drill_mode
+    if is_drill_mode():
+        logger.info(f"[DRILL_MODE] send_email_delivery 已拦截外发邮件: {title}")
+        return ""
+
     out_cfg = config.get("output_delivery", {}) or {}
     email_cfg = out_cfg.get("email", {}) or {}
     smtp_cfg = config.get("smtp", {}) or {}
@@ -215,13 +225,15 @@ def send_email_delivery(
             use_tls=acc.get("use_tls", False),
         )
         try:
-            client.send(
+            sent = client.send(
                 recipient=recipient,
                 subject=subject,
                 text=text,
                 html=html_body,
                 sender_conn_factory=sender_factory,
             )
+            if not sent:
+                continue
             logger.info(f"[SMTP] 邮件通过 {provider} 成功外发")
             return provider
         except Exception as e:

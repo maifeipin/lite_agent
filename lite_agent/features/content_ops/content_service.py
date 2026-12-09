@@ -33,7 +33,7 @@ def get_halo_token(config: Dict[str, Any]) -> str:
     if _cached_halo_token:
         return _cached_halo_token
 
-    url = config.get("url", "http://127.0.0.1:8090").rstrip("/")
+    url = (os.environ.get("HALO_URL") or config.get("url", "http://127.0.0.1:8090")).rstrip("/")
     username = config.get("username", "admin")
     password = config.get("password", "")
 
@@ -61,7 +61,7 @@ def get_halo_token(config: Dict[str, Any]) -> str:
 def halo_request(method: str, endpoint: str, payload: Optional[dict] = None) -> Any:
     global _cached_halo_token
     config = get_halo_config()
-    url = config.get("url", "http://127.0.0.1:8090").rstrip("/")
+    url = (os.environ.get("HALO_URL") or config.get("url", "http://127.0.0.1:8090")).rstrip("/")
     token = get_halo_token(config)
 
     headers = {

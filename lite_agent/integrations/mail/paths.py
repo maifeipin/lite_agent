@@ -53,7 +53,7 @@ def get_statement_db_path(custom_db_path: Optional[str] = None, script_dir: Opti
     if custom_db_path:
         return os.path.abspath(os.path.expanduser(custom_db_path))
 
-    env_db = os.environ.get("MAIL_STATEMENT_DB_PATH")
+    env_db = os.environ.get("MAIL_STATEMENT_DB_PATH") or os.environ.get("LITE_AGENT_STATEMENT_DB_PATH")
     if env_db:
         return os.path.abspath(os.path.expanduser(env_db))
 

@@ -165,6 +165,16 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._handle_dashboard()
             return
 
+        # 2.5. 可选内置静态 Web Dashboard 托管（容器化单服务模式通过 LITE_AGENT_WEB_DIST_DIR 启用）
+        web_dist_dir = (
+            os.environ.get("LITE_AGENT_WEB_DIST_DIR")
+            or (getattr(api_srv, "config", {}) or {}).get("web_dist_dir")
+            or ""
+        ).strip()
+        if web_dist_dir and not req_path.startswith('/api/') and not req_path.startswith('/v1/'):
+            if self._try_serve_static_asset(req_path, web_dist_dir):
+                return
+
         # 4. 严格执行认证与权限隔离
         if not self._auth():
             return
@@ -217,6 +227,39 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._handle_billing_summary()
         else:
             self.send_error(404, "Not Found")
+
+    def _try_serve_static_asset(self, req_path: str, dist_dir: str) -> bool:
+        """安全托管预构建的 Web Dashboard 静态资源（严格 realpath 边界校验，防路径穿越）。"""
+        import mimetypes
+        root_real = os.path.realpath(dist_dir)
+        if not os.path.isdir(root_real):
+            return False
+        rel = req_path.lstrip('/') or 'index.html'
+        if rel.endswith('/'):
+            rel += 'index.html'
+        candidate = os.path.realpath(os.path.join(root_real, rel))
+        if candidate != root_real and not candidate.startswith(root_real + os.sep):
+            self.send_error(403, "Forbidden")
+            return True
+        if not os.path.isfile(candidate):
+            return False
+        ctype, _ = mimetypes.guess_type(candidate)
+        if not ctype:
+            ctype = 'application/octet-stream'
+        if ctype.startswith('text/') or ctype in ('application/javascript', 'application/json'):
+            ctype = f"{ctype}; charset=utf-8"
+        try:
+            with open(candidate, 'rb') as f:
+                body = f.read()
+            self.send_response(200)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-cache' if rel == 'index.html' else 'public, max-age=3600')
+            self.end_headers()
+            self.wfile.write(body)
+            return True
+        except Exception:
+            return False
 
     def do_POST(self):
         parsed_url = urlparse(self.path)

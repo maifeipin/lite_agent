@@ -30,7 +30,7 @@ def get_rss_db() -> Tuple[Any, str]:
     """从 config.json 读取 MongoDB 连接，不硬编码凭据"""
     import pymongo
     rssdb = get_rss_config().get("rssdb", {})
-    uri = rssdb.get("uri") or "mongodb://localhost:27017"
+    uri = os.environ.get("MONGO_URI") or rssdb.get("uri") or "mongodb://localhost:27017"
     database = rssdb.get("database") or "rsslite"
     return pymongo.MongoClient(uri, serverSelectionTimeoutMS=5000), database
 
@@ -406,8 +406,8 @@ def meili_search(payload: dict) -> Optional[dict]:
     """POST /indexes/rss/search; 失败返回 None"""
     import urllib.request
     meili_cfg = get_rss_config().get("meilisearch", {})
-    meili_url = meili_cfg.get("url", "http://127.0.0.1:7700")
-    meili_key = meili_cfg.get("master_key", "")
+    meili_url = os.environ.get("MEILI_URL") or meili_cfg.get("url", "http://127.0.0.1:7700")
+    meili_key = os.environ.get("MEILI_MASTER_KEY") or meili_cfg.get("master_key", "")
     try:
         req = urllib.request.Request(
             meili_url + "/indexes/rss/search",
@@ -431,6 +431,19 @@ def cmd_rss_list(agent: Any, msg: Any, args: list) -> AgentResponse:
 
 
 def cmd_rss_log(agent: Any, msg: Any, args: list) -> AgentResponse:
+    import shutil
+    from lite_agent.core.constants import get_data_dir
+    if not shutil.which("journalctl"):
+        log_file = os.path.join(get_data_dir(), "logs", "lite_agent.log")
+        if os.path.isfile(log_file):
+            try:
+                with open(log_file, "r", encoding="utf-8", errors="replace") as f:
+                    matched = [ln.rstrip() for ln in f if any(k in ln for k in ("RSS", "缓存", "文章", "V2EX", "Top", "预计算"))]
+                text = ("\n".join(matched[-20:]) or "(无匹配 RSS 日志)")[-2500:]
+                return AgentResponse(text, title="📋 RSS 日志 (容器日志)", color="turquoise")
+            except Exception as e:
+                return AgentResponse(f"(读取本地日志文件失败: {e})", title="📋 RSS 日志", color="turquoise")
+        return AgentResponse("(当前为无 systemd/journalctl 环境，且未找到本地日志文件)", title="📋 RSS 日志", color="turquoise")
     svc = get_rss_config().get("service_name", "lite-agent")
     r = subprocess.run(
         f"journalctl -u {svc} --since '2 hours ago' --no-pager | grep -E 'RSS|缓存|文章|V2EX|Top|预计算' | tail -20",

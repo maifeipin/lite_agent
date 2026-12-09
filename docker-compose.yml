@@ -1,0 +1,77 @@
+services:
+  # Tier 1 核心主服务（默认启动：内核 + 邮件/账单 + PC CLI Hub + IM + Web Dashboard）
+  lite-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BUILD_SHA: ${LITE_AGENT_BUILD_SHA:-docker}
+        REQUIREMENTS_FILE: ${REQUIREMENTS_FILE:-dev/requirements/tier1.txt}
+    image: lite-agent:${LITE_AGENT_TAG:-latest}
+    container_name: lite-agent
+    restart: unless-stopped
+    user: "${APP_UID:-1000}:${APP_GID:-1000}"
+    environment:
+      TZ: Asia/Shanghai
+      LITE_AGENT_MODE: ${LITE_AGENT_MODE:-full}
+      LITE_AGENT_PLUGINS: ${LITE_AGENT_PLUGINS:-mail_ops,billing,todo,pc_cli}
+      LITE_AGENT_DATA_DIR: /app/data
+      LITE_AGENT_HTPASSWD_PATH: /app/data/dashboard.htpasswd
+      LITE_AGENT_API_HOST: 0.0.0.0
+      LITE_AGENT_API_PORT: "8887"
+      LITE_AGENT_PC_CLI_WS_HOST: 0.0.0.0
+      LITE_AGENT_PC_CLI_WS_PORT: "8889"
+      MAIL_STATEMENT_PARSER_DIR: /app/vendor/mail-statement-parser
+      MAIL_STATEMENT_DB_PATH: ${MAIL_STATEMENT_DB_PATH:-/app/data/mail-parser/statements.db}
+      LITE_AGENT_STATEMENT_DB_PATH: ${MAIL_STATEMENT_DB_PATH:-/app/data/mail-parser/statements.db}
+      OUTBOUND_PROXY_URL: ${OUTBOUND_PROXY_URL:-}
+      MEILI_URL: ${MEILI_URL:-http://meilisearch:7700}
+      MONGO_URI: ${MONGO_URI:-mongodb://mongodb:27017}
+      HEDGEDOC_INTERNAL_URL: ${HEDGEDOC_INTERNAL_URL:-}
+      HALO_URL: ${HALO_URL:-}
+      WECOM_PUSH_URL: ${WECOM_PUSH_URL:-}
+      DRILL_MODE: ${DRILL_MODE:-0}
+    ports:
+      - "${LITE_AGENT_BIND_HOST:-127.0.0.1}:8887:8887"
+      - "${LITE_AGENT_BIND_HOST:-127.0.0.1}:8889:8889"
+    volumes:
+      - "${LITE_AGENT_CONFIG_FILE:-./config.json}:/app/config.json:ro"
+      - "${LITE_AGENT_CONFD_DIR:-./conf.d}:/app/conf.d:ro"
+      - "${LITE_AGENT_DATA_HOST_DIR:-./data}:/app/data"
+      - "${MAIL_STATEMENT_PARSER_HOST_DIR:-./vendor/mail-statement-parser}:/app/vendor/mail-statement-parser:ro"
+
+  # Tier 1 密码库（Vaultwarden）
+  vaultwarden:
+    image: vaultwarden/server:latest
+    container_name: vaultwarden
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      SIGNUPS_ALLOWED: "false"
+    ports:
+      - "${VAULTWARDEN_BIND_HOST:-127.0.0.1}:8222:80"
+    volumes:
+      - "${VAULTWARDEN_DATA_HOST_DIR:-./vw-data}:/data"
+
+  # Tier 2 可选扩展：RSS 与全文检索（docker compose --profile rss up -d）
+  meilisearch:
+    profiles: ["rss"]
+    image: getmeili/meilisearch:v1.7.0
+    container_name: meilisearch
+    restart: unless-stopped
+    environment:
+      MEILI_MASTER_KEY: ${MEILI_MASTER_KEY:-}
+    ports:
+      - "127.0.0.1:7700:7700"
+    volumes:
+      - "${MEILI_DATA_HOST_DIR:-./meili_data}:/meili_data"
+
+  mongodb:
+    profiles: ["rss"]
+    image: mongo:7
+    container_name: mongodb
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:27017:27017"
+    volumes:
+      - "${MONGO_DATA_HOST_DIR:-./mongo_data}:/data/db"

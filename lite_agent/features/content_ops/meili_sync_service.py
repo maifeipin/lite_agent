@@ -29,8 +29,8 @@ from lite_agent.core.config_loader import load_config
 
 _cfg = load_config() or {}
 _meili_cfg = _cfg.get("meilisearch", {})
-MEILI_URL = _meili_cfg.get("url", "http://127.0.0.1:7700")
-MEILI_KEY = _meili_cfg.get("master_key", "")
+MEILI_URL = os.environ.get("MEILI_URL") or _meili_cfg.get("url", "http://127.0.0.1:7700")
+MEILI_KEY = os.environ.get("MEILI_MASTER_KEY") or _meili_cfg.get("master_key", "")
 
 _default_billing_dir = os.environ.get("MAIL_STATEMENT_PARSER_DIR") or os.path.expanduser("~/mail-statement-parser")
 _BILLING_DIR = _cfg.get("billing", {}).get("script_dir", _default_billing_dir)

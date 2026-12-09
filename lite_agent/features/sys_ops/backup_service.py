@@ -23,15 +23,16 @@ _cfg = load_config() or {}
 _default_billing_dir = os.environ.get("MAIL_STATEMENT_PARSER_DIR") or os.path.expanduser("~/mail-statement-parser")
 _BILLING_DIR = _cfg.get("billing", {}).get("script_dir", _default_billing_dir)
 
-# Vaultwarden 密码库数据目录
-_VAULTWARDEN_DATA = "/opt/vaultwarden/vw-data"
+# Vaultwarden 密码库数据目录（优先环境变量/配置，兼容宿主机默认值）
+_backup_cfg = _cfg.get("backup", {}) if isinstance(_cfg.get("backup"), dict) else {}
+_VAULTWARDEN_DATA = os.environ.get("VAULTWARDEN_DATA_DIR") or _backup_cfg.get("vaultwarden_data_dir") or "/opt/vaultwarden/vw-data"
 
 # bdpan CLI 路径（百度官方 CLI，权限完整；bypy 依赖的旧 PCS API 已被百度限制）
-_BDPAN_BIN = "/usr/local/bin/bdpan"
+_BDPAN_BIN = os.environ.get("BDPAN_BIN") or "/usr/local/bin/bdpan"
 _BDPAN_REMOTE_DIR = "backup"  # bdpan 授权目录 /apps/bdpan/ 下的子目录
 
 # Halo 数据目录（H2 嵌入式数据库）
-_HALO_DATA = "/root/.halo"
+_HALO_DATA = os.environ.get("HALO_DATA_DIR") or _backup_cfg.get("halo_data_dir") or "/root/.halo"
 
 # 远端分类子目录（对应 /apps/bdpan/lite-agent/ 下的子目录）
 _BDPAN_CATEGORIES = {
@@ -634,6 +635,9 @@ def _backup_halo() -> Optional[str]:
 
 def _bdpan_sync_dir(backup_dir: str) -> Tuple[bool, str]:
     """用 bdpan CLI 按分类上传备份 zip 到百度网盘，返回 (success: bool, detail: str)"""
+    from lite_agent.core.constants import is_drill_mode
+    if is_drill_mode():
+        return False, "🧪 [DRILL_MODE] 已拦截云端备份上传 (bdpan)"
     import shutil
 
     bdpan = _BDPAN_BIN if os.path.exists(_BDPAN_BIN) else shutil.which("bdpan")
@@ -1252,6 +1256,9 @@ def do_backup() -> str:
 
 def do_backup_and_sync() -> str:
     """执行备份并异步同步到百度网盘（上传后台进行，不阻塞）"""
+    from lite_agent.core.constants import is_drill_mode
+    if is_drill_mode():
+        return "🧪 [DRILL_MODE] 已拦截生产云端备份上传（演练模式禁止向远端网盘写入）"
     import tempfile
 
     backup_result = do_backup()

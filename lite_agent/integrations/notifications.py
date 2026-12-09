@@ -10,6 +10,10 @@ logger = logging.getLogger(__name__)
 
 def send_im_alert(title: str, text: str, color: str = "yellow", dedup_key: Optional[str] = None) -> bool:
     """Wait for channel confirmation; HTTP acceptance alone is not delivery."""
+    from lite_agent.core.constants import is_drill_mode
+    if is_drill_mode():
+        logger.info(f"[DRILL_MODE] 已拦截外部 IM 告警推送: {title}")
+        return False
     try:
         from lite_agent.core.config_loader import load_config
         api = ((load_config() or {}).get('channels') or {}).get('api') or {}

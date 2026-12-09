@@ -1,0 +1,46 @@
+# 灾备演练安全覆盖文件（独立项目名 + 强制独立演练目录 + 无公网默认路由内部网络）
+# 用法（必须显式提供 DRILL_STAGING_DIR）：
+#   DRILL_STAGING_DIR=/abs/path/to/restore_staging \
+#   docker compose -p lite-agent-drill -f docker-compose.yml -f docker-compose.drill.yml up -d
+name: lite-agent-drill
+
+networks:
+  drill_isolated:
+    driver: bridge
+    internal: true
+
+services:
+  lite-agent:
+    container_name: lite-agent-drill
+    restart: "no"
+    networks: !override
+      - drill_isolated
+    environment:
+      DRILL_MODE: "1"
+      LITE_AGENT_API_PORT: "8887"
+      LITE_AGENT_PC_CLI_WS_PORT: "8889"
+      LITE_AGENT_PC_CLI_DAEMON_TOKEN: "${DRILL_PC_CLI_DAEMON_TOKEN:-drill-test-token-only}"
+      MAIL_STATEMENT_DB_PATH: "/app/data/mail-parser/statements.db"
+      LITE_AGENT_STATEMENT_DB_PATH: "/app/data/mail-parser/statements.db"
+      OUTBOUND_PROXY_URL: ""
+      WECOM_PUSH_URL: ""
+      HEDGEDOC_INTERNAL_URL: ""
+      HALO_URL: ""
+    ports: !override
+      - "127.0.0.1:18887:8887"
+      - "127.0.0.1:18889:8889"
+    volumes: !override
+      - "${DRILL_STAGING_DIR:?必须显式指定 DRILL_STAGING_DIR 演练目录，禁止读写生产数据}/config.json:/app/config.json:ro"
+      - "${DRILL_STAGING_DIR:?必须显式指定 DRILL_STAGING_DIR 演练目录}/conf.d:/app/conf.d:ro"
+      - "${DRILL_STAGING_DIR:?必须显式指定 DRILL_STAGING_DIR 演练目录}/data:/app/data"
+      - "${MAIL_STATEMENT_PARSER_HOST_DIR:-./vendor/mail-statement-parser}:/app/vendor/mail-statement-parser:ro"
+
+  vaultwarden:
+    container_name: vaultwarden-drill
+    restart: "no"
+    networks: !override
+      - drill_isolated
+    ports: !override
+      - "127.0.0.1:18222:80"
+    volumes: !override
+      - "${DRILL_STAGING_DIR:?必须显式指定 DRILL_STAGING_DIR 演练目录}/vw-data:/data"

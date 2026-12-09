@@ -3,6 +3,7 @@
 提供实例隔离、重名检查、动态注销与优雅启停，避免全局单例污染与后台残留线程。
 """
 
+import os
 import time
 import threading
 import traceback
@@ -10,6 +11,14 @@ import re
 from datetime import datetime
 from typing import Callable, Dict, Optional, Any, List
 from concurrent.futures import ThreadPoolExecutor
+
+
+def _is_drill_mode() -> bool:
+    for key in ("DRILL_MODE", "LITE_AGENT_DRILL_MODE"):
+        val = os.environ.get(key)
+        if val is not None and val.strip().lower() in ("1", "true", "yes", "on"):
+            return True
+    return False
 
 
 class CronJob:
@@ -96,7 +105,9 @@ class CronService:
         self._log_callback = callback
 
     def add_job(self, name: str, cron_expr: str, func: Callable, enabled: bool = True) -> int:
-        """添加一个定时任务。重名抛出 ValueError。"""
+        """添加一个定时任务。重名抛出 ValueError；DRILL_MODE 下强制禁用。"""
+        if _is_drill_mode():
+            enabled = False
         with self._lock:
             if name in self._job_names:
                 raise ValueError(f"定时任务已存在，禁止重复注册: {name}")
@@ -193,6 +204,8 @@ class CronService:
                     self._inflight_cond.wait(remaining)
 
     def run_job_manually(self, job_id: int) -> str:
+        if _is_drill_mode():
+            return "🧪 [DRILL_MODE] 演练模式已拦截手动执行定时任务。"
         # 与 stop 的关闭标志在同一临界区判定并登记: 关闭开始后不再接收新执行,
         # 已接收的手动执行会被 stop 排空后才释放插件资源。
         with self._lock:
@@ -219,6 +232,9 @@ class CronService:
                 job.is_running = False
 
     def start(self):
+        if _is_drill_mode():
+            self._log_callback("🧪 [DRILL_MODE] CronService.start() 已拦截，不启动任何定时调度")
+            return
         with self._lock:
             if self._stop_in_progress:
                 raise RuntimeError("调度器正在停止并排空任务，请等待 stop 完成后再启动。")

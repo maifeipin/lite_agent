@@ -1,7 +1,7 @@
+import os
 import urllib.request, json
 import secrets
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from urllib.parse import urlparse, parse_qs
 from urllib.parse import urlparse, parse_qs
 from concurrent.futures import ThreadPoolExecutor
 from lite_agent.channels.base import BaseChannel
@@ -12,15 +12,16 @@ class WeComChannel(BaseChannel):
 
     def __init__(self, config: dict, agent):
         super().__init__('wecom', config, agent)
-        self.push_url = config.get('push_url', 'http://127.0.0.1:6969/send_message')
+        self.push_url = os.environ.get('WECOM_PUSH_URL') or config.get('push_url', 'http://127.0.0.1:6969/send_message')
         self.push_token = config.get('push_token', '')
         self.bridge_secret = config.get('bridge_secret', '')
+        self.listen_host = os.environ.get('WECOM_LISTEN_HOST') or config.get('listen_host', '127.0.0.1')
         self.listen_port = config.get('listen_port', 8899)
         self._httpd = None
         self.executor = ThreadPoolExecutor(max_workers=5, thread_name_prefix="WeComWorker")
 
     def start(self):
-        self._httpd = HTTPServer(('127.0.0.1', self.listen_port), _make_handler(self))
+        self._httpd = HTTPServer((self.listen_host, self.listen_port), _make_handler(self))
         self.executor.submit(self._httpd.serve_forever)
         print(f"  📡 企业微信通道就绪 (收: :{self.listen_port}, 发: {self.push_url})")
 

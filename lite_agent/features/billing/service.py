@@ -15,10 +15,11 @@ from lite_agent.integrations.mail.paths import get_parser_python_executable
 def get_billing_env(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     if cfg is None:
         cfg = load_config() or {}
-    default_dir = os.environ.get("MAIL_STATEMENT_PARSER_DIR") or os.path.expanduser("~/mail-statement-parser")
-    script_dir = cfg.get("billing", {}).get("script_dir", default_dir)
+    env_parser_dir = (os.environ.get("MAIL_STATEMENT_PARSER_DIR") or "").strip()
+    script_dir = env_parser_dir or cfg.get("billing", {}).get("script_dir") or os.path.expanduser("~/mail-statement-parser")
     mail_client_py = os.path.join(script_dir, "mail_client.py")
-    stmt_db = cfg.get("billing", {}).get("statement_db_path") or os.path.join(script_dir, "statements.db")
+    env_stmt_db = (os.environ.get("MAIL_STATEMENT_DB_PATH") or os.environ.get("LITE_AGENT_STATEMENT_DB_PATH") or "").strip()
+    stmt_db = env_stmt_db or cfg.get("billing", {}).get("statement_db_path") or os.path.join(script_dir, "statements.db")
     todo_db = cfg.get("billing", {}).get("todo_db_path")
     return {
         "config": cfg,

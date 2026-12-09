@@ -14,8 +14,9 @@ class TelegramChannel(BaseChannel):
 
     def __init__(self, config: dict, agent, http_client=None):
         super().__init__('telegram', config, agent)
+        from lite_agent.core.constants import get_outbound_proxy_url
         self.bot_token = config.get('bot_token', '')
-        self.proxy = config.get('proxy', 'socks5h://127.0.0.1:18988')
+        self.proxy = get_outbound_proxy_url(config.get('proxy', 'socks5h://127.0.0.1:18988'))
         self._owns_http_client = http_client is None
         self._http = http_client or httpx.Client(
             proxy=self.proxy or None,
