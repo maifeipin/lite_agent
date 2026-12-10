@@ -49,6 +49,8 @@ def test_workflow_uses_own_default_database_not_unrelated_global_config(tmp_path
 
 
 def test_skill_forwards_configured_store_paths_and_real_parser_counter(tmp_path,monkeypatch):
+    monkeypatch.delenv('MAIL_STATEMENT_DB_PATH', raising=False)
+    monkeypatch.delenv('LITE_AGENT_STATEMENT_DB_PATH', raising=False)
     config={'billing':{'statement_db_path':str(tmp_path/'mail.db'),'todo_db_path':str(tmp_path/'chosen-todo.db')}}
     monkeypatch.setattr(ops_billing,'_cfg',config)
     result={'summary':{'accounts':[{'account':'box','status':'ok','new_bills':7}]},'fetch_errors':[],

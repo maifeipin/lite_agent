@@ -506,7 +506,7 @@ def test_manager_list_node_dirs_tool_and_failed_history_filter(tmp_path):
     assert "method: 'PATCH'" in store_js
     assert "handleToggleApprovalMode" in app_js
     assert "sending.value || updatingApprovalMode.value" in app_js
-    assert "sending || updatingApprovalMode || !promptInput.trim()" in index_html
+    assert "sending || updatingApprovalMode || (!promptInput.trim() && pendingAttachments.length === 0)" in index_html
     assert "handleToggleApprovalMode(activeBot)" in index_html
     style_css = (root / "web_dashboard" / "mobile" / "style.css").read_text(encoding="utf-8")
     assert 'class="approval-stack"' in index_html
