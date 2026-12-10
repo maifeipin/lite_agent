@@ -307,6 +307,17 @@ def _create_encrypted_config_bundle(
 
     passphrase = os.environ.get(passphrase_env, "")
     if not passphrase or not passphrase.strip():
+        passphrase_file = (
+            os.environ.get("BACKUP_CONFIG_PASSPHRASE_FILE", "").strip()
+            or os.path.expanduser("~/.config/lite_agent_dr/backup_passphrase")
+        )
+        if passphrase_file and os.path.isfile(passphrase_file):
+            try:
+                with open(passphrase_file, "r", encoding="utf-8") as pf:
+                    passphrase = pf.read().strip()
+            except Exception:
+                passphrase = ""
+    if not passphrase or not passphrase.strip():
         return {"ok": False, "skipped": True, "reason": f"{passphrase_env} not set"}
 
     tmp_dir = tempfile.mkdtemp(prefix="backup_cfg_enc_")
@@ -511,7 +522,7 @@ def _build_and_publish_manifest(
     manifest = {
         "schema_version": 1,
         "batch_id": batch_id,
-        "created_at": datetime.now().isoformat(timespec="seconds"),
+        "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "git_commits": {
             "lite_agent": _get_git_head_sha(base_dir),
             "mail_statement_parser": _get_git_head_sha(billing_dir),

@@ -28,12 +28,14 @@ services:
       WECOM_PUSH_URL: ""
       HEDGEDOC_INTERNAL_URL: ""
       HALO_URL: ""
+    env_file: !override
+      - path: "${DRILL_STAGING_DIR:?必须显式指定 DRILL_STAGING_DIR 演练目录}/env/merged.env"
+        required: false
     ports: !override []
     volumes: !override
       - "${DRILL_STAGING_DIR:?必须显式指定 DRILL_STAGING_DIR 演练目录，禁止读写生产数据}/config.json:/app/config.json:ro"
       - "${DRILL_STAGING_DIR:?必须显式指定 DRILL_STAGING_DIR 演练目录}/conf.d:/app/conf.d:ro"
       - "${DRILL_STAGING_DIR:?必须显式指定 DRILL_STAGING_DIR 演练目录}/data:/app/data"
-      - "${MAIL_STATEMENT_PARSER_HOST_DIR:-./vendor/mail-statement-parser}:/app/vendor/mail-statement-parser:ro"
 
   vaultwarden:
     container_name: vaultwarden-drill

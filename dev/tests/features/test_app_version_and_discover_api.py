@@ -70,7 +70,21 @@ def test_app_version_unauthenticated_ok():
     assert data["versionCode"] >= 100001
 
 
-def test_billing_summary_authenticated_ok():
+def test_billing_summary_authenticated_ok(monkeypatch, tmp_path):
+    import sqlite3
+    db_path = tmp_path / "statements.db"
+    con = sqlite3.connect(str(db_path))
+    con.execute("""
+        CREATE TABLE statements (
+            id INTEGER PRIMARY KEY, bank_code TEXT, due_date TEXT,
+            total_due REAL, is_paid INTEGER, statement_date TEXT, statement_month TEXT
+        )
+    """)
+    con.execute("INSERT INTO statements VALUES (1, 'CMB', '2026-12-25', 99.5, 0, '2026-12-05', '2026-12')")
+    con.commit()
+    con.close()
+    monkeypatch.setenv("MAIL_STATEMENT_DB_PATH", str(db_path))
+
     handler = create_handler("/agent/api/v1/billing/summary", headers={"Authorization": "Bearer test-token"})
     handler.do_GET()
     
@@ -79,11 +93,28 @@ def test_billing_summary_authenticated_ok():
     assert idx != -1
     data = json.loads(output[idx:])
     assert data["success"] is True
-    assert "total_statements" in data
-    assert "unpaid_count" in data
+    assert data["total_statements"] == 1
+    assert data["unpaid_count"] == 1
 
 
-def test_mail_recent_authenticated_ok():
+def test_mail_recent_authenticated_ok(monkeypatch, tmp_path):
+    import sqlite3
+    db_path = tmp_path / "statements.db"
+    con = sqlite3.connect(str(db_path))
+    con.execute("""
+        CREATE TABLE email_summaries (
+            id INTEGER PRIMARY KEY, account_name TEXT, uid TEXT, sender TEXT,
+            subject TEXT, email_date TEXT, category TEXT, importance TEXT,
+            summary TEXT, status TEXT, processed_at TEXT, pushed INTEGER
+        )
+    """)
+    con.execute(
+        "INSERT INTO email_summaries VALUES (1, 'qq', 'u1', 's@x.com', 'Hello', '2026-12-10 10:00:00', 'bill', 'high', 'sum', 'done', '2026-12-10', 1)"
+    )
+    con.commit()
+    con.close()
+    monkeypatch.setenv("MAIL_STATEMENT_DB_PATH", str(db_path))
+
     handler = create_handler("/agent/api/v1/mail/recent?limit=10", headers={"Authorization": "Bearer test-token"})
     handler.do_GET()
     
@@ -92,4 +123,5 @@ def test_mail_recent_authenticated_ok():
     assert idx != -1
     data = json.loads(output[idx:])
     assert data["success"] is True
-    assert "emails" in data
+    assert len(data["emails"]) == 1
+    assert data["emails"][0]["processed"] == 1

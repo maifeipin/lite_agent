@@ -301,7 +301,17 @@ if [ -n "$CONFIG_ENC" ]; then
         cp -a "$DEC_TMP/extracted/env" "$TARGET_ABS/env"
         chmod 700 "$TARGET_ABS/env"
         find "$TARGET_ABS/env" -type f -exec chmod 600 {} +
-        echo "🌿 已解密注入生产环境文件至 env/"
+        # 按文件名字典序（00_*, 01_* ...）合并为固定名称 env/merged.env，供 Compose 确定性加载
+        MERGED_ENV="$TARGET_ABS/env/merged.env"
+        : > "$MERGED_ENV"
+        chmod 600 "$MERGED_ENV"
+        while IFS= read -r env_f; do
+            [ -n "$env_f" ] || continue
+            [ "$(basename "$env_f")" = "merged.env" ] && continue
+            cat "$env_f" >> "$MERGED_ENV"
+            printf "\n" >> "$MERGED_ENV"
+        done < <(find "$TARGET_ABS/env" -maxdepth 1 -type f | LC_ALL=C sort)
+        echo "🌿 已解密注入生产环境文件至 env/ 并按序合并为 env/merged.env"
     fi
     if [ -d "$DEC_TMP/extracted/vw-secrets" ]; then
         mkdir -p "$TARGET_ABS/vw-data"

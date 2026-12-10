@@ -253,3 +253,111 @@ def test_drill_mode_injects_dummy_llm_api_key_when_missing(monkeypatch):
     assert cfg["llm"]["models"]["with_inline"]["api_key"] == "inline-key"
     assert cfg["llm"]["endpoints"]["ep1"]["api_key"] == "drill-mode-disabled-no-outbound"
 
+
+def test_mail_recent_and_billing_summary_match_prod_schema_and_surface_errors(monkeypatch, tmp_path: Path):
+    import json
+    import sqlite3
+    import urllib.error
+    import urllib.request
+    from types import SimpleNamespace
+    from lite_agent.channels.api import ApiServer
+    from lite_agent.core.skill_engine import SkillEngine
+    from lite_agent.services.cron import CronService
+
+    db_path = tmp_path / "statements.db"
+    con = sqlite3.connect(str(db_path))
+    con.execute("""
+        CREATE TABLE email_summaries (
+            id INTEGER PRIMARY KEY, account_name TEXT, uid TEXT, sender TEXT,
+            subject TEXT, email_date TEXT, category TEXT, importance TEXT,
+            summary TEXT, status TEXT, processed_at TEXT, pushed INTEGER
+        )
+    """)
+    for i in range(1, 7):
+        con.execute(
+            "INSERT INTO email_summaries VALUES (?, 'qq', ?, 'a@b.com', ?, ?, 'bill', 'high', 'sum', 'done', '2026-12-10', 1)",
+            (i, str(i), f"Subj-{i}", f"2026-12-0{i} 10:00:00"),
+        )
+    con.execute("""
+        CREATE TABLE statements (
+            id INTEGER PRIMARY KEY, bank_code TEXT, due_date TEXT,
+            total_due REAL, is_paid INTEGER, statement_date TEXT, statement_month TEXT
+        )
+    """)
+    con.execute("INSERT INTO statements VALUES (1, 'CMB', '2026-12-25', 128.5, 0, '2026-12-05', '2026-12')")
+    con.commit()
+    con.close()
+
+    fake_agent = SimpleNamespace(
+        _config={
+            "user_session_db": str(tmp_path / "sessions.db"),
+            "task_specs": {"db_path": str(tmp_path / "task_specs.db")},
+        },
+        skill_engine=SkillEngine(tools={}, auto_load=False),
+        ledger=None,
+        route_registry=None,
+        cron=CronService(),
+    )
+    monkeypatch.setenv("MAIL_STATEMENT_DB_PATH", str(db_path))
+    srv = ApiServer({"api": {"enabled": True, "host": "127.0.0.1", "port": 0, "auth_token": "tok"}}, agent=fake_agent)
+    srv.start()
+    try:
+        port = srv.server.server_address[1]
+        hdrs = {"Authorization": "Bearer tok"}
+        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/mail/recent?limit=5", headers=hdrs), timeout=5) as r:
+            assert r.status == 200
+            body = json.loads(r.read().decode("utf-8"))
+            assert body["success"] is True
+            assert len(body["emails"]) == 5
+            assert body["emails"][0]["subject"] == "Subj-6"
+            assert body["emails"][0]["processed"] == 1
+            assert body["emails"][0]["status"] == "done"
+
+        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/billing/summary", headers=hdrs), timeout=5) as r:
+            assert r.status == 200
+            body = json.loads(r.read().decode("utf-8"))
+            assert body["success"] is True
+            assert body["health_status"] == "healthy"
+            assert body["total_statements"] == 1
+            assert body["unpaid_count"] == 1
+            assert body["total_unpaid_cny"] == 128.5
+            assert len(body["recent_statements"]) == 1
+
+        # 旧 schema (processed 列) 与缺金额/付款列的异常账单表校验
+        legacy_db = tmp_path / "legacy.db"
+        con_l = sqlite3.connect(str(legacy_db))
+        con_l.execute("""
+            CREATE TABLE email_summaries (
+                id INTEGER PRIMARY KEY, account_name TEXT, uid TEXT, sender TEXT,
+                subject TEXT, email_date TEXT, importance TEXT, category TEXT,
+                summary TEXT, processed INTEGER
+            )
+        """)
+        con_l.execute("INSERT INTO email_summaries VALUES (1, 'qq', '1', 'a@b.com', 'Legacy', '2026-12-01', 'normal', 'other', 's', 1)")
+        con_l.execute("CREATE TABLE statements (id INTEGER PRIMARY KEY, statement_date TEXT)")
+        con_l.commit()
+        con_l.close()
+        monkeypatch.setenv("MAIL_STATEMENT_DB_PATH", str(legacy_db))
+
+        with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/mail/recent?limit=5", headers=hdrs), timeout=5) as r:
+            body_l = json.loads(r.read().decode("utf-8"))
+            assert body_l["success"] is True
+            assert body_l["emails"][0]["processed"] == 1
+            assert body_l["emails"][0]["status"] == "done"
+
+        try:
+            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/billing/summary", headers=hdrs), timeout=5)
+            assert False, "missing required billing columns must return HTTP 500"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 500
+
+        # 缺库时返回 503 可观测错误，绝不静默返回 200 空列表
+        monkeypatch.setenv("MAIL_STATEMENT_DB_PATH", str(tmp_path / "missing.db"))
+        try:
+            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/api/v1/mail/recent?limit=5", headers=hdrs), timeout=5)
+            assert False, "missing db must not return HTTP 200"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 503
+    finally:
+        srv.stop()
+

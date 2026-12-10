@@ -22,6 +22,8 @@ REMOTE_HOST=""
 REMOTE_DIR="/home/liteagent/lite_agent/backup"
 DEST_DIR=""
 KEEP_BATCHES=3
+MAX_AGE_HOURS=24
+SOURCE_TZ="${BACKUP_SOURCE_TZ:-Asia/Shanghai}"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -29,8 +31,10 @@ while [ "$#" -gt 0 ]; do
         --remote-dir) REMOTE_DIR="${2:-}"; shift 2 ;;
         --dest) DEST_DIR="${2:-}"; shift 2 ;;
         --keep) KEEP_BATCHES="${2:-3}"; shift 2 ;;
+        --max-age-hours) MAX_AGE_HOURS="${2:-24}"; shift 2 ;;
+        --source-tz) SOURCE_TZ="${2:-Asia/Shanghai}"; shift 2 ;;
         -h|--help)
-            echo "用法: $0 --remote <ssh_host> [--remote-dir <dir>] --dest <local_dir> [--keep 3]"
+            echo "用法: $0 --remote <ssh_host> [--remote-dir <dir>] --dest <local_dir> [--keep 3] [--max-age-hours 24] [--source-tz Asia/Shanghai]"
             exit 0
             ;;
         *)
@@ -75,10 +79,71 @@ os.replace(tmp_link, link_path)
 ' "batches/$batch_id" "$DEST_ABS/current"
 }
 
+check_recovery_point_age() {
+    local manifest_path="$1"
+    local batch_id="$2"
+    "$PYTHON_BIN" -c '
+import json, sys
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+
+manifest_path, batch_id, max_age_str, source_tz_name = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+max_age = float(max_age_str)
+try:
+    source_tz = ZoneInfo(source_tz_name)
+except Exception:
+    if source_tz_name in ("Asia/Shanghai", "UTC+8", "+08:00"):
+        source_tz = timezone(timedelta(hours=8))
+    elif source_tz_name == "UTC":
+        source_tz = timezone.utc
+    else:
+        raise
+created_raw = ""
+try:
+    m = json.load(open(manifest_path, "r", encoding="utf-8"))
+    created_raw = str(m.get("created_at") or "").strip()
+except Exception:
+    created_raw = ""
+
+dt = None
+if created_raw:
+    try:
+        dt = datetime.fromisoformat(created_raw.replace("Z", "+00:00"))
+    except Exception:
+        dt = None
+if dt is None:
+    try:
+        dt = datetime.strptime(batch_id, "%Y%m%d_%H%M%S")
+        created_raw = dt.isoformat(timespec="seconds")
+    except Exception:
+        sys.stderr.write(f"❌ [STALE_BACKUP] 无法解析恢复点时间: batch={batch_id}\n")
+        sys.exit(6)
+
+# 旧清单无时区偏移时按已确认源端时区 (默认 Asia/Shanghai) 解析，统一转 UTC 计算年龄
+if dt.tzinfo is None:
+    dt = dt.replace(tzinfo=source_tz)
+dt_utc = dt.astimezone(timezone.utc)
+now_utc = datetime.now(timezone.utc)
+age_hours = (now_utc - dt_utc).total_seconds() / 3600.0
+ts_iso = dt.isoformat(timespec="seconds")
+print(f"📅 恢复点年龄: batch={batch_id} | created_at={ts_iso} | age={age_hours:.2f}h (阈值 <= {max_age:g}h)")
+if age_hours < -0.25:
+    sys.stderr.write(
+        f"⚠️ [CLOCK_SKEW] 恢复点时间超前当前时钟 {-age_hours:.2f}h，请检查源端/拉取端时区与时钟同步！\n"
+    )
+if age_hours > max_age:
+    sys.stderr.write(
+        f"❌ [STALE_BACKUP] 副本已过期: batch={batch_id} 年龄 {age_hours:.2f}h 超过 {max_age:g}h 阈值，请排查源端定时备份！\n"
+    )
+    sys.exit(6)
+' "$manifest_path" "$batch_id" "$MAX_AGE_HOURS" "$SOURCE_TZ"
+}
+
 if [ -f "$DEST_ABS/batches/$BATCH_ID/.verified" ]; then
     # 自愈：若上次在移入 batches/ 后、替换 current 软链前中断，重试时补齐原子切换
     atomic_switch_current "$BATCH_ID"
     echo "✅ 批次 $BATCH_ID 已在本地完整验证并确认 current 指向该批次 ($DEST_ABS/current)"
+    check_recovery_point_age "$DEST_ABS/batches/$BATCH_ID/$MANIFEST_NAME" "$BATCH_ID"
     exit 0
 fi
 
@@ -153,3 +218,6 @@ if [ "$COUNT" -gt "$KEEP_BATCHES" ]; then
         rm -rf "$DEST_ABS/batches/$old_b"
     done
 fi
+
+# 5. 校验恢复点年龄（超过 MAX_AGE_HOURS 报错退出 6，便于定时任务告警）
+check_recovery_point_age "$TARGET_BATCH/$MANIFEST_NAME" "$BATCH_ID"

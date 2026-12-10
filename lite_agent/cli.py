@@ -51,7 +51,10 @@ def _apply_runtime_env_overrides(config: Dict[str, Any], *, drill_mode: bool = F
             pc_cli_cfg["daemon_token"] = os.environ["LITE_AGENT_PC_CLI_DAEMON_TOKEN"].strip()
 
     if os.environ.get("LITE_AGENT_HTPASSWD_PATH"):
-        config["dashboard_htpasswd_path"] = os.environ["LITE_AGENT_HTPASSWD_PATH"].strip()
+        ht_val = os.environ["LITE_AGENT_HTPASSWD_PATH"].strip()
+        config["dashboard_htpasswd_path"] = ht_val
+        if isinstance(channels, dict) and isinstance(channels.get("api"), dict):
+            channels["api"]["dashboard_htpasswd_path"] = ht_val
 
     if os.environ.get("MAIL_STATEMENT_PARSER_DIR") or os.environ.get("LITE_AGENT_STATEMENT_DB_PATH"):
         billing_cfg = config.setdefault("billing", {})

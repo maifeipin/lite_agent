@@ -536,7 +536,11 @@ def handle_auth(http_handler: Any) -> None:
     cfg = getattr(api_srv, "config", {}) if api_srv else {}
     if not isinstance(cfg, dict):
         cfg = {}
-    htpasswd_path = cfg.get('dashboard_htpasswd_path', '/etc/nginx/conf.d/dashboard.htpasswd')
+    htpasswd_path = (
+        os.environ.get('LITE_AGENT_HTPASSWD_PATH', '').strip()
+        or cfg.get('dashboard_htpasswd_path')
+        or '/etc/nginx/conf.d/dashboard.htpasswd'
+    )
     if not os.path.exists(htpasswd_path):
         review_json(http_handler, {'success': False, 'error': '服务端配置错误'}, 500)
         return

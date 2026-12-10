@@ -417,6 +417,62 @@ def test_encrypted_config_bundle_uses_top_level_dashboard_htpasswd_path_and_bloc
     assert {prev_m.name, prev_core.name, prev_vw.name, prev_enc.name}.issubset(protected)
 
 
+def test_manifest_writes_tz_aware_created_at_and_cross_tz_age_check(tmp_path: Path):
+    """验证新清单写入带 UTC 偏移的 created_at，且拉取端跨时区计算旧/新清单年龄均准确触发 24h 阈值。"""
+    import shutil
+    from datetime import datetime, timedelta, timezone
+    from zoneinfo import ZoneInfo
+
+    backup_dir = tmp_path / "b"
+    backup_dir.mkdir()
+    f = backup_dir / "data_20261210_050000.zip"
+    f.write_bytes(b"ok")
+    m_path = Path(
+        backup_service._build_and_publish_manifest(
+            backup_dir=str(backup_dir),
+            batch_id="20261210_050000",
+            artifacts={"core": str(f)},
+            base_dir=str(tmp_path),
+            billing_dir=str(tmp_path),
+        )
+    )
+    m = json.loads(m_path.read_text(encoding="utf-8"))
+    parsed_dt = datetime.fromisoformat(m["created_at"])
+    assert parsed_dt.tzinfo is not None, f"created_at must include UTC offset: {m['created_at']}"
+
+    # 跨时区阈值测试：模拟拉取端 TZ=UTC，源端为 Asia/Shanghai (+08:00) 的旧版无偏移清单
+    tz_sh = timezone(timedelta(hours=8))
+    now_sh = datetime.now(tz_sh)
+    fresh_naive = (now_sh - timedelta(hours=23, minutes=30)).strftime("%Y-%m-%dT%H:%M:%S")
+    stale_naive = (now_sh - timedelta(hours=24, minutes=30)).strftime("%Y-%m-%dT%H:%M:%S")
+
+    check_code = (
+        "import json, sys\n"
+        "from datetime import datetime, timedelta, timezone\n"
+        "from zoneinfo import ZoneInfo\n"
+        "try:\n"
+        "    tz = ZoneInfo(sys.argv[3])\n"
+        "except Exception:\n"
+        "    tz = timezone(timedelta(hours=8)) if sys.argv[3] == 'Asia/Shanghai' else timezone.utc\n"
+        "m = json.load(open(sys.argv[1], 'r', encoding='utf-8'))\n"
+        "dt = datetime.fromisoformat(m['created_at'].replace('Z', '+00:00'))\n"
+        "if dt.tzinfo is None: dt = dt.replace(tzinfo=tz)\n"
+        "age = (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds() / 3600.0\n"
+        "sys.exit(6 if age > float(sys.argv[2]) else 0)\n"
+    )
+    fresh_m = tmp_path / "fresh.json"
+    stale_m = tmp_path / "stale.json"
+    fresh_m.write_text(json.dumps({"created_at": fresh_naive}), encoding="utf-8")
+    stale_m.write_text(json.dumps({"created_at": stale_naive}), encoding="utf-8")
+
+    env_utc = os.environ.copy()
+    env_utc["TZ"] = "UTC"
+    r_fresh = subprocess.run([sys.executable, "-c", check_code, str(fresh_m), "24", "Asia/Shanghai"], env=env_utc)
+    r_stale = subprocess.run([sys.executable, "-c", check_code, str(stale_m), "24", "Asia/Shanghai"], env=env_utc)
+    assert r_fresh.returncode == 0
+    assert r_stale.returncode == 6
+
+
 def test_manifest_preserves_nested_webmusic_relpath_and_separate_hedgedoc_keys(tmp_path: Path):
     backup_dir = tmp_path / "backup"
     (backup_dir / "webmusic_media").mkdir(parents=True)

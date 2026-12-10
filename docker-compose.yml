@@ -14,7 +14,7 @@ services:
     environment:
       TZ: Asia/Shanghai
       LITE_AGENT_MODE: ${LITE_AGENT_MODE:-full}
-      LITE_AGENT_PLUGINS: ${LITE_AGENT_PLUGINS:-mail_ops,billing,todo,pc_cli}
+      LITE_AGENT_PLUGINS: ${LITE_AGENT_PLUGINS:-mail_ops,billing,todo,pc_cli,review_meeting}
       LITE_AGENT_DATA_DIR: /app/data
       LITE_AGENT_HTPASSWD_PATH: /app/data/dashboard.htpasswd
       LITE_AGENT_API_HOST: 0.0.0.0
@@ -34,11 +34,13 @@ services:
     ports:
       - "${LITE_AGENT_BIND_HOST:-127.0.0.1}:8887:8887"
       - "${LITE_AGENT_BIND_HOST:-127.0.0.1}:8889:8889"
+    env_file:
+      - path: "${LITE_AGENT_ENV_FILE:-.env}"
+        required: false
     volumes:
       - "${LITE_AGENT_CONFIG_FILE:-./config.json}:/app/config.json:ro"
       - "${LITE_AGENT_CONFD_DIR:-./conf.d}:/app/conf.d:ro"
       - "${LITE_AGENT_DATA_HOST_DIR:-./data}:/app/data"
-      - "${MAIL_STATEMENT_PARSER_HOST_DIR:-./vendor/mail-statement-parser}:/app/vendor/mail-statement-parser:ro"
 
   # Tier 1 密码库（Vaultwarden）
   vaultwarden:

@@ -700,34 +700,46 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.send_error(500, f"分发 APK 失败: {e}")
 
     def _handle_mail_recent(self, query: str):
-        """获取最近邮件摘要列表 (支持移动端快速检索)。"""
+        """获取最近邮件摘要列表 (支持移动端快速检索；缺库或 SQL 异常返回明确错误码，禁止静默空列表)。"""
         from urllib.parse import parse_qs
         qs = parse_qs(query)
-        limit = min(int(qs.get('limit', [20])[0] or 20), 100)
+        limit = min(max(int(qs.get('limit', [20])[0] or 20), 1), 100)
         from lite_agent.integrations.mail.paths import get_statement_db_path
         db_path = get_statement_db_path()
+        if not os.path.exists(db_path):
+            self._send_json({"success": False, "error": f"statement db not found: {db_path}", "emails": []}, status=503)
+            return
         emails = []
-        if os.path.exists(db_path):
-            try:
-                from lite_agent.core.sqlite_utils import connect_sqlite
-                with connect_sqlite(db_path, row_factory=sqlite3.Row, close_on_exit=True) as conn:
-                    cur = conn.cursor()
-                    cur.execute("""
-                        SELECT es.id, es.account_name, es.uid, es.sender, es.subject,
-                               es.email_date, es.importance, es.category, es.summary, es.processed
-                        FROM email_summaries es
-                        ORDER BY es.email_date DESC, es.id DESC
-                        LIMIT ?
-                    """, (limit,))
-                    for row in cur.fetchall():
-                        emails.append(dict(row))
-            except Exception:
-                pass
+        try:
+            from lite_agent.core.sqlite_utils import connect_sqlite
+            with connect_sqlite(db_path, row_factory=sqlite3.Row, close_on_exit=True) as conn:
+                cur = conn.cursor()
+                cols = {r[1] for r in cur.execute("PRAGMA table_info(email_summaries)").fetchall()}
+                if not cols:
+                    self._send_json({"success": False, "error": "table email_summaries not found", "emails": []}, status=500)
+                    return
+                status_expr = "es.status" if "status" in cols else ("CASE WHEN es.processed THEN 'done' ELSE 'pending' END AS status" if "processed" in cols else "'' AS status")
+                processed_expr = "es.processed" if "processed" in cols else ("CASE WHEN es.status = 'done' THEN 1 ELSE 0 END AS processed" if "status" in cols else "0 AS processed")
+                processed_at_expr = "es.processed_at" if "processed_at" in cols else "NULL AS processed_at"
+                pushed_expr = "es.pushed" if "pushed" in cols else "0 AS pushed"
+                cur.execute(f"""
+                    SELECT es.id, es.account_name, es.uid, es.sender, es.subject,
+                           es.email_date, es.importance, es.category, es.summary,
+                           {processed_expr}, {status_expr}, {processed_at_expr}, {pushed_expr}
+                    FROM email_summaries es
+                    ORDER BY es.email_date DESC, es.id DESC
+                    LIMIT ?
+                """, (limit,))
+                for row in cur.fetchall():
+                    emails.append(dict(row))
+        except Exception as e:
+            self._send_json({"success": False, "error": str(e), "emails": []}, status=500)
+            return
 
         self._send_json({"success": True, "emails": emails})
 
     def _handle_billing_summary(self):
-        """获取账单汇总统计与最近账单。"""
+        """获取账单汇总统计与最近账单（兼容 total_due/is_paid/bank_code 与历史字段，异常可观测）。"""
         from lite_agent.integrations.mail.paths import get_statement_db_path
         db_path = get_statement_db_path()
         summary = {
@@ -738,33 +750,68 @@ class ApiHandler(BaseHTTPRequestHandler):
             "recent_statements": [],
             "health_status": "healthy"
         }
-        if os.path.exists(db_path):
-            try:
-                from lite_agent.core.sqlite_utils import connect_sqlite
-                with connect_sqlite(db_path, row_factory=sqlite3.Row, close_on_exit=True) as conn:
-                    cur = conn.cursor()
-                    tables = {r[0] for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-                    if 'statements' in tables:
-                        row_total = cur.execute("SELECT count(*) FROM statements").fetchone()
-                        summary["total_statements"] = row_total[0] if row_total else 0
+        if not os.path.exists(db_path):
+            summary["success"] = False
+            summary["health_status"] = f"missing_db: {db_path}"
+            summary["error"] = f"statement db not found: {db_path}"
+            self._send_json(summary, status=503)
+            return
+        try:
+            from lite_agent.core.sqlite_utils import connect_sqlite
+            with connect_sqlite(db_path, row_factory=sqlite3.Row, close_on_exit=True) as conn:
+                cur = conn.cursor()
+                cols = {r[1] for r in cur.execute("PRAGMA table_info(statements)").fetchall()}
+                if not cols:
+                    summary["success"] = False
+                    summary["health_status"] = "missing_table: statements"
+                    summary["error"] = "table statements not found"
+                    self._send_json(summary, status=500)
+                    return
 
-                        row_unpaid = cur.execute(
-                            "SELECT count(*), coalesce(sum(amount), 0) FROM statements WHERE paid = 0"
-                        ).fetchone()
-                        if row_unpaid:
-                            summary["unpaid_count"] = row_unpaid[0]
-                            summary["total_unpaid_cny"] = float(row_unpaid[1])
+                amount_col = "total_due" if "total_due" in cols else ("amount" if "amount" in cols else None)
+                paid_col = "is_paid" if "is_paid" in cols else ("paid" if "paid" in cols else None)
+                missing_cols = [
+                    name for name, col in (("total_due/amount", amount_col), ("is_paid/paid", paid_col))
+                    if col is None
+                ]
+                if missing_cols:
+                    err_msg = f"statements table missing required columns: {', '.join(missing_cols)}"
+                    summary["success"] = False
+                    summary["health_status"] = f"degraded: {err_msg}"
+                    summary["error"] = err_msg
+                    self._send_json(summary, status=500)
+                    return
+                bank_col = "bank_code" if "bank_code" in cols else ("bank" if "bank" in cols else "''")
+                card_expr = "card_number" if "card_number" in cols else "'' AS card_number"
+                currency_expr = "currency" if "currency" in cols else "'CNY' AS currency"
+                month_expr = "statement_month" if "statement_month" in cols else "'' AS statement_month"
 
-                        cur.execute("""
-                            SELECT id, bank, card_number, due_date, amount, currency, paid, statement_date
-                            FROM statements
-                            ORDER BY statement_date DESC, id DESC
-                            LIMIT 10
-                        """)
-                        for r in cur.fetchall():
-                            summary["recent_statements"].append(dict(r))
-            except Exception as e:
-                summary["health_status"] = f"degraded: {e}"
+                row_total = cur.execute("SELECT count(*) FROM statements").fetchone()
+                summary["total_statements"] = row_total[0] if row_total else 0
+
+                row_unpaid = cur.execute(
+                    f"SELECT count(*), coalesce(sum({amount_col}), 0) FROM statements WHERE coalesce({paid_col}, 0) = 0"
+                ).fetchone()
+                if row_unpaid:
+                    summary["unpaid_count"] = row_unpaid[0]
+                    summary["total_unpaid_cny"] = float(row_unpaid[1] or 0.0)
+
+                cur.execute(f"""
+                    SELECT id, {bank_col} AS bank, {card_expr}, due_date,
+                           {amount_col} AS amount, {currency_expr},
+                           {paid_col} AS paid, statement_date, {month_expr}
+                    FROM statements
+                    ORDER BY statement_date DESC, id DESC
+                    LIMIT 10
+                """)
+                for r in cur.fetchall():
+                    summary["recent_statements"].append(dict(r))
+        except Exception as e:
+            summary["success"] = False
+            summary["health_status"] = f"degraded: {e}"
+            summary["error"] = str(e)
+            self._send_json(summary, status=500)
+            return
 
         self._send_json(summary)
 

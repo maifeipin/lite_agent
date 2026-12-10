@@ -3,6 +3,8 @@ FROM python:3.12-slim
 
 ARG BUILD_SHA=docker
 ARG REQUIREMENTS_FILE=dev/requirements/tier1.txt
+ARG MAIL_PARSER_REPO=https://github.com/maifeipin/mail-statement-parser.git
+ARG MAIL_PARSER_SHA=67e7640a17c77bb6b93e257927152bfc637c4064
 ARG APP_UID=1000
 ARG APP_GID=1000
 
@@ -16,6 +18,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN apt-get update && apt-get install -y --no-install-recommends \
         ca-certificates \
         curl \
+        git \
         sqlite3 \
         tzdata \
     && rm -rf /var/lib/apt/lists/* \
@@ -26,6 +29,17 @@ WORKDIR /app
 
 COPY dev/requirements/ /app/dev/requirements/
 RUN pip install --no-cache-dir -r "/app/${REQUIREMENTS_FILE}"
+
+# 固定版本拉取 mail-statement-parser 并随主镜像交付，避免宿主机目录耦合
+RUN mkdir -p /app/vendor \
+    && git clone "${MAIL_PARSER_REPO}" /app/vendor/mail-statement-parser \
+    && git -C /app/vendor/mail-statement-parser checkout --detach "${MAIL_PARSER_SHA}" \
+    && test "$(git -C /app/vendor/mail-statement-parser rev-parse HEAD)" = "${MAIL_PARSER_SHA}" \
+    && echo "${MAIL_PARSER_SHA}" > /app/vendor/mail-statement-parser/.pinned_sha \
+    && rm -rf /app/vendor/mail-statement-parser/.git \
+    && if [ -f /app/vendor/mail-statement-parser/requirements.txt ]; then \
+         pip install --no-cache-dir -r /app/vendor/mail-statement-parser/requirements.txt; \
+       fi
 
 COPY main.py /app/main.py
 COPY lite_agent/ /app/lite_agent/
