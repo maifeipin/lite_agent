@@ -473,6 +473,266 @@ def test_manifest_writes_tz_aware_created_at_and_cross_tz_age_check(tmp_path: Pa
     assert r_stale.returncode == 6
 
 
+def test_backup_upload_failure_sends_high_priority_email_and_respects_drill_mode(monkeypatch):
+    from lite_agent.integrations.smtp.client import SMTPClient
+
+    sent_calls = []
+
+    def _fake_smtp_send(self, *, recipient, subject, text, html=None, sender_conn_factory=None):
+        sent_calls.append((recipient, subject, text))
+        return True
+
+    monkeypatch.setattr(SMTPClient, "send", _fake_smtp_send)
+    monkeypatch.setattr(
+        backup_service,
+        "load_config",
+        lambda: {
+            "output_delivery": {
+                "email": {
+                    "enabled": True,
+                    "recipient": "ops@example.com",
+                    "host": "smtp.example.com",
+                    "port": 465,
+                    "username": "bot@example.com",
+                    "password": "dummy",
+                }
+            }
+        },
+    )
+
+    # 生产模式：走真实 send_email_delivery 签名与路由，触发高优告警邮件并附带 bdpan 重新授权指引
+    monkeypatch.delenv("DRILL_MODE", raising=False)
+    ok = backup_service._notify_backup_upload_failure("20261210_030000", "需要 --auth-confirmed 授权")
+    assert ok is True
+    assert len(sent_calls) == 1
+    assert sent_calls[0][0] == "ops@example.com"
+    assert "[高优告警]" in sent_calls[0][1]
+    assert "bdpan login --auth-confirmed" in sent_calls[0][2]
+
+    # DRILL_MODE=1：严禁外发告警邮件
+    monkeypatch.setenv("DRILL_MODE", "1")
+    ok_drill = backup_service._notify_backup_upload_failure("20261210_030000", "network error")
+    assert ok_drill is False
+    assert len(sent_calls) == 1
+
+
+def test_bdpan_sync_rejects_not_exist_error_blocks_manifest_and_alerts_once(tmp_path: Path, monkeypatch):
+    import types
+    from lite_agent.integrations.smtp.client import SMTPClient
+
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir()
+    (backup_dir / "data_20261210_030000.zip").write_bytes(b"zip-bytes")
+    (backup_dir / "manifest_20261210_030000.json").write_text("{}", encoding="utf-8")
+
+    upload_status_file = tmp_path / "data" / "backup_upload_status.json"
+    log_file = tmp_path / "data" / "bdpan_sync.log"
+
+    upload_targets = []
+
+    def _fake_run(cmd, **kwargs):
+        if cmd[1] == "upload":
+            upload_targets.append(os.path.basename(cmd[2]))
+            return types.SimpleNamespace(returncode=1, stdout="", stderr="remote directory does not exist")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    sent_calls = []
+
+    def _fake_smtp_send(self, *, recipient, subject, text, html=None, sender_conn_factory=None):
+        sent_calls.append((recipient, subject, text))
+        return True
+
+    monkeypatch.delenv("DRILL_MODE", raising=False)
+    monkeypatch.setattr(backup_service, "_BDPAN_SYNC_LOG", str(log_file))
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/local/bin/bdpan" if name == "bdpan" else None)
+    monkeypatch.setattr("subprocess.run", _fake_run)
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    monkeypatch.setattr(SMTPClient, "send", _fake_smtp_send)
+    monkeypatch.setattr(
+        backup_service,
+        "load_config",
+        lambda: {
+            "output_delivery": {
+                "email": {
+                    "enabled": True,
+                    "recipient": "ops@example.com",
+                    "host": "smtp.example.com",
+                    "port": 465,
+                    "username": "bot@example.com",
+                    "password": "dummy",
+                }
+            }
+        },
+    )
+
+    # 通过真实 _ASYNC_UPLOAD_SCRIPT 链路触发 _bdpan_sync_dir -> 状态落盘 -> 告警邮件
+    script = backup_service._ASYNC_UPLOAD_SCRIPT
+    script = script.replace("__BASE_DIR__", repr(str(Path(__file__).resolve().parents[3])))
+    script = script.replace("__BACKUP_DIR__", repr(str(backup_dir)))
+    script = script.replace("__UPLOAD_STATUS_FILE__", repr(str(upload_status_file)))
+    script = script.replace("__BATCH_ID__", repr("20261210_030000"))
+    script = script.replace("__LOG_FILE__", repr(str(log_file)))
+    exec(compile(script, "<async_upload_test>", "exec"), {"__name__": "__main__"})
+
+    # 1. "remote directory does not exist" 绝不能被当作已存在跳过，且不得发布 manifest
+    assert "data_20261210_030000.zip" in upload_targets
+    assert "manifest_20261210_030000.json" not in upload_targets
+    # 2. 批次状态必须写入 failed
+    status_data = json.loads(upload_status_file.read_text(encoding="utf-8"))
+    assert status_data["backup_batch_id"] == "20261210_030000"
+    assert status_data["status"] == "failed"
+    assert "does not exist" in (status_data.get("error_message") or "")
+    # 3. 高优告警邮件恰好发送一次
+    assert len(sent_calls) == 1
+    assert "[高优告警]" in sent_calls[0][1]
+
+    # 4. 正向校验：明确的"文件已存在"仍应按跳过处理，并放行 manifest 发布
+    upload_targets_ok = []
+
+    def _fake_run_exists(cmd, **kwargs):
+        if cmd[1] == "upload":
+            fname = os.path.basename(cmd[2])
+            upload_targets_ok.append(fname)
+            if fname.startswith("data_"):
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="目标文件已存在")
+            return types.SimpleNamespace(returncode=0, stdout="ok", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("subprocess.run", _fake_run_exists)
+    ok_exists, _ = backup_service._bdpan_sync_dir(str(backup_dir))
+    assert ok_exists is True
+    assert "manifest_20261210_030000.json" in upload_targets_ok
+
+
+def test_do_backup_and_sync_popen_failure_marks_failed_and_alerts_once(tmp_path: Path, monkeypatch):
+    from lite_agent.integrations.smtp.client import SMTPClient
+
+    data_dir = tmp_path / "data"
+    backup_dir = tmp_path / "backup"
+    data_dir.mkdir()
+    backup_dir.mkdir()
+    (data_dir / "backup_status.json").write_text(
+        json.dumps({"backup_batch_id": "20261210_030500", "status": "ok"}),
+        encoding="utf-8",
+    )
+    log_file = data_dir / "bdpan_sync.log"
+
+    sent_calls = []
+
+    def _fake_smtp_send(self, *, recipient, subject, text, html=None, sender_conn_factory=None):
+        sent_calls.append((recipient, subject, text))
+        return True
+
+    def _fake_popen(*args, **kwargs):
+        raise OSError("spawn failed")
+
+    monkeypatch.delenv("DRILL_MODE", raising=False)
+    monkeypatch.setattr(backup_service, "_BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(backup_service, "_BDPAN_SYNC_LOG", str(log_file))
+    monkeypatch.setattr(backup_service, "do_backup", lambda: "✅ 本地备份成功")
+    monkeypatch.setattr("subprocess.Popen", _fake_popen)
+    monkeypatch.setattr(SMTPClient, "send", _fake_smtp_send)
+    monkeypatch.setattr(
+        backup_service,
+        "load_config",
+        lambda: {
+            "output_delivery": {
+                "email": {
+                    "enabled": True,
+                    "recipient": "ops@example.com",
+                    "host": "smtp.example.com",
+                    "port": 465,
+                    "username": "bot@example.com",
+                    "password": "dummy",
+                }
+            }
+        },
+    )
+
+    msg = backup_service.do_backup_and_sync()
+    assert "后台上传启动失败" in msg
+
+    upload_status = json.loads((data_dir / "backup_upload_status.json").read_text(encoding="utf-8"))
+    assert upload_status["backup_batch_id"] == "20261210_030500"
+    assert upload_status["status"] == "failed"
+    assert "spawn failed" in (upload_status.get("error_message") or "")
+
+    assert len(sent_calls) == 1
+    assert "[高优告警]" in sent_calls[0][1]
+    assert "spawn failed" in sent_calls[0][2]
+
+    log_text = log_file.read_text(encoding="utf-8")
+    assert "后台进程启动失败" in log_text
+    assert "ALERT_EMAIL: sent" in log_text
+
+
+def test_do_backup_and_sync_mkstemp_failure_marks_failed_and_alerts_once(tmp_path: Path, monkeypatch):
+    from lite_agent.integrations.smtp.client import SMTPClient
+
+    data_dir = tmp_path / "data"
+    backup_dir = tmp_path / "backup"
+    data_dir.mkdir()
+    backup_dir.mkdir()
+    (data_dir / "backup_status.json").write_text(
+        json.dumps({"backup_batch_id": "20261210_031000", "status": "ok"}),
+        encoding="utf-8",
+    )
+    log_file = data_dir / "bdpan_sync.log"
+
+    sent_calls = []
+
+    def _fake_smtp_send(self, *, recipient, subject, text, html=None, sender_conn_factory=None):
+        sent_calls.append((recipient, subject, text))
+        return True
+
+    import tempfile as _real_tempfile
+    _orig_mkstemp = _real_tempfile.mkstemp
+
+    def _fake_mkstemp(*args, **kwargs):
+        if kwargs.get("prefix") == "bdpan_async_":
+            raise PermissionError("tmp dir read-only")
+        return _orig_mkstemp(*args, **kwargs)
+
+    monkeypatch.delenv("DRILL_MODE", raising=False)
+    monkeypatch.setattr(backup_service, "_BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(backup_service, "_BDPAN_SYNC_LOG", str(log_file))
+    monkeypatch.setattr(backup_service, "do_backup", lambda: "✅ 本地备份成功")
+    monkeypatch.setattr("tempfile.mkstemp", _fake_mkstemp)
+    monkeypatch.setattr(SMTPClient, "send", _fake_smtp_send)
+    monkeypatch.setattr(
+        backup_service,
+        "load_config",
+        lambda: {
+            "output_delivery": {
+                "email": {
+                    "enabled": True,
+                    "recipient": "ops@example.com",
+                    "host": "smtp.example.com",
+                    "port": 465,
+                    "username": "bot@example.com",
+                    "password": "dummy",
+                }
+            }
+        },
+    )
+
+    msg = backup_service.do_backup_and_sync()
+    assert "后台上传启动失败" in msg
+
+    upload_status = json.loads((data_dir / "backup_upload_status.json").read_text(encoding="utf-8"))
+    assert upload_status["backup_batch_id"] == "20261210_031000"
+    assert upload_status["status"] == "failed"
+    assert "tmp dir read-only" in (upload_status.get("error_message") or "")
+
+    assert len(sent_calls) == 1
+    assert "[高优告警]" in sent_calls[0][1]
+    assert "tmp dir read-only" in sent_calls[0][2]
+
+    log_text = log_file.read_text(encoding="utf-8")
+    assert "后台进程启动失败" in log_text
+    assert "ALERT_EMAIL: sent" in log_text
+
+
 def test_manifest_preserves_nested_webmusic_relpath_and_separate_hedgedoc_keys(tmp_path: Path):
     backup_dir = tmp_path / "backup"
     (backup_dir / "webmusic_media").mkdir(parents=True)

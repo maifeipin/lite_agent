@@ -1149,6 +1149,22 @@ def _backup_halo() -> Optional[str]:
     return None
 
 
+def _is_remote_file_already_exists_error(err: str) -> bool:
+    """仅当错误信息明确表示目标文件已存在时返回 True，避免把 not exist / 不存在误判为成功。"""
+    if not err:
+        return False
+    low = err.lower()
+    if any(neg in low for neg in ("not exist", "doesn't exist", "does not exist")) or "不存在" in err:
+        return False
+    return (
+        "文件已存在" in err
+        or "已存在" in err
+        or "already exists" in low
+        or "already exist" in low
+        or "file exists" in low
+    )
+
+
 def _bdpan_sync_dir(backup_dir: str) -> Tuple[bool, str]:
     """用 bdpan CLI 按分类上传备份 zip 到百度网盘，返回 (success: bool, detail: str)"""
     from lite_agent.core.constants import is_drill_mode
@@ -1222,7 +1238,7 @@ def _bdpan_sync_dir(backup_dir: str) -> Tuple[bool, str]:
                     break
                 else:
                     err = result.stderr or result.stdout or f"exit code {result.returncode}"
-                    if "已存在" in err or "exist" in err.lower():
+                    if _is_remote_file_already_exists_error(err):
                         skipped.append(fname)
                         file_uploaded = True
                         break
@@ -1334,6 +1350,39 @@ def _write_upload_status(
     return True
 
 
+def _notify_backup_upload_failure(batch_id: str, detail: str) -> bool:
+    """备份云同步失败时发送高优告警邮件（DRILL_MODE 下严格拦截，绝不外发）。"""
+    from lite_agent.core.constants import is_drill_mode
+    if is_drill_mode():
+        return False
+    try:
+        from lite_agent.integrations.smtp.client import send_email_delivery
+        cfg = load_config() or {}
+        hint = ""
+        if "auth-confirmed" in detail or "未登录" in detail or "授权" in detail:
+            hint = (
+                "\n建议处理：\n"
+                "  ssh vps1 \"su -s /bin/bash liteagent -c '/usr/local/bin/bdpan login --auth-confirmed'\"\n"
+                "  在浏览器打开输出的授权链接完成确认后，执行一次 bdpan ls / 领取新 Token。\n"
+            )
+        body = (
+            f"【高优告警】Lite Agent 异地备份上传失败\n"
+            f"- 批次号: {batch_id}\n"
+            f"- 时间: {datetime.now().astimezone().isoformat(timespec='seconds')}\n"
+            f"- 失败详情: {detail}\n"
+            f"{hint}"
+        )
+        provider = send_email_delivery(
+            text=body,
+            config=cfg,
+            title=f"[高优告警] 异地备份上传失败 ({batch_id})",
+        )
+        return bool(provider)
+    except Exception as e:
+        print(f"  [backup_alert] 发送高优告警邮件失败: {e}")
+        return False
+
+
 _ASYNC_UPLOAD_SCRIPT = '''#!/usr/bin/env python3
 """异步上传脚本：由 do_backup_and_sync() 生成并后台执行"""
 import sys, os
@@ -1342,7 +1391,11 @@ from datetime import datetime
 os.environ["PATH"] = "/usr/local/bin:/usr/bin:/bin:" + os.environ.get("PATH", "")
 sys.path.insert(0, __BASE_DIR__)
 
-from lite_agent.features.sys_ops.backup_service import _bdpan_sync_dir, _write_upload_status
+from lite_agent.features.sys_ops.backup_service import (
+    _bdpan_sync_dir,
+    _notify_backup_upload_failure,
+    _write_upload_status,
+)
 
 backup_dir = __BACKUP_DIR__
 upload_status_file = __UPLOAD_STATUS_FILE__
@@ -1377,9 +1430,14 @@ try:
     success, detail = _bdpan_sync_dir(backup_dir)
     write_log(("SUCCESS" if success else "FAILED") + ": " + detail)
     update_status(success, detail)
+    if not success:
+        alerted = _notify_backup_upload_failure(batch_id, detail)
+        write_log("ALERT_EMAIL: " + ("sent" if alerted else "skipped_or_failed"))
 except Exception as e:
     write_log("ERROR: " + str(e))
     update_status(False, str(e))
+    alerted = _notify_backup_upload_failure(batch_id, str(e))
+    write_log("ALERT_EMAIL: " + ("sent" if alerted else "skipped_or_failed"))
 '''
 
 
@@ -1905,26 +1963,44 @@ def do_backup_and_sync() -> str:
     script = script.replace("__BATCH_ID__", repr(batch_id))
     script = script.replace("__LOG_FILE__", repr(log_file))
 
-    script_fd, script_path = tempfile.mkstemp(suffix="_upload.py", prefix="bdpan_async_")
-    with os.fdopen(script_fd, "w", encoding="utf-8") as f:
-        f.write(script)
-
+    script_path = None
     env = os.environ.copy()
     env["PATH"] = "/usr/local/bin:/usr/bin:/bin:" + env.get("PATH", "")
     try:
+        script_fd, script_path = tempfile.mkstemp(suffix="_upload.py", prefix="bdpan_async_")
+        with os.fdopen(script_fd, "w", encoding="utf-8") as f:
+            f.write(script)
         subprocess.Popen(
-            ["nohup", "python3", script_path],
+            [sys.executable, script_path],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             env=env,
-            start_new_session=True
+            start_new_session=True,
         )
     except Exception as e:
+        err_detail = f"后台进程启动失败: {e}"
+        try:
+            _write_upload_status(
+                upload_status_file,
+                batch_id,
+                status="failed",
+                error_message=err_detail[:500],
+                completion_time=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            )
+        except Exception:
+            pass
+        alerted = _notify_backup_upload_failure(batch_id, err_detail)
         try:
             os.makedirs(os.path.dirname(log_file), exist_ok=True)
             with open(log_file, "a", encoding="utf-8") as lf:
                 ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                lf.write(f"[{ts}] ERROR: 后台进程启动失败: {e}\n")
+                lf.write(f"[{ts}] ERROR: {err_detail}\n")
+                lf.write(f"[{ts}] ALERT_EMAIL: {'sent' if alerted else 'skipped_or_failed'}\n")
+        except Exception:
+            pass
+        try:
+            if script_path and os.path.exists(script_path):
+                os.remove(script_path)
         except Exception:
             pass
         return backup_result + f"\n\n📤 百度网盘同步: ⚠️ 后台上传启动失败: {e}"
@@ -1936,6 +2012,7 @@ __all__ = [
     "do_backup",
     "do_backup_and_sync",
     "_bdpan_sync_dir",
+    "_notify_backup_upload_failure",
     "_backup_vaultwarden",
     "_backup_vaultwarden_bundle",
     "_create_encrypted_config_bundle",
