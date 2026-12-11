@@ -3,8 +3,8 @@ FROM python:3.13-slim
 
 WORKDIR /app
 
-# 安装系统工具 (zip 用于真实备份测试验证，git 供格式防御测试使用) 与最小测试依赖
-RUN apt-get update && apt-get install -y --no-install-recommends zip git && rm -rf /var/lib/apt/lists/*
+# 安装系统工具 (zip/unzip/openssl/sqlite3 用于真实备份加密与还原测试验证，git 供格式防御测试使用) 与最小测试依赖
+RUN apt-get update && apt-get install -y --no-install-recommends zip unzip openssl sqlite3 git && rm -rf /var/lib/apt/lists/*
 COPY requirements-test.txt /tmp/requirements-test.txt
 RUN pip install --no-cache-dir -r /tmp/requirements-test.txt
 
