@@ -1017,16 +1017,32 @@ def _stage_core_backup_tree(
     return has_staged_content, sqlite_snapshots, failed_dbs, staged_non_db
 
 
-def _prune_old_archives(backup_dir: str, prefixes: Tuple[str, ...], keep_names: set) -> None:
-    """仅在新归档生成并验证成功后清理同前缀旧归档，且绝不删除 keep_names 中仍被依赖的恢复点。"""
+def _prune_old_archives(
+    backup_dir: str,
+    prefixes: Tuple[str, ...],
+    keep_names: set,
+    *,
+    min_age_seconds: float = 0.0,
+) -> None:
+    """仅在新归档生成并验证成功后清理同前缀旧归档，且绝不删除 keep_names 中仍被依赖的恢复点。
+
+    当 min_age_seconds > 0 时，额外保留修改时间距今不足该秒数的近期文件，避免短时间并发备份误删。
+    """
     if not os.path.isdir(backup_dir):
         return
+    now_ts = time.time() if min_age_seconds > 0 else 0.0
     for fname in os.listdir(backup_dir):
         if fname in keep_names:
             continue
         if fname.startswith(prefixes):
             fpath = os.path.join(backup_dir, fname)
             if os.path.isfile(fpath):
+                if min_age_seconds > 0:
+                    try:
+                        if (now_ts - os.path.getmtime(fpath)) < min_age_seconds:
+                            continue
+                    except OSError:
+                        continue
                 try:
                     os.remove(fpath)
                 except Exception:
@@ -1464,6 +1480,7 @@ def do_backup() -> str:
     }
     backup_files = []
     pending_prunes: List[Tuple[Tuple[str, ...], set]] = []
+    pending_subdir_prunes: List[Tuple[str, Tuple[str, ...], set, float]] = []
     total_size_mb = 0
     sqlite_snapshots: Dict[str, Any] = {}
     core_non_db_assets: List[str] = []
@@ -1513,6 +1530,7 @@ def do_backup() -> str:
         total_size_mb += os.path.getsize(media_dump) / (1024 * 1024)
         backup_files.append((media_dump, "webmusic_media"))
         checklist["webmusic_media_postgres"] = "OK"
+        pending_subdir_prunes.append((media_dir, ("webmusic_postgres_",), {os.path.basename(media_dump)}, 3600.0))
         print(f"  [webmusic_media] PostgreSQL dump: {os.path.getsize(media_dump) // 1024} KB")
     except Exception as e:
         if 'media_dump' in locals() and os.path.exists(media_dump) and os.path.getsize(media_dump) == 0:
@@ -1904,6 +1922,13 @@ def do_backup() -> str:
     protected_manifest_files = _collect_latest_manifest_referenced_files(backup_dir)
     for prefixes, keep_names in pending_prunes:
         _prune_old_archives(backup_dir, prefixes, set(keep_names) | protected_manifest_files)
+    for subdir, prefixes, keep_names, min_age_sec in pending_subdir_prunes:
+        _prune_old_archives(
+            subdir,
+            prefixes,
+            set(keep_names) | protected_manifest_files,
+            min_age_seconds=min_age_sec,
+        )
 
     has_abnormal = any(
         not (str(v) == "OK" or str(v).startswith("Skipped"))

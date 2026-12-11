@@ -733,6 +733,122 @@ def test_do_backup_and_sync_mkstemp_failure_marks_failed_and_alerts_once(tmp_pat
     assert "ALERT_EMAIL: sent" in log_text
 
 
+def test_prune_old_archives_rotates_webmusic_subdir_while_preserving_manifest_refs(tmp_path: Path):
+    backup_dir = tmp_path / "backup"
+    media_dir = backup_dir / "webmusic_media"
+    media_dir.mkdir(parents=True)
+
+    old_dump = media_dir / "webmusic_postgres_20260901_030000.dump"
+    prev_manifest_dump = media_dir / "webmusic_postgres_20261210_053734.dump"
+    new_dump = media_dir / "webmusic_postgres_20261211_030000.dump"
+    for p in (old_dump, prev_manifest_dump, new_dump):
+        p.write_bytes(b"dump-bytes")
+
+    # 模拟最新已发布 manifest 仍引用 prev_manifest_dump（例如新批次降级未发布 manifest）
+    (backup_dir / "manifest_20261210_053734.json").write_text(
+        json.dumps(
+            {
+                "batch_id": "20261210_053734",
+                "artifacts": {
+                    "webmusic_media": {
+                        "filename": prev_manifest_dump.name,
+                        "relpath": f"webmusic_media/{prev_manifest_dump.name}",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    protected = backup_service._collect_latest_manifest_referenced_files(str(backup_dir))
+    backup_service._prune_old_archives(
+        str(media_dir),
+        ("webmusic_postgres_",),
+        {new_dump.name} | protected,
+    )
+
+    assert not old_dump.exists()
+    assert prev_manifest_dump.exists()
+    assert new_dump.exists()
+
+
+def test_do_backup_degraded_run_rotates_webmusic_with_60min_window_and_manifest_guard(tmp_path: Path, monkeypatch):
+    import time
+    import types
+
+    data_dir = tmp_path / "data"
+    backup_dir = tmp_path / "backup"
+    media_dir = backup_dir / "webmusic_media"
+    data_dir.mkdir(parents=True)
+    media_dir.mkdir(parents=True)
+
+    now = time.time()
+    old_dump = media_dir / "webmusic_postgres_20260901_030000.dump"
+    prev_manifest_dump = media_dir / "webmusic_postgres_20261210_053734.dump"
+    recent_other_dump = media_dir / "webmusic_postgres_20261211_025500.dump"
+    for p in (old_dump, prev_manifest_dump, recent_other_dump):
+        p.write_bytes(b"dump-bytes")
+
+    # old_dump 与 prev_manifest_dump 均超过 60 分钟，recent_other_dump 在 60 分钟窗口内
+    os.utime(old_dump, (now - 7200, now - 7200))
+    os.utime(prev_manifest_dump, (now - 86400, now - 86400))
+    os.utime(recent_other_dump, (now - 300, now - 300))
+
+    # 上一份已发布 manifest 仍引用 prev_manifest_dump
+    (backup_dir / "manifest_20261210_053734.json").write_text(
+        json.dumps(
+            {
+                "batch_id": "20261210_053734",
+                "artifacts": {
+                    "webmusic_media": {
+                        "filename": prev_manifest_dump.name,
+                        "relpath": f"webmusic_media/{prev_manifest_dump.name}",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _fake_subprocess_run(cmd, **kwargs):
+        # 仅让 webmusic_media pg_dump 成功写入 stdout，其余外部依赖返回失败制造降级批次（不发布新 manifest）
+        if isinstance(cmd, list) and "pg_dump" in cmd:
+            stdout_handle = kwargs.get("stdout")
+            if stdout_handle is not None:
+                stdout_handle.write(b"PGDMP-new-batch-bytes")
+                stdout_handle.flush()
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        return types.SimpleNamespace(returncode=1, stdout="", stderr="degraded in test")
+
+    monkeypatch.delenv("DRILL_MODE", raising=False)
+    monkeypatch.setattr(backup_service, "_BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(backup_service, "_BILLING_DIR", str(tmp_path / "missing_billing"))
+    monkeypatch.setattr(backup_service, "_VAULTWARDEN_DATA", str(tmp_path / "missing_vw"))
+    monkeypatch.setattr(backup_service, "_backup_vaultwarden_bundle", lambda *a, **kw: {"ok": False, "error": "degraded in test"})
+    monkeypatch.setattr(backup_service, "_create_encrypted_config_bundle", lambda *a, **kw: {"ok": False, "skipped": False, "error": "missing passphrase"})
+    monkeypatch.setattr(backup_service, "_create_meili_dump", lambda *a, **kw: None)
+    monkeypatch.setattr(backup_service, "_backup_mongodb", lambda *a, **kw: None)
+    monkeypatch.setattr(backup_service, "_backup_hedgedoc", lambda *a, **kw: [])
+    monkeypatch.setattr(backup_service, "_backup_halo", lambda *a, **kw: None)
+    monkeypatch.setattr("subprocess.run", _fake_subprocess_run)
+
+    result_msg = backup_service.do_backup()
+    assert "降级" in result_msg or "失败" in result_msg or "完成" in result_msg
+
+    # 降级批次未发布新 manifest，但本批 webmusic dump 已生成
+    status_data = json.loads((data_dir / "backup_status.json").read_text(encoding="utf-8"))
+    assert status_data["manifest_file"] is None
+    assert status_data["backup_checklist"]["webmusic_media_postgres"] == "OK"
+    batch_id = status_data["backup_batch_id"]
+    new_dump = media_dir / f"webmusic_postgres_{batch_id}.dump"
+
+    # 验收：超龄且未被引用的 old_dump 被删；本批 dump、上一份 manifest 引用的 dump、60 分钟内近期 dump 均保留
+    assert not old_dump.exists()
+    assert new_dump.exists()
+    assert prev_manifest_dump.exists()
+    assert recent_other_dump.exists()
+
+
 def test_manifest_preserves_nested_webmusic_relpath_and_separate_hedgedoc_keys(tmp_path: Path):
     backup_dir = tmp_path / "backup"
     (backup_dir / "webmusic_media").mkdir(parents=True)
