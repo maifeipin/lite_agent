@@ -70,6 +70,8 @@ ALLOWED_AGENT_EXACT_FILES = {
     'scripts/export_core.py',
     'scripts/verify_core.py',
     'scripts/sync_web_static.sh',
+    'scripts/pull_offsite_backup.sh',
+    'scripts/restore_from_backup.sh',
     'lite_agent/integrations/phone_app/worker/README.md',
 }
 

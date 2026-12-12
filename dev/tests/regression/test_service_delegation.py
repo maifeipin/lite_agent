@@ -132,7 +132,8 @@ def test_web_clip_preserves_historical_keyword_arguments():
 def test_journal_preserves_historical_service_and_keyword_arguments():
     from lite_agent.skills import ops_logs
     from lite_agent.features.sys_ops import health_service
-    with patch.object(health_service.subprocess, 'run') as mock_run:
+    with patch('shutil.which', return_value='/usr/bin/journalctl'), \
+         patch.object(health_service.subprocess, 'run') as mock_run:
         mock_run.return_value.stdout = 'dummy log'
         mock_run.return_value.returncode = 0
         res = ops_logs.ops_read_journal(service_name='lite-agent', keyword='error', lines=20)

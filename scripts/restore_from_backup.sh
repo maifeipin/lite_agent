@@ -152,7 +152,10 @@ verify_archive_hash() {
         expected="$(awk '{print $1}' "${file}.sha256" | tr -d '[:space:]')"
     fi
     if [ -n "$expected" ]; then
-        if [ "${actual,,}" != "${expected,,}" ]; then
+        local actual_lc expected_lc
+        actual_lc="$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')"
+        expected_lc="$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')"
+        if [ "$actual_lc" != "$expected_lc" ]; then
             echo "❌ SHA-256 校验失败 ($file)！预期: $expected，实际: $actual" >&2
             exit 3
         fi

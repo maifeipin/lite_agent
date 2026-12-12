@@ -1151,6 +1151,7 @@ def test_two_batch_atomic_publish_pull_and_restore_end_to_end(monkeypatch, tmp_p
     assert vw2_res["ok"] is True
 
     monkeypatch.delenv("BACKUP_CONFIG_PASSPHRASE", raising=False)
+    monkeypatch.setenv("BACKUP_CONFIG_PASSPHRASE_FILE", str(tmp_path / "missing_passphrase"))
     enc2_res = backup_service._create_encrypted_config_bundle(
         base_dir=str(prod_base),
         out_enc_path=str(remote_backup_dir / f"config_enc_{b2}.tar.gz.enc"),

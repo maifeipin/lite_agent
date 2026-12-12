@@ -526,6 +526,103 @@ def test_ws_client_accepts_session_token_verifier():
         hub.close()
 
 
+def test_heartbeat_reconciles_turn_whose_finish_was_lost():
+    """turn.finished 在断线重连窗口丢失时，后续心跳不再上报该回合，Hub 应在宽限期后自动收尾，避免 Bot 永久 running。"""
+    repo = PcCliRepository(":memory:")
+    hub = PcCliHub(repo=repo)
+    try:
+        hello = {"node_id": "mac-1", "engines": ["agy"], "workspace_roots": ["/Users/demo"], "active_turns": []}
+        hub.handle_daemon_hello("conn_1", lambda _: None, hello)
+        ok_b, b_res = hub.create_bot(name="mac-agy", node_id="mac-1", engine="agy", cwd="/Users/demo")
+        assert ok_b is True
+        bot_id = b_res["bot"]["bot_id"]
+        ok_t, t_res = hub.start_turn(bot_id, "重启中枢")
+        assert ok_t is True
+        turn_id = t_res["turn"]["turn_id"]
+        hub._inflight_dispatches.pop(turn_id, None)
+
+        # 宽限期内：心跳未上报也不收尾
+        hub.handle_daemon_heartbeat("mac-1", {"active_turns": []}, conn_id="conn_1")
+        assert hub.repo.get_active_turn_for_bot(bot_id) is not None
+
+        # 心跳仍上报该回合：不收尾
+        with hub.repo._lock:
+            hub.repo._conn.execute("UPDATE cli_turns SET started_at = started_at - 120000 WHERE turn_id = ?", (turn_id,))
+            hub.repo._conn.commit()
+        hub.handle_daemon_heartbeat("mac-1", {"active_turns": [turn_id]}, conn_id="conn_1")
+        assert hub.repo.get_active_turn_for_bot(bot_id) is not None
+
+        # 旧连接迟到心跳绝不得误杀或篡改新连接已接管的回合
+        hub.handle_daemon_hello("conn_2", lambda _: None, {**hello, "active_turns": [turn_id]})
+        hub.handle_daemon_heartbeat("mac-1", {"active_turns": []}, conn_id="conn_1")
+        assert hub.repo.get_active_turn_for_bot(bot_id) is not None
+        assert hub._turn_conn_owners.get(turn_id) == "conn_2"
+
+        # 超过宽限且当前活跃连接不再上报：收尾并解锁 Bot
+        hub.handle_daemon_heartbeat("mac-1", {"active_turns": []}, conn_id="conn_2")
+        assert hub.repo.get_active_turn_for_bot(bot_id) is None
+        assert hub.repo.get_turn(turn_id)["status"] == TurnStatus.FAILED.value
+        assert hub.repo.get_bot(bot_id)["status"] == BotStatus.ERROR.value
+    finally:
+        hub.close()
+
+
+def test_daemon_routes_turn_finished_to_reconnected_ws(tmp_path):
+    """回合执行期间中枢重启重连后，Daemon 应通过新连接 _current_ws 发送 turn.finished，避免落入已断开的旧 ws。"""
+    import asyncio
+    from lite_agent.features.pc_cli.daemon.config import DaemonConfig
+    from lite_agent.features.pc_cli.daemon.daemon import PcCliDaemon
+    from lite_agent.features.pc_cli.daemon.adapters.base import TurnResult
+
+    class _SlowAdapter:
+        async def run_turn(self, **kwargs):
+            await kwargs["on_event"]("assistant_delta", {"text": "ok"})
+            return TurnResult(status="completed", native_session_id="sess_1")
+
+        async def cancel_turn(self, bot_id: str, turn_id: str) -> None:
+            pass
+
+    class _FakeWs:
+        def __init__(self, fail: bool = False):
+            self.fail = fail
+            self.sent = []
+
+        async def send_json(self, payload):
+            if self.fail:
+                raise ConnectionError("broken old ws")
+            self.sent.append(payload)
+
+    cfg = DaemonConfig(
+        hub_ws_url="ws://127.0.0.1:9/ws",
+        daemon_token="tok",
+        node_id="mac-1",
+        display_name="Mac",
+        workspace_roots=[str(tmp_path)],
+    )
+    daemon = PcCliDaemon(cfg, adapters={"agy": _SlowAdapter()})
+    old_ws = _FakeWs(fail=True)
+    new_ws = _FakeWs(fail=False)
+    daemon._current_ws = new_ws
+    try:
+        asyncio.run(
+            daemon._run_turn_task(
+                old_ws,
+                {
+                    "bot_id": "b1",
+                    "turn_id": "t1",
+                    "engine": "agy",
+                    "cwd": str(tmp_path),
+                    "prompt": "deploy",
+                },
+            )
+        )
+        types = [m["type"] for m in new_ws.sent]
+        assert types == ["turn.event", "turn.finished"]
+        assert new_ws.sent[-1]["status"] == "completed"
+    finally:
+        daemon.close()
+
+
 def test_daemon_restart_reconciles_orphaned_turns():
     """Daemon 进程重启重连时 node.hello 携带空 active_turns，Hub 应自动收尾孤儿 running 回合，解锁 Bot。"""
     repo = PcCliRepository(":memory:")

@@ -26,6 +26,7 @@ from lite_agent.features.pc_cli.contracts import (
     TurnStatus,
     VALID_DECISIONS,
     is_valid_model_name,
+    now_ms,
     resolve_bot_system_prompt,
 )
 from lite_agent.features.pc_cli.observations import observation_key, observation_snapshot
@@ -34,6 +35,9 @@ from lite_agent.features.pc_cli.repository import PcCliRepository
 logger = logging.getLogger("features.pc_cli.hub")
 
 SendFunc = Callable[[Dict[str, Any]], None]
+
+# 心跳对账宽限：回合启动不足该时长时不因心跳未上报而收尾（避免与派发/握手竞态误杀）
+HEARTBEAT_RECONCILE_GRACE_MS = 45_000
 
 
 class PcCliHub:
@@ -258,11 +262,15 @@ class PcCliHub:
         reported_active_turns: List[Any],
         *,
         new_conn_id: Optional[str] = None,
+        min_age_ms: int = 0,
+        err_msg: str = "守护进程已重启，原回合已中断",
     ) -> List[Tuple[str, Dict[str, Any]]]:
-        """调用方需已持有 self._lock：对账该节点孤儿活跃回合，返回待锁外广播的事件列表。"""
+        """调用方需已持有 self._lock：对账该节点孤儿活跃回合，返回待锁外广播的事件列表。
+
+        min_age_ms > 0 时仅收尾启动已超过该时长的回合（心跳对账用，避免误杀刚派发的回合）。
+        """
         reported_ids = {str(t) for t in reported_active_turns if t}
         reconciled_events: List[Tuple[str, Dict[str, Any]]] = []
-        err_msg = "守护进程已重启，原回合已中断"
         for bot in self.repo.list_bots(include_archived=True):
             if bot.get("node_id") != node_id:
                 continue
@@ -271,6 +279,8 @@ class PcCliHub:
             if not active:
                 continue
             turn_id = active["turn_id"]
+            if min_age_ms > 0 and now_ms() - int(active.get("started_at") or 0) < min_age_ms:
+                continue
             inflight_info = self._inflight_dispatches.get(turn_id)
             if turn_id in reported_ids:
                 if new_conn_id:
@@ -383,6 +393,25 @@ class PcCliHub:
         if not self._is_active_daemon_conn(node_id, conn_id):
             return
         self.repo.touch_node_heartbeat(node_id)
+        # 心跳对账：turn.finished 若在断线重连窗口中丢失（旧连接发送被吞），Hub 侧回合/Bot 会永久停留 running。
+        # 仅当心跳显式上报 active_turns 时对账，且只处理启动超过 HEARTBEAT_RECONCILE_GRACE_MS 的回合。
+        reported = payload.get("active_turns") if isinstance(payload, dict) else None
+        if not isinstance(reported, list):
+            return
+        with self._lock:
+            if not self._is_active_daemon_conn(node_id, conn_id):
+                return
+            events = self._reconcile_node_active_turns_locked(
+                node_id,
+                reported,
+                new_conn_id=conn_id,
+                min_age_ms=HEARTBEAT_RECONCILE_GRACE_MS,
+                err_msg="守护进程未再上报该回合（连接中断期间收尾事件丢失），已自动收尾",
+            )
+        for bot_id, ev in events:
+            self._broadcast_clients({"type": "bot.event", "bot_id": bot_id, "event": ev}, bot_id_filter=bot_id)
+        if events:
+            self._broadcast_clients({"type": "bots.updated", "bots": self.repo.list_bots()})
 
     def handle_daemon_turn_prepared(
         self,

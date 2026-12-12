@@ -169,6 +169,7 @@ class PcCliDaemon:
         self._staged_commits: Dict[str, asyncio.Future[bool]] = {}  # turn_id -> Future[committed]
         self._committed_turns: set[str] = set()  # 已收到 turn.commit、尚未收尾的 turn_id
         self._cancelled_turn_ids: "collections.OrderedDict[str, None]" = collections.OrderedDict()
+        self._current_ws: Optional[StdlibWsClient] = None
         self._stop_event = asyncio.Event()
         # 在载入配置时一次性固定白名单根目录身份（路径 + st_dev/st_ino + POSIX dir_fd），目录探测与执行前校验共用
         self._pinned_roots: list[PinnedWorkspaceRoot] = pin_workspace_roots(config.workspace_roots)
@@ -248,6 +249,7 @@ class PcCliDaemon:
                 "active_turns": self._snapshot_active_turns(),
                 "capabilities": ["turn_two_phase"],
             })
+            self._current_ws = ws
 
             async def _heartbeat() -> None:
                 while not self._stop_event.is_set():
@@ -279,6 +281,8 @@ class PcCliDaemon:
                     continue
                 await self._dispatch(ws, msg)
         finally:
+            if self._current_ws is ws:
+                self._current_ws = None
             # 断线时释放所有挂起中的审批等待与待提交阶段锁，默认拒绝（fail-closed）
             for aid, fut in list(self._pending_approvals.items()):
                 if not fut.done():
@@ -495,7 +499,8 @@ class PcCliDaemon:
                 self._active_engines[bot_id] = engine
                 try:
                     async def _on_event(event_type: str, payload: Dict[str, Any]) -> None:
-                        await ws.send_json({
+                        target_ws = self._current_ws or ws
+                        await target_ws.send_json({
                             "type": "turn.event",
                             "bot_id": bot_id,
                             "turn_id": turn_id,
@@ -510,7 +515,8 @@ class PcCliDaemon:
                         turn_key = (bot_id, turn_id)
                         self._turn_approval_ids.setdefault(turn_key, set()).add(aid)
                         try:
-                            await ws.send_json({
+                            target_ws = self._current_ws or ws
+                            await target_ws.send_json({
                                 "type": "turn.approval_request",
                                 "bot_id": bot_id,
                                 "turn_id": turn_id,
@@ -545,7 +551,7 @@ class PcCliDaemon:
                     )
                     if result.status == "failed":
                         logger.warning(f"回合执行失败 bot={bot_id} turn={turn_id} engine={engine}: {result.error}")
-                    await self._safe_send_json(ws, {
+                    await self._safe_send_json(self._current_ws or ws, {
                         "type": "turn.finished",
                         "bot_id": bot_id,
                         "turn_id": turn_id,
@@ -555,7 +561,7 @@ class PcCliDaemon:
                     })
                 except Exception as e:
                     logger.warning(f"回合执行异常 bot={bot_id} turn={turn_id} engine={engine}: {e}")
-                    await self._safe_send_json(ws, {
+                    await self._safe_send_json(self._current_ws or ws, {
                         "type": "turn.finished",
                         "bot_id": bot_id,
                         "turn_id": turn_id,
