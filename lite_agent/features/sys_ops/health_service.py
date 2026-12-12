@@ -459,6 +459,22 @@ def get_health_report() -> str:
                 report.append(f"💾 **数据备份**: {local_desc}")
                 report.append(f"   - ☁️ **云端同步**: {cloud_desc}")
 
+                try:
+                    from lite_agent.features.sys_ops.backup_service import check_bdpan_auth_status
+                    auth_info = check_bdpan_auth_status()
+                    auth_st = auth_info.get("status")
+                    auth_msg = auth_info.get("message") or ""
+                    if auth_st == "ok":
+                        report.append(f"   - 🔑 **网盘凭证**: ✅ {auth_msg}")
+                    elif auth_st == "expiring_soon":
+                        report.append(f"   - 🔑 **网盘凭证**: ⚠️ {auth_msg}")
+                    elif auth_st == "expired":
+                        report.append(f"   - 🔑 **网盘凭证**: ❌ {auth_msg}")
+                    else:
+                        report.append(f"   - 🔑 **网盘凭证**: ⚠️ {auth_msg}")
+                except Exception:
+                    pass
+
                 checklist = sdata.get("backup_checklist") or sdata.get("checklist", {})
                 checklist_desc = ", ".join(f"{k}: {v}" for k, v in checklist.items())
                 report.append(f"   - 📋 **备份清单**: {checklist_desc}")

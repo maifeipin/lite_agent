@@ -9,12 +9,20 @@ from datetime import datetime as real_datetime
 from unittest.mock import patch, MagicMock
 from lite_agent.features.sys_ops.backup_service import (
     _bdpan_sync_dir,
+    _commit_hedgedoc_uploads_state,
+    _compute_retry_backoff,
+    _compute_uploads_diff,
     _create_meili_dump,
     _clean_meili_dumps_after_archive,
     _is_excluded_core_entry,
+    _load_hedgedoc_uploads_state,
+    _notify_bdpan_auth_expiring,
+    _save_hedgedoc_uploads_pending,
     _snapshot_sqlite_db,
+    _split_file_if_large,
     _stage_core_backup_tree,
     _write_upload_status,
+    check_bdpan_auth_status,
     do_backup,
     do_backup_and_sync,
 )
@@ -658,3 +666,244 @@ class TestSysOpsBackup(unittest.TestCase):
             up3 = json.loads(open(upload_status_file, "r", encoding="utf-8").read())
             self.assertEqual(up3["status"], "success")
             self.assertEqual(up3["completion_time"], "2026-11-29 03:05:00")
+
+    def test_hedgedoc_uploads_diff_algorithm_and_deferred_commit(self):
+        """验证 HedgeDoc uploads 差异对比与延后提交：未完成全部上传前绝不提前推进已同步基线"""
+        synced = {
+            "a.png": {"size": 100, "mtime": 1000},
+            "b.png": {"size": 200, "mtime": 1000},
+            "old.png": {"size": 300, "mtime": 900},
+        }
+        current = {
+            "a.png": {"size": 100, "mtime": 1000},       # 未变化
+            "b.png": {"size": 250, "mtime": 1005},       # 大小/mtime 变化
+            "new.pdf": {"size": 500, "mtime": 1100},     # 新增
+        }
+        changed, deleted = _compute_uploads_diff(current, synced)
+        self.assertEqual(changed, ["b.png", "new.pdf"])
+        self.assertEqual(deleted, ["old.png"])
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            state_file = os.path.join(tmp_dir, "hedgedoc_uploads_state.json")
+            # 先写入旧基线
+            _save_hedgedoc_uploads_pending(
+                state_file,
+                batch_id="20261207_030000",
+                mode="full",
+                inventory=synced,
+                archive_names=["hedgedoc_uploads_20261207_030000.zip.part_001"],
+                changed_count=3,
+                deleted_files=[],
+            )
+            self.assertTrue(
+                _commit_hedgedoc_uploads_state(
+                    state_file,
+                    uploaded_or_skipped_names={"hedgedoc_uploads_20261207_030000.zip.part_001"},
+                )
+            )
+            # 新批次差异写入 pending
+            _save_hedgedoc_uploads_pending(
+                state_file,
+                batch_id="20261214_030000",
+                mode="diff",
+                inventory=current,
+                archive_names=[
+                    "hedgedoc_uploads_diff_20261214_030000.zip.part_001",
+                    "hedgedoc_uploads_diff_20261214_030000.zip.part_002",
+                ],
+                changed_count=2,
+                deleted_files=["old.png"],
+            )
+            # 仅上传成功 part_001 时绝不推进基线
+            self.assertFalse(
+                _commit_hedgedoc_uploads_state(
+                    state_file,
+                    uploaded_or_skipped_names={"hedgedoc_uploads_diff_20261214_030000.zip.part_001"},
+                )
+            )
+            st_mid = _load_hedgedoc_uploads_state(state_file)
+            self.assertEqual(st_mid["files"], synced)
+            self.assertEqual(st_mid["last_batch_id"], "20261207_030000")
+
+            # 两个分卷都成功后正式推进基线，保留原 baseline_batch_id
+            self.assertTrue(
+                _commit_hedgedoc_uploads_state(
+                    state_file,
+                    uploaded_or_skipped_names={
+                        "hedgedoc_uploads_diff_20261214_030000.zip.part_001",
+                        "hedgedoc_uploads_diff_20261214_030000.zip.part_002",
+                    },
+                )
+            )
+            st_final = _load_hedgedoc_uploads_state(state_file)
+            self.assertEqual(st_final["baseline_batch_id"], "20261207_030000")
+            self.assertEqual(st_final["last_mode"], "diff")
+            self.assertEqual(st_final["last_batch_id"], "20261214_030000")
+            self.assertEqual(st_final["files"], current)
+            self.assertNotIn("pending", st_final)
+
+    def test_split_file_if_large_and_bdpan_sync_parts(self):
+        """验证超大归档自动分卷、重组字节一致，且 _bdpan_sync_dir 正确归类上传并提交基线"""
+        with tempfile.TemporaryDirectory() as tmp_root:
+            data_dir = os.path.join(tmp_root, "data")
+            backup_dir = os.path.join(tmp_root, "backup")
+            os.makedirs(data_dir, exist_ok=True)
+            os.makedirs(backup_dir, exist_ok=True)
+
+            big_zip = os.path.join(backup_dir, "hedgedoc_uploads_20261214_030000.zip")
+            payload = (b"ABCDEF1234567890" * 200) + b"TAIL"  # 3204 bytes
+            with open(big_zip, "wb") as f:
+                f.write(payload)
+
+            parts = _split_file_if_large(big_zip, chunk_size_bytes=1200)
+            self.assertEqual(len(parts), 3)
+            self.assertFalse(os.path.exists(big_zip))
+            self.assertEqual(
+                [os.path.basename(p) for p in parts],
+                [
+                    "hedgedoc_uploads_20261214_030000.zip.part_001",
+                    "hedgedoc_uploads_20261214_030000.zip.part_002",
+                    "hedgedoc_uploads_20261214_030000.zip.part_003",
+                ],
+            )
+            merged = b"".join(open(p, "rb").read() for p in parts)
+            self.assertEqual(merged, payload)
+
+            state_file = os.path.join(data_dir, "hedgedoc_uploads_state.json")
+            _save_hedgedoc_uploads_pending(
+                state_file,
+                batch_id="20261214_030000",
+                mode="full",
+                inventory={"img.png": {"size": 3204, "mtime": 1234}},
+                archive_names=[os.path.basename(p) for p in parts],
+                changed_count=1,
+                deleted_files=[],
+            )
+
+            uploaded_remote_paths = []
+            def fake_run(cmd, **kwargs):
+                res = MagicMock()
+                res.returncode = 0
+                res.stderr = ""
+                if cmd[1] == "ls":
+                    res.stdout = "目录 0 B 2026-12-13 hedgedoc\n"
+                elif cmd[1] == "upload":
+                    uploaded_remote_paths.append(cmd[3])
+                    res.stdout = "ok"
+                else:
+                    res.stdout = ""
+                return res
+
+            with patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_root), \
+                 patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", os.path.join(data_dir, "bdpan.log")), \
+                 patch("subprocess.run", side_effect=fake_run), \
+                 patch("time.sleep", return_value=None), \
+                 patch("shutil.which", return_value="/fake/bdpan"):
+                ok, detail = _bdpan_sync_dir(backup_dir)
+
+            self.assertTrue(ok)
+            self.assertIn("上传 3 个", detail)
+            self.assertEqual(
+                uploaded_remote_paths,
+                [
+                    "lite-agent/hedgedoc/hedgedoc_uploads_20261214_030000.zip.part_001",
+                    "lite-agent/hedgedoc/hedgedoc_uploads_20261214_030000.zip.part_002",
+                    "lite-agent/hedgedoc/hedgedoc_uploads_20261214_030000.zip.part_003",
+                ],
+            )
+            st = _load_hedgedoc_uploads_state(state_file)
+            self.assertEqual(st.get("last_batch_id"), "20261214_030000")
+            self.assertEqual(st.get("files"), {"img.png": {"size": 3204, "mtime": 1234}})
+
+    def test_bdpan_sync_skips_existing_mkdir_and_uses_rate_limit_backoff(self):
+        """验证按需建目录（ls 命中时不盲调 mkdir）与 403 限流指数退避（30s -> 120s）"""
+        self.assertEqual(_compute_retry_backoff(0, 'Get "https://pan.baidu.com/403.html": stopped after 10 redirects'), 30.0)
+        self.assertEqual(_compute_retry_backoff(1, 'Get "https://pan.baidu.com/403.html": stopped after 10 redirects'), 120.0)
+        self.assertEqual(_compute_retry_backoff(0, "HTTP 504 Gateway Timeout"), 10.0)
+        self.assertEqual(_compute_retry_backoff(1, "HTTP 504 Gateway Timeout"), 30.0)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            fpath = os.path.join(tmp_dir, "halo_20261213_030000.zip")
+            with open(fpath, "wb") as f:
+                f.write(b"halo-data")
+
+            mkdir_calls = []
+            sleep_calls = []
+            attempts = 0
+
+            def fake_run(cmd, **kwargs):
+                nonlocal attempts
+                res = MagicMock()
+                if cmd[1] == "ls":
+                    res.returncode = 0
+                    res.stdout = "目录 0 B halo\n目录 0 B data\n"
+                    res.stderr = ""
+                elif cmd[1] == "mkdir":
+                    mkdir_calls.append(cmd[2])
+                    res.returncode = 0
+                    res.stdout = ""
+                    res.stderr = ""
+                elif cmd[1] == "upload":
+                    attempts += 1
+                    res.returncode = 1
+                    res.stdout = ""
+                    res.stderr = 'Get "https://pan.baidu.com/403.html": stopped after 10 redirects'
+                return res
+
+            with patch("subprocess.run", side_effect=fake_run), \
+                 patch("time.sleep", side_effect=lambda s: sleep_calls.append(s)), \
+                 patch("shutil.which", return_value="/fake/bdpan"), \
+                 patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", os.path.join(tmp_dir, "bdpan.log")):
+                ok, detail = _bdpan_sync_dir(tmp_dir)
+
+            self.assertFalse(ok)
+            self.assertEqual(mkdir_calls, [])  # halo 目录已在 ls 中存在，0 次 mkdir
+            self.assertEqual(attempts, 3)
+            self.assertEqual(sleep_calls, [30.0, 120.0])
+
+    def test_check_bdpan_auth_status_and_expiry_alert(self):
+        """验证 bdpan 凭证剩余有效期解析、临期/失效判断与每日去重告警"""
+        def _run_with_stdout(stdout_text, returncode=0):
+            res = MagicMock()
+            res.returncode = returncode
+            res.stdout = stdout_text
+            res.stderr = ""
+            return res
+
+        # 1. 正常 27 天 7 小时
+        with patch("subprocess.run", return_value=_run_with_stdout("✓ 已登录\n用户名: chenli_space\nToken 有效 (27 天 7 小时)\n")):
+            info_ok = check_bdpan_auth_status(warn_days=5, bdpan_bin="/fake/bdpan")
+        self.assertEqual(info_ok["status"], "ok")
+        self.assertTrue(info_ok["logged_in"])
+        self.assertEqual(info_ok["username"], "chenli_space")
+        self.assertFalse(info_ok["needs_warning"])
+        self.assertAlmostEqual(info_ok["remaining_days"], 27.29, places=2)
+
+        # 2. 临期 3 天 12 小时 (< 5 天)
+        with patch("subprocess.run", return_value=_run_with_stdout("✓ 已登录\n用户名: chenli_space\nToken 有效 (3 天 12 小时)\n")):
+            info_warn = check_bdpan_auth_status(warn_days=5, bdpan_bin="/fake/bdpan")
+        self.assertEqual(info_warn["status"], "expiring_soon")
+        self.assertTrue(info_warn["needs_warning"])
+        self.assertAlmostEqual(info_warn["remaining_days"], 3.5, places=2)
+
+        # 3. 失效 / 需要 --auth-confirmed
+        with patch("subprocess.run", return_value=_run_with_stdout("授权前请先确认安全须知，请添加 --auth-confirmed", returncode=1)):
+            info_exp = check_bdpan_auth_status(warn_days=5, bdpan_bin="/fake/bdpan")
+        self.assertEqual(info_exp["status"], "expired")
+        self.assertFalse(info_exp["logged_in"])
+        self.assertTrue(info_exp["needs_warning"])
+
+        # 4. 每日去重邮件提醒（且在 DRILL_MODE 下拦截）
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            alert_state = os.path.join(tmp_dir, "auth_alert_state.json")
+            with patch("lite_agent.integrations.smtp.client.send_email_delivery", return_value="smtp") as mock_send, \
+                 patch.dict(os.environ, {"DRILL_MODE": "0"}, clear=False):
+                self.assertTrue(_notify_bdpan_auth_expiring(info_warn, alert_state_file=alert_state))
+                # 同一天第二次应去重跳过
+                self.assertFalse(_notify_bdpan_auth_expiring(info_warn, alert_state_file=alert_state))
+                self.assertEqual(mock_send.call_count, 1)
+
+            with patch("lite_agent.integrations.smtp.client.send_email_delivery", return_value="smtp") as mock_send2, \
+                 patch.dict(os.environ, {"DRILL_MODE": "1"}, clear=False):
+                self.assertFalse(_notify_bdpan_auth_expiring(info_warn, alert_state_file=os.path.join(tmp_dir, "a2.json")))
+                self.assertEqual(mock_send2.call_count, 0)
