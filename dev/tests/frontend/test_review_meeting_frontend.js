@@ -383,7 +383,7 @@ function login() {
     const rawAppJs = fs.readFileSync('web_dashboard/mobile/app.js', 'utf8')
         .replace("'./vendor/vue.esm-browser.prod.js'", JSON.stringify(vueStubUrl))
         .replace(/from '\.\/store\.js\?v=\d+'/, `from ${JSON.stringify(storeAbsUrl)}`);
-    await import('data:text/javascript;base64,' + Buffer.from(rawAppJs).toString('base64'));
+    const appMod = await import('data:text/javascript;base64,' + Buffer.from(rawAppJs).toString('base64'));
 
     capturedSetup.loginUsername.value = 'admin';
     capturedSetup.loginPassword.value = 'secret';
@@ -632,5 +632,33 @@ function login() {
         delete globalThis.window.AndroidPcCliVoiceChannel;
     }
 
-    console.log('Meeting & PC CLI session frontend: 18 scenarios passed');
+    // 19: PC CLI 回复卡片外底部时间戳格式化与模板挂载契约（桌面 + 移动端）
+    const refNow = new Date(2026, 11, 13, 18, 30, 0);
+    const sameDayTs = new Date(2026, 11, 13, 7, 5, 9).getTime();
+    const crossDayTs = new Date(2026, 11, 12, 23, 18, 4).getTime();
+    const crossYearTs = new Date(2025, 0, 2, 9, 3, 7).getTime();
+    assert.equal(appMod.formatMessageTimestamp(sameDayTs, refNow), '07:05:09');
+    assert.equal(appMod.formatMessageTimestamp(crossDayTs, refNow), '12-12 23:18:04');
+    assert.equal(appMod.formatMessageTimestamp(crossYearTs, refNow), '2025-01-02 09:03:07');
+    assert.equal(appMod.formatFullMessageTimestamp(sameDayTs), '2026-12-13 07:05:09');
+    assert.equal(appMod.formatMessageTimestamp(0, refNow), '');
+
+    storeMod.store.activeBotId = 'bot_ts_test';
+    storeMod.store.eventsByBot.bot_ts_test = [
+        { seq_id: 1, bot_id: 'bot_ts_test', turn_id: 't1', event_type: 'user_message', payload: { text: 'hi' }, created_at: sameDayTs },
+        { seq_id: 2, bot_id: 'bot_ts_test', turn_id: 't1', event_type: 'assistant_message', payload: { text: 'hello' }, created_at: crossYearTs },
+    ];
+    const timelineItems = capturedSetup.activeTimeline.value;
+    assert.equal(timelineItems.length, 2);
+    assert.equal(timelineItems[0].kind, 'user');
+    assert.equal(timelineItems[0].timeText, undefined, 'user bubble should not carry assistant timestamp');
+    assert.equal(timelineItems[1].kind, 'assistant');
+    assert.equal(timelineItems[1].timeText, '2025-01-02 09:03:07');
+    assert.equal(timelineItems[1].fullTimeText, '2025-01-02 09:03:07');
+
+    const mobileHtml = fs.readFileSync('web_dashboard/mobile/index.html', 'utf8');
+    const timeSpanMatches = mobileHtml.match(/class="msg-time"/g) || [];
+    assert.equal(timeSpanMatches.length, 2, 'both desktop and mobile assistant cards must render .msg-time outside .msg-assistant');
+
+    console.log('Meeting & PC CLI session frontend: 19 scenarios passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

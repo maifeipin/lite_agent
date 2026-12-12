@@ -43,6 +43,38 @@ function escapeHtml(raw) {
     .replace(/"/g, '&quot;');
 }
 
+function _parseMessageDate(rawTs) {
+  if (rawTs === null || rawTs === undefined || rawTs === '') return null;
+  let ts = rawTs;
+  if (typeof ts === 'number' || (typeof ts === 'string' && /^\d+(\.\d+)?$/.test(ts.trim()))) {
+    const num = Number(ts);
+    if (!Number.isFinite(num) || num <= 0) return null;
+    ts = num < 1e11 ? num * 1000 : num;
+  }
+  const d = new Date(ts);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
+export function formatMessageTimestamp(rawTs, nowDate = new Date()) {
+  const d = _parseMessageDate(rawTs);
+  if (!d) return '';
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const hms = `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+  const sameYear = d.getFullYear() === nowDate.getFullYear();
+  const sameDay = sameYear && d.getMonth() === nowDate.getMonth() && d.getDate() === nowDate.getDate();
+  if (sameDay) return hms;
+  const md = `${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+  if (sameYear) return `${md} ${hms}`;
+  return `${d.getFullYear()}-${md} ${hms}`;
+}
+
+export function formatFullMessageTimestamp(rawTs) {
+  const d = _parseMessageDate(rawTs);
+  if (!d) return '';
+  const pad2 = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+
 function isSafeUrl(url) {
   const trimmed = String(url || '').trim();
   if (!trimmed) return false;
@@ -432,6 +464,9 @@ const app = createApp({
             seqId: ev.seq_id,
             turnId: ev.turn_id || '',
             sourceKey,
+            createdAt: ev.created_at || 0,
+            timeText: formatMessageTimestamp(ev.created_at),
+            fullTimeText: formatFullMessageTimestamp(ev.created_at),
           });
         } else if (ev.event_type === 'turn_status') {
           if (ev.turn_id) activeDeltaByTurn.delete(ev.turn_id);
