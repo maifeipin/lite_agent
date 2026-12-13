@@ -411,10 +411,9 @@ const app = createApp({
 
     const activeSessionId = computed(() => {
       if (!store.activeBotId) return null;
-      if (Object.prototype.hasOwnProperty.call(store.activeSessionByBot, store.activeBotId)) {
-        return store.activeSessionByBot[store.activeBotId];
-      }
-      return null;
+      // 必须直接通过属性读取触发 Vue 3 Proxy GET 依赖追踪（不能用 Object.prototype.hasOwnProperty）
+      const sid = store.activeSessionByBot[store.activeBotId];
+      return sid !== undefined ? sid : null;
     });
 
     const activeSessionObj = computed(() => {

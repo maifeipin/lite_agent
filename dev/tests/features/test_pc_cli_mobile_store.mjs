@@ -416,11 +416,24 @@ async function runTests() {
   assert.equal(cancelRequests.length, 1);
   assert.equal(cancelRequests[0].body.expected_turn_id, 'turn_live_1');
   console.log('PASS 7: cancel requires matched running session and running_turn_id from same bot snapshot');
+  // ---- 场景 8: 真实 Vue 3 响应式回归 —— 先读取未初始化 Bot 的 activeSessionId，再切入历史会话必须触发 computed 更新 ----
+  store.bots = [{ bot_id: 'bot_vue_react', name: 'ReactBot', engine: 'codex', status: 'idle', running_turn_id: null, running_session_id: null }];
+  store.activeBotId = 'bot_vue_react';
+  assert.equal(vm.activeSessionId.value, null);
+  assert.equal(vm.activeTimeline.value.length, 0);
+  store.eventsBySession['bot_vue_react::sess_hist_1'] = [
+    { seq_id: 1, bot_id: 'bot_vue_react', turn_id: 't1', session_id: 'sess_hist_1', event_type: 'user_message', payload: { text: '历史提问' }, created_at: 1000 },
+    { seq_id: 2, bot_id: 'bot_vue_react', turn_id: 't1', session_id: 'sess_hist_1', event_type: 'assistant_message', payload: { text: '历史回复' }, created_at: 1001 },
+  ];
+  setLocalActiveSession('bot_vue_react', 'sess_hist_1');
+  assert.equal(vm.activeSessionId.value, 'sess_hist_1', 'Vue 3 computed 必须响应新增的 activeSessionByBot key');
+  assert.equal(vm.activeTimeline.value.length, 2, '切入历史会话后 activeTimeline 必须立刻渲染历史消息');
+  console.log('PASS 8: Vue 3 reactivity updates activeSessionId and activeTimeline from empty key');
 }
 
 try {
   await runTests();
-  console.log('ALL MOBILE STORE & COMPONENT TESTS PASSED (7/7)');
+  console.log('ALL MOBILE STORE & COMPONENT TESTS PASSED (8/8)');
 } finally {
   globalThis.setInterval = origSetInterval;
 }
