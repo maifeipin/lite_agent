@@ -195,16 +195,12 @@ class PcCliHub:
                 )
             else:
                 # 兼容未上报 active_turns 的精简握手：仅迁移已完成派发的既有活跃回合，保留在途派发的旧连接归属以供 start_turn 拦截
-                for bot in self.repo.list_bots(include_archived=True):
-                    if bot.get("node_id") != node_id:
-                        continue
-                    active = self.repo.get_active_turn_for_bot(bot["bot_id"])
-                    if active:
-                        tid = active["turn_id"]
-                        inflight_info = self._inflight_dispatches.get(tid)
-                        inflight_conn = inflight_info.get("target_conn_id") if inflight_info else None
-                        if inflight_conn is None or inflight_conn == conn_id:
-                            self._turn_conn_owners[tid] = conn_id
+                for active in self.repo.list_active_turns_for_node(node_id):
+                    tid = active["turn_id"]
+                    inflight_info = self._inflight_dispatches.get(tid)
+                    inflight_conn = inflight_info.get("target_conn_id") if inflight_info else None
+                    if inflight_conn is None or inflight_conn == conn_id:
+                        self._turn_conn_owners[tid] = conn_id
             # 仅在对账完成后才注册新连接为可派发状态，防止新回合被握手快照误判为孤儿回合
             self._daemons[node_id] = (conn_id, send_fn)
             self._daemon_capabilities[node_id] = caps
@@ -271,13 +267,8 @@ class PcCliHub:
         """
         reported_ids = {str(t) for t in reported_active_turns if t}
         reconciled_events: List[Tuple[str, Dict[str, Any]]] = []
-        for bot in self.repo.list_bots(include_archived=True):
-            if bot.get("node_id") != node_id:
-                continue
-            bot_id = bot["bot_id"]
-            active = self.repo.get_active_turn_for_bot(bot_id)
-            if not active:
-                continue
+        for active in self.repo.list_active_turns_for_node(node_id):
+            bot_id = active["bot_id"]
             turn_id = active["turn_id"]
             if min_age_ms > 0 and now_ms() - int(active.get("started_at") or 0) < min_age_ms:
                 continue
@@ -305,7 +296,7 @@ class PcCliHub:
                 payload={
                     "status": TurnStatus.FAILED.value,
                     "error": err_msg,
-                    "native_session_id": bot.get("native_session_id"),
+                    "native_session_id": active.get("native_session_id"),
                 },
             )
             self.repo.set_bot_status(bot_id, BotStatus.ERROR.value, last_summary=err_msg)

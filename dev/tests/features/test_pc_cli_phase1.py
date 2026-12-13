@@ -623,6 +623,129 @@ def test_daemon_routes_turn_finished_to_reconnected_ws(tmp_path):
         daemon.close()
 
 
+def test_approval_during_disconnect_fails_closed_immediately(tmp_path):
+    """回归 P1：断线重连窗口产生的新审批请求必须立即 fail-closed 返回 deny，绝不可回退已关闭旧 ws 静默挂起 7200s。"""
+    import asyncio
+    from lite_agent.features.pc_cli.daemon._ws_client import StdlibWsClient
+    from lite_agent.features.pc_cli.daemon.adapters.base import TurnResult
+    from lite_agent.features.pc_cli.daemon.config import DaemonConfig
+    from lite_agent.features.pc_cli.daemon.daemon import PcCliDaemon
+
+    decisions: list[str] = []
+
+    class _ApprovalAdapter:
+        async def run_turn(self, **kwargs):
+            dec = await kwargs["on_approval"]({"approval_id": "appr_disc_1", "tool_name": "run_command"})
+            decisions.append(dec)
+            return TurnResult(status="completed", native_session_id="sess_disc")
+
+        async def cancel_turn(self, bot_id: str, turn_id: str) -> None:
+            pass
+
+    cfg = DaemonConfig(
+        hub_ws_url="ws://127.0.0.1:9/ws",
+        daemon_token="tok",
+        node_id="mac-1",
+        display_name="Mac",
+        workspace_roots=[str(tmp_path)],
+        turn_timeout_sec=7200.0,
+    )
+    daemon = PcCliDaemon(cfg, adapters={"agy": _ApprovalAdapter()})
+    # 使用真实 StdlibWsClient 已关闭实例（send_frame 对 _closed=True 静默返回、不抛异常）
+    closed_real_ws = StdlibWsClient(reader=None, writer=None)  # type: ignore[arg-type]
+    closed_real_ws._closed = True
+    # 场景 A：run_once 管理模式下已断线（_ws_managed=True, _current_ws=None）
+    daemon._ws_managed = True
+    daemon._current_ws = None
+    try:
+        asyncio.run(
+            asyncio.wait_for(
+                daemon._run_turn_task(
+                    closed_real_ws,
+                    {"bot_id": "b1", "turn_id": "t_disc_a", "engine": "agy", "cwd": str(tmp_path), "prompt": "p"},
+                ),
+                timeout=1.0,
+            )
+        )
+        assert decisions == ["deny"]
+        assert daemon._pending_approvals == {}
+
+        # 场景 B：send_json 发送瞬间连接刚好断开（send_frame 静默返回但 _closed 变为 True 且 _current_ws 清空）
+        decisions.clear()
+
+        class _MidSendClosingWs:
+            def __init__(self):
+                self._closed = False
+
+            async def send_json(self, payload):
+                if payload.get("type") == "turn.approval_request":
+                    self._closed = True
+                    daemon._current_ws = None
+
+        closing_ws = _MidSendClosingWs()
+        daemon._current_ws = closing_ws  # type: ignore[assignment]
+        asyncio.run(
+            asyncio.wait_for(
+                daemon._run_turn_task(
+                    closed_real_ws,
+                    {"bot_id": "b1", "turn_id": "t_disc_b", "engine": "agy", "cwd": str(tmp_path), "prompt": "p"},
+                ),
+                timeout=1.0,
+            )
+        )
+        assert decisions == ["deny"]
+        assert daemon._pending_approvals == {}
+    finally:
+        daemon.close()
+
+
+def test_heartbeat_uses_single_node_join_without_full_bot_scan():
+    """回归 P2：心跳与握手对账通过单次 JOIN 查询当前节点活跃回合，不执行全量 list_bots 扫描。"""
+    from unittest.mock import patch
+
+    repo = PcCliRepository(":memory:")
+    hub = PcCliHub(repo=repo)
+    try:
+        hello1 = {"node_id": "mac-1", "engines": ["agy"], "workspace_roots": ["/Users/demo"], "active_turns": []}
+        hello2 = {"node_id": "win-1", "engines": ["agy"], "workspace_roots": ["C:\\demo"], "active_turns": []}
+        hub.handle_daemon_hello("c_mac", lambda _: None, hello1)
+        hub.handle_daemon_hello("c_win", lambda _: None, hello2)
+
+        _, b1 = hub.create_bot(name="mac-active", node_id="mac-1", engine="agy", cwd="/Users/demo")
+        _, b2 = hub.create_bot(name="mac-idle", node_id="mac-1", engine="agy", cwd="/Users/demo")
+        _, b3 = hub.create_bot(name="win-active", node_id="win-1", engine="agy", cwd="C:\\demo")
+        ok1, t1 = hub.start_turn(b1["bot"]["bot_id"], "task 1")
+        ok3, t3 = hub.start_turn(b3["bot"]["bot_id"], "task 3")
+        assert ok1 and ok3
+
+        mac_active = repo.list_active_turns_for_node("mac-1")
+        assert [r["turn_id"] for r in mac_active] == [t1["turn"]["turn_id"]]
+        assert mac_active[0]["bot_id"] == b1["bot"]["bot_id"]
+        assert b2["bot"]["bot_id"] not in {r["bot_id"] for r in mac_active}
+        assert t3["turn"]["turn_id"] not in {r["turn_id"] for r in mac_active}
+
+        with patch.object(repo, "list_bots", side_effect=AssertionError("heartbeat must not scan all bots")):
+            hub.handle_daemon_heartbeat("mac-1", {"active_turns": [t1["turn"]["turn_id"]]}, conn_id="c_mac")
+
+        plan_rows = repo._conn.execute(
+            """
+            EXPLAIN QUERY PLAN
+            SELECT t.turn_id, t.bot_id, t.status, t.started_at, b.native_session_id
+            FROM cli_turns t
+            JOIN cli_bots b ON b.bot_id = t.bot_id
+            WHERE b.node_id = ?
+              AND t.status IN ('queued', 'running')
+            ORDER BY t.started_at DESC
+            """,
+            ("mac-1",),
+        ).fetchall()
+        plan_details = " | ".join(str(r[-1]) for r in plan_rows)
+        assert "idx_cli_bots_node_bot" in plan_details, plan_details
+        assert "SCAN b" not in plan_details and "SCAN cli_bots" not in plan_details, plan_details
+    finally:
+        hub.close()
+
+
 def test_daemon_restart_reconciles_orphaned_turns():
     """Daemon 进程重启重连时 node.hello 携带空 active_turns，Hub 应自动收尾孤儿 running 回合，解锁 Bot。"""
     repo = PcCliRepository(":memory:")

@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS cli_bots (
     updated_at INTEGER NOT NULL
 );
 
+CREATE INDEX IF NOT EXISTS idx_cli_bots_node_bot ON cli_bots(node_id, bot_id);
+
 CREATE TABLE IF NOT EXISTS cli_turns (
     turn_id TEXT PRIMARY KEY,
     bot_id TEXT NOT NULL,
@@ -528,6 +530,27 @@ class PcCliRepository:
                 (bot_id,),
             ).fetchone()
             return dict(row) if row else None
+
+    def list_active_turns_for_node(self, node_id: str) -> List[Dict[str, Any]]:
+        """单次 JOIN 查询指定节点当前所有 queued/running 活跃回合（供握手与心跳对账复用，避免扫描全量 Bot）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT
+                    t.turn_id,
+                    t.bot_id,
+                    t.status,
+                    t.started_at,
+                    b.native_session_id
+                FROM cli_turns t
+                JOIN cli_bots b ON b.bot_id = t.bot_id
+                WHERE b.node_id = ?
+                  AND t.status IN ('queued', 'running')
+                ORDER BY t.started_at DESC
+                """,
+                (node_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def finish_turn(
         self,

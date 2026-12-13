@@ -642,19 +642,28 @@ function login() {
     assert.equal(appMod.formatMessageTimestamp(crossYearTs, refNow), '2025-01-02 09:03:07');
     assert.equal(appMod.formatFullMessageTimestamp(sameDayTs), '2026-12-13 07:05:09');
     assert.equal(appMod.formatMessageTimestamp(0, refNow), '');
+    assert.equal(appMod.getLocalDayKey(refNow), '2026-12-13');
 
     storeMod.store.activeBotId = 'bot_ts_test';
     storeMod.store.eventsByBot.bot_ts_test = [
         { seq_id: 1, bot_id: 'bot_ts_test', turn_id: 't1', event_type: 'user_message', payload: { text: 'hi' }, created_at: sameDayTs },
-        { seq_id: 2, bot_id: 'bot_ts_test', turn_id: 't1', event_type: 'assistant_message', payload: { text: 'hello' }, created_at: crossYearTs },
+        { seq_id: 2, bot_id: 'bot_ts_test', turn_id: 't1', event_type: 'assistant_message', payload: { text: 'today reply' }, created_at: sameDayTs },
+        { seq_id: 3, bot_id: 'bot_ts_test', turn_id: 't1', event_type: 'assistant_message', payload: { text: 'old reply' }, created_at: crossYearTs },
     ];
-    const timelineItems = capturedSetup.activeTimeline.value;
-    assert.equal(timelineItems.length, 2);
+    capturedSetup.currentDayKey.value = '2026-12-13';
+    let timelineItems = capturedSetup.activeTimeline.value;
+    assert.equal(timelineItems.length, 3);
     assert.equal(timelineItems[0].kind, 'user');
     assert.equal(timelineItems[0].timeText, undefined, 'user bubble should not carry assistant timestamp');
     assert.equal(timelineItems[1].kind, 'assistant');
-    assert.equal(timelineItems[1].timeText, '2025-01-02 09:03:07');
-    assert.equal(timelineItems[1].fullTimeText, '2025-01-02 09:03:07');
+    assert.equal(timelineItems[1].timeText, '07:05:09', 'same-day assistant reply shows HH:mm:ss');
+    assert.equal(timelineItems[2].timeText, '2025-01-02 09:03:07');
+    assert.equal(timelineItems[2].fullTimeText, '2025-01-02 09:03:07');
+
+    // 跨午夜响应式刷新：无新消息到达时，日期标记推进到次日应自动从 HH:mm:ss 切换为 MM-DD HH:mm:ss
+    capturedSetup.currentDayKey.value = '2026-12-14';
+    timelineItems = capturedSetup.activeTimeline.value;
+    assert.equal(timelineItems[1].timeText, '12-13 07:05:09', 'cross-midnight rollover updates HH:mm:ss to MM-DD HH:mm:ss');
 
     const mobileHtml = fs.readFileSync('web_dashboard/mobile/index.html', 'utf8');
     const timeSpanMatches = mobileHtml.match(/class="msg-time"/g) || [];

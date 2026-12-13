@@ -170,6 +170,7 @@ class PcCliDaemon:
         self._committed_turns: set[str] = set()  # 已收到 turn.commit、尚未收尾的 turn_id
         self._cancelled_turn_ids: "collections.OrderedDict[str, None]" = collections.OrderedDict()
         self._current_ws: Optional[StdlibWsClient] = None
+        self._ws_managed: bool = False
         self._stop_event = asyncio.Event()
         # 在载入配置时一次性固定白名单根目录身份（路径 + st_dev/st_ino + POSIX dir_fd），目录探测与执行前校验共用
         self._pinned_roots: list[PinnedWorkspaceRoot] = pin_workspace_roots(config.workspace_roots)
@@ -187,7 +188,27 @@ class PcCliDaemon:
         return list(dict.fromkeys([*self._active_turns.values(), *self._committed_turns]))
 
     @staticmethod
-    async def _safe_send_json(ws: StdlibWsClient, payload: Dict[str, Any]) -> None:
+    def _is_ws_usable(candidate: Optional[StdlibWsClient]) -> bool:
+        if candidate is None:
+            return False
+        if getattr(candidate, "_closed", False):
+            return False
+        writer = getattr(candidate, "writer", None)
+        if writer is not None and hasattr(writer, "is_closing") and writer.is_closing():
+            return False
+        return True
+
+    def _resolve_turn_ws(self, fallback_ws: StdlibWsClient) -> Optional[StdlibWsClient]:
+        if self._current_ws is not None:
+            return self._current_ws if self._is_ws_usable(self._current_ws) else None
+        if self._ws_managed:
+            return None
+        return fallback_ws if self._is_ws_usable(fallback_ws) else None
+
+    @staticmethod
+    async def _safe_send_json(ws: Optional[StdlibWsClient], payload: Dict[str, Any]) -> None:
+        if ws is None:
+            return
         try:
             await ws.send_json(payload)
         except Exception:
@@ -222,6 +243,7 @@ class PcCliDaemon:
     async def run_once(self) -> None:
         if not self.config.daemon_token:
             raise ValueError("未配置 PC_CLI_DAEMON_TOKEN，拒绝连接中枢")
+        self._ws_managed = True
         ws = await StdlibWsClient.connect(
             self.config.hub_ws_url,
             headers={"Authorization": f"Bearer {self.config.daemon_token}"},
@@ -499,32 +521,47 @@ class PcCliDaemon:
                 self._active_engines[bot_id] = engine
                 try:
                     async def _on_event(event_type: str, payload: Dict[str, Any]) -> None:
-                        target_ws = self._current_ws or ws
-                        await target_ws.send_json({
-                            "type": "turn.event",
-                            "bot_id": bot_id,
-                            "turn_id": turn_id,
-                            "event_type": event_type,
-                            "payload": payload,
-                        })
+                        target_ws = self._resolve_turn_ws(ws)
+                        if target_ws is not None:
+                            await self._safe_send_json(target_ws, {
+                                "type": "turn.event",
+                                "bot_id": bot_id,
+                                "turn_id": turn_id,
+                                "event_type": event_type,
+                                "payload": payload,
+                            })
 
                     async def _on_approval(req: Dict[str, Any]) -> str:
+                        target_ws = self._resolve_turn_ws(ws)
+                        if target_ws is None:
+                            logger.warning(f"审批请求拒绝（当前无可用中枢连接）: bot={bot_id} turn={turn_id}")
+                            return "deny"
                         aid = str(req.get("approval_id") or f"appr_{uuid.uuid4().hex[:12]}")
                         fut: asyncio.Future[str] = asyncio.get_running_loop().create_future()
                         self._pending_approvals[aid] = fut
                         turn_key = (bot_id, turn_id)
                         self._turn_approval_ids.setdefault(turn_key, set()).add(aid)
                         try:
-                            target_ws = self._current_ws or ws
-                            await target_ws.send_json({
-                                "type": "turn.approval_request",
-                                "bot_id": bot_id,
-                                "turn_id": turn_id,
-                                "approval_id": aid,
-                                "tool_name": str(req.get("tool_name") or "tool"),
-                                "summary": str(req.get("summary") or "请求执行敏感操作"),
-                                "raw_request": req.get("raw_request") or {},
-                            })
+                            try:
+                                await target_ws.send_json({
+                                    "type": "turn.approval_request",
+                                    "bot_id": bot_id,
+                                    "turn_id": turn_id,
+                                    "approval_id": aid,
+                                    "tool_name": str(req.get("tool_name") or "tool"),
+                                    "summary": str(req.get("summary") or "请求执行敏感操作"),
+                                    "raw_request": req.get("raw_request") or {},
+                                })
+                            except Exception as send_err:
+                                logger.warning(f"审批请求发送失败，默认拒绝: bot={bot_id} turn={turn_id} err={send_err}")
+                                return "deny"
+                            # 发送期间连接若已关闭（StdlibWsClient.send_frame 对已关闭连接静默返回）或已切换，立即 fail-closed
+                            if not fut.done() and (
+                                not self._is_ws_usable(target_ws)
+                                or (self._ws_managed and self._current_ws is not target_ws)
+                            ):
+                                logger.warning(f"审批请求发送窗口连接已断开，默认拒绝: bot={bot_id} turn={turn_id}")
+                                return "deny"
                             return await asyncio.wait_for(fut, timeout=self.config.turn_timeout_sec)
                         except asyncio.TimeoutError:
                             return "deny"
@@ -551,7 +588,7 @@ class PcCliDaemon:
                     )
                     if result.status == "failed":
                         logger.warning(f"回合执行失败 bot={bot_id} turn={turn_id} engine={engine}: {result.error}")
-                    await self._safe_send_json(self._current_ws or ws, {
+                    await self._safe_send_json(self._resolve_turn_ws(ws), {
                         "type": "turn.finished",
                         "bot_id": bot_id,
                         "turn_id": turn_id,
@@ -561,7 +598,7 @@ class PcCliDaemon:
                     })
                 except Exception as e:
                     logger.warning(f"回合执行异常 bot={bot_id} turn={turn_id} engine={engine}: {e}")
-                    await self._safe_send_json(self._current_ws or ws, {
+                    await self._safe_send_json(self._resolve_turn_ws(ws), {
                         "type": "turn.finished",
                         "bot_id": bot_id,
                         "turn_id": turn_id,

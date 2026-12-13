@@ -55,6 +55,11 @@ function _parseMessageDate(rawTs) {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
+export function getLocalDayKey(d = new Date()) {
+  const pad2 = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}`;
+}
+
 export function formatMessageTimestamp(rawTs, nowDate = new Date()) {
   const d = _parseMessageDate(rawTs);
   if (!d) return '';
@@ -347,6 +352,35 @@ const app = createApp({
     const dirEntries = ref([]);
     const dirLoading = ref(false);
     const creating = ref(false);
+    const currentDayKey = ref(getLocalDayKey());
+    let midnightTimerId = null;
+
+    function refreshCurrentDayKey() {
+      const next = getLocalDayKey();
+      if (currentDayKey.value !== next) {
+        currentDayKey.value = next;
+      }
+    }
+
+    function scheduleNextDayRollover() {
+      if (midnightTimerId !== null) {
+        clearTimeout(midnightTimerId);
+        midnightTimerId = null;
+      }
+      const now = new Date();
+      const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 200);
+      const delayMs = Math.max(500, nextMidnight.getTime() - now.getTime());
+      midnightTimerId = setTimeout(() => {
+        refreshCurrentDayKey();
+        scheduleNextDayRollover();
+      }, delayMs);
+    }
+
+    function handleVisibilityOrFocus() {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      refreshCurrentDayKey();
+      scheduleNextDayRollover();
+    }
 
     const onlineNodes = computed(() => store.nodes.filter((n) => n.status === 'online'));
 
@@ -364,6 +398,10 @@ const app = createApp({
 
     // 将原始事件流聚合为结构化展示项（把连续 text_delta 合并、把 tool_start/tool_end 配对）
     const activeTimeline = computed(() => {
+      const dayParts = String(currentDayKey.value || '').split('-').map(Number);
+      const refNow = dayParts.length === 3 && dayParts.every(Number.isFinite)
+        ? new Date(dayParts[0], dayParts[1] - 1, dayParts[2], 12, 0, 0)
+        : new Date();
       if (!store.activeBotId) return [];
       const raw = store.eventsByBot[store.activeBotId] || [];
       const items = [];
@@ -465,7 +503,7 @@ const app = createApp({
             turnId: ev.turn_id || '',
             sourceKey,
             createdAt: ev.created_at || 0,
-            timeText: formatMessageTimestamp(ev.created_at),
+            timeText: formatMessageTimestamp(ev.created_at, refNow),
             fullTimeText: formatFullMessageTimestamp(ev.created_at),
           });
         } else if (ev.event_type === 'turn_status') {
@@ -1692,6 +1730,12 @@ const app = createApp({
 
     onMounted(async () => {
       window.addEventListener('resize', handleResize);
+      window.addEventListener('focus', handleVisibilityOrFocus);
+      if (typeof document !== 'undefined' && document.addEventListener) {
+        document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+      }
+      refreshCurrentDayKey();
+      scheduleNextDayRollover();
       await refreshAll();
       connectWs();
       const m = window.location.hash.match(/^#bot\/([^/]+)$/);
@@ -1704,6 +1748,14 @@ const app = createApp({
 
     onUnmounted(() => {
       window.removeEventListener('resize', handleResize);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      if (typeof document !== 'undefined' && document.removeEventListener) {
+        document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      }
+      if (midnightTimerId !== null) {
+        clearTimeout(midnightTimerId);
+        midnightTimerId = null;
+      }
     });
 
     return {
@@ -1830,6 +1882,8 @@ const app = createApp({
       removePendingAttachment,
       refreshAll,
       showToast,
+      currentDayKey,
+      refreshCurrentDayKey,
     };
   },
 });
