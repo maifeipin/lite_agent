@@ -151,8 +151,9 @@
                   📋 角色指令{{ activeBot.system_prompt ? ' ✓' : '' }}
                 </button>
                 <button
-                  v-if="activeBot.status === 'running' || activeBot.status === 'waiting_approval'"
+                  v-if="canCancelCurrentSession"
                   class="btn btn-danger"
+                  :disabled="cancelling"
                   @click="handleCancel"
                 >
                   ■ 中止
@@ -166,21 +167,90 @@
                 >
                   {{ selectFavMode ? '✓ 退出选择' : '☑️ 选择收藏' }}
                 </button>
-                <button
-                  class="btn"
-                  :disabled="updatingApprovalMode || sending || activeBot.status === 'running' || activeBot.status === 'waiting_approval'"
-                  @click="handleResetSession(activeBot)"
-                  title="开启新会话（清空上下文，保留 Bot 配置）"
-                >
-                  🆕 新会话
-                </button>
+                <div class="split-session-btn" @click.stop>
+                  <button
+                    type="button"
+                    class="btn split-main"
+                    :disabled="updatingApprovalMode || sending"
+                    @click="handleStartNewSession(activeBot)"
+                    title="开启新会话（隐藏旧消息，保留 Bot 配置与历史记录）"
+                  >
+                    ＋ 新会话
+                  </button>
+                  <button
+                    type="button"
+                    class="btn split-caret"
+                    :class="{ open: showSessionMenu }"
+                    @click="toggleSessionMenu(activeBot)"
+                    title="展开该 Bot 的全部历史会话"
+                    aria-label="历史会话列表"
+                  >
+                    ▾
+                  </button>
+                  <div class="session-dropdown" v-if="showSessionMenu">
+                    <div class="session-dropdown-head">
+                      <span>历史会话 ({{ totalSessionsCount }})</span>
+                      <span v-if="store.loadingSessions" class="session-loading">同步中...</span>
+                    </div>
+                    <div class="session-dropdown-body" v-if="groupedSessions.length">
+                      <div class="session-group" v-for="grp in groupedSessions" :key="grp.key">
+                        <div class="session-group-label">{{ grp.label }}</div>
+                        <button
+                          type="button"
+                          class="session-item"
+                          :class="{ selected: activeSessionId === sess.session_id, readonly: sess.read_only }"
+                          v-for="sess in grp.items"
+                          :key="sess.session_id"
+                          @click="handleSelectSession(activeBot, sess.session_id)"
+                        >
+                          <div class="session-item-top">
+                            <span class="session-item-title">{{ sess.title }}</span>
+                            <span class="session-pill running" v-if="sess.has_running_turn">运行中</span>
+                            <span class="session-pill readonly" v-else-if="sess.read_only">只读</span>
+                            <span class="session-pill active" v-else-if="activeSessionId === sess.session_id">当前</span>
+                          </div>
+                          <div class="session-item-meta">
+                            <span>{{ sess.turn_count || 0 }} 轮</span>
+                            <span>{{ formatSessionTime(sess.updated_at || sess.created_at) }}</span>
+                          </div>
+                        </button>
+                      </div>
+                      <button
+                        v-if="hasMoreSessions"
+                        type="button"
+                        class="btn btn-xs"
+                        style="width:100%;margin-top:4px;"
+                        :disabled="store.loadingSessions"
+                        @click="handleLoadMoreSessions(activeBot)"
+                      >
+                        {{ store.loadingSessions ? '加载中...' : `加载更多历史会话 (${activeSessions.length}/${totalSessionsCount})` }}
+                      </button>
+                    </div>
+                    <div class="session-dropdown-empty" v-else>暂无历史会话，发送首条消息后自动记录</div>
+                  </div>
+                </div>
                 <button class="btn btn-icon" @click="handleDeleteBot(activeBot)" title="删除 Bot">🗑</button>
               </div>
             </header>
 
+            <div class="session-notice-bar" v-if="activeSessionObj && activeSessionObj.read_only">
+              <span>📜 当前正在查看只读「早期历史记录」，不可续聊。</span>
+              <button type="button" class="btn btn-xs btn-primary" @click="handleStartNewSession(activeBot)">＋ 新会话</button>
+            </div>
+            <div class="session-notice-bar warn" v-else-if="isViewingOtherSessionWhileBusy">
+              <span>⏳ 当前 Bot 正在其他会话运行中，回看期间暂不可发送新消息。</span>
+              <button type="button" class="btn btn-xs" v-if="runningSessionForActiveBot" @click="handleSelectSession(activeBot, runningSessionForActiveBot.session_id)">切回运行中会话</button>
+            </div>
+
             <section class="event-stream desktop-stream" ref="streamEl">
+              <div class="load-older-wrap" v-if="canLoadOlderEvents">
+                <button type="button" class="btn btn-xs" :disabled="store.loadingOlderEvents" @click="handleLoadOlderEvents">
+                  {{ store.loadingOlderEvents ? '正在加载更早历史...' : '⬆ 加载更早的历史消息' }}
+                </button>
+              </div>
               <div class="empty-state" v-if="!activeTimeline.length">
-                <p v-if="store.loadingEvents">正在加载历史记录...</p>
+                <p v-if="store.loadingEvents">正在加载会话记录...</p>
+                <p v-else-if="activeSessionId === null">✨ 已开启新会话（保留当前 Bot 配置），输入首条指令即可开始；历史对话可点击右上角 <strong>▾</strong> 随时切换回看或续聊。</p>
                 <p v-else>在下方输入指令，直接远程驱动 {{ activeBot.name }}（{{ activeBot.engine.toUpperCase() }}）。</p>
               </div>
 
@@ -249,7 +319,7 @@
 
             <div class="approval-stack" v-if="activeBotApprovals.length">
               <div class="approval-bar" v-for="appr in activeBotApprovals" :key="appr.approval_id">
-                <div class="approval-title">⚠️ 等待权限审批 · {{ appr.tool_name }}</div>
+                <div class="approval-title">⚠️ 等待权限审批 · {{ appr.tool_name }} <span class="approval-session-tag" v-if="formatApprovalSessionTag(appr)">{{ formatApprovalSessionTag(appr) }}</span></div>
                 <details class="approval-details">
                   <summary class="approval-preview">{{ appr.summary || appr.tool_name }}</summary>
                   <div class="approval-full">{{ formatApprovalFullDetail(appr) }}</div>
@@ -296,7 +366,7 @@
                 {{ voiceState === 'transcribing' && voiceTarget === 'prompt' ? '⏳' : (voiceState === 'recording' && voiceTarget === 'prompt' ? '⏹' : '🎙') }}
               </button>
               <button
-                v-if="isActiveBotBusy"
+                v-if="canCancelCurrentSession"
                 type="button"
                 class="btn btn-danger desktop-send-btn"
                 :disabled="cancelling"
@@ -305,7 +375,7 @@
               >
                 {{ cancelling ? '停止中...' : '■ 停止' }}
               </button>
-              <button v-else class="btn btn-primary desktop-send-btn" :disabled="sending || (!promptInput.trim() && pendingAttachments.length === 0)" @click="handleSendPrompt">
+              <button v-else class="btn btn-primary desktop-send-btn" :disabled="sending || isActiveBotBusy || (!promptInput.trim() && pendingAttachments.length === 0)" @click="handleSendPrompt">
                 {{ sending ? '发送中...' : '发送' }}
               </button>
             </footer>
@@ -364,6 +434,7 @@
                     <div class="bot-name">{{ appr.approval_type === 'bot_delete' ? '🗑 删除 Bot 授权' : (appr.approval_type === 'turn_cancel' ? '■ 中止回合授权' : '⚠️ CLI 工具审批') }}</div>
                     <span class="tag">{{ appr.requested_by }}</span>
                   </div>
+                  <div class="approval-session-meta" v-if="formatApprovalSessionTag(appr)">{{ formatApprovalSessionTag(appr) }}</div>
                   <details class="approval-details">
                     <summary class="approval-preview">{{ appr.summary || appr.tool_name }}</summary>
                     <div class="approval-full">{{ formatApprovalFullDetail(appr) }}</div>
@@ -417,7 +488,7 @@
                 </details>
                 <div v-html="m.html"></div>
                 <div class="approval-bar" v-for="appr in (m.approvals || [])" :key="appr.approval_id" style="margin-top:10px;border-radius:10px;">
-                  <div class="approval-title">⚠️ 需要你确认授权 · {{ appr.tool_name }}</div>
+                  <div class="approval-title">⚠️ 需要你确认授权 · {{ appr.tool_name }} <span class="approval-session-tag" v-if="formatApprovalSessionTag(appr)">{{ formatApprovalSessionTag(appr) }}</span></div>
                   <details class="approval-details">
                     <summary class="approval-preview">{{ appr.summary || appr.tool_name }}</summary>
                     <div class="approval-full">{{ formatApprovalFullDetail(appr) }}</div>
@@ -564,6 +635,7 @@
                 <div class="bot-name">{{ appr.approval_type === 'bot_delete' ? '🗑 删除 Bot 授权' : (appr.approval_type === 'turn_cancel' ? '■ 中止回合授权' : '⚠️ CLI 工具审批') }}</div>
                 <span class="tag">{{ appr.requested_by }}</span>
               </div>
+              <div class="approval-session-meta" v-if="formatApprovalSessionTag(appr)">{{ formatApprovalSessionTag(appr) }}</div>
               <details class="approval-details">
                 <summary class="approval-preview">{{ appr.summary || appr.tool_name }}</summary>
                 <div class="approval-full">{{ formatApprovalFullDetail(appr) }}</div>
@@ -596,7 +668,7 @@
               </details>
               <div v-html="m.html"></div>
               <div class="approval-bar" v-for="appr in (m.approvals || [])" :key="appr.approval_id" style="margin-top:10px;border-radius:10px;">
-                <div class="approval-title">⚠️ 需要你确认授权 · {{ appr.tool_name }}</div>
+                <div class="approval-title">⚠️ 需要你确认授权 · {{ appr.tool_name }} <span class="approval-session-tag" v-if="formatApprovalSessionTag(appr)">{{ formatApprovalSessionTag(appr) }}</span></div>
                 <details class="approval-details">
                   <summary class="approval-preview">{{ appr.summary || appr.tool_name }}</summary>
                   <div class="approval-full">{{ formatApprovalFullDetail(appr) }}</div>
@@ -663,21 +735,75 @@
         </div>
         <div class="topbar-actions">
           <button
-            v-if="activeBot && (activeBot.status === 'running' || activeBot.status === 'waiting_approval')"
+            v-if="canCancelCurrentSession"
             class="btn btn-danger"
+            :disabled="cancelling"
             @click="handleCancel"
           >
             ■ 中止
           </button>
-          <button
-            v-if="activeBot"
-            class="btn btn-icon"
-            :disabled="updatingApprovalMode || sending || activeBot.status === 'running' || activeBot.status === 'waiting_approval'"
-            @click="handleResetSession(activeBot)"
-            title="开启新会话（清空上下文，保留 Bot 配置）"
-          >
-            🆕
-          </button>
+          <div v-if="activeBot" class="split-session-btn compact" @click.stop>
+            <button
+              type="button"
+              class="btn split-main"
+              :disabled="updatingApprovalMode || sending"
+              @click="handleStartNewSession(activeBot)"
+              title="开启新会话（隐藏旧消息，保留 Bot 配置与历史记录）"
+            >
+              ＋新会话
+            </button>
+            <button
+              type="button"
+              class="btn split-caret"
+              :class="{ open: showSessionMenu }"
+              @click="toggleSessionMenu(activeBot)"
+              title="展开历史会话"
+              aria-label="历史会话列表"
+            >
+              ▾
+            </button>
+            <div class="session-dropdown" v-if="showSessionMenu">
+              <div class="session-dropdown-head">
+                <span>历史会话 ({{ totalSessionsCount }})</span>
+                <span v-if="store.loadingSessions" class="session-loading">同步中...</span>
+              </div>
+              <div class="session-dropdown-body" v-if="groupedSessions.length">
+                <div class="session-group" v-for="grp in groupedSessions" :key="grp.key">
+                  <div class="session-group-label">{{ grp.label }}</div>
+                  <button
+                    type="button"
+                    class="session-item"
+                    :class="{ selected: activeSessionId === sess.session_id, readonly: sess.read_only }"
+                    v-for="sess in grp.items"
+                    :key="sess.session_id"
+                    @click="handleSelectSession(activeBot, sess.session_id)"
+                  >
+                    <div class="session-item-top">
+                      <span class="session-item-title">{{ sess.title }}</span>
+                      <span class="session-pill running" v-if="sess.has_running_turn">运行中</span>
+                      <span class="session-pill readonly" v-else-if="sess.read_only">只读</span>
+                      <span class="session-pill active" v-else-if="activeSessionId === sess.session_id">当前</span>
+                    </div>
+                    <div class="session-item-meta">
+                      <span>{{ sess.turn_count || 0 }} 轮</span>
+                      <span>{{ formatSessionTime(sess.updated_at || sess.created_at) }}</span>
+                    </div>
+                  </button>
+                </div>
+                <button
+                  v-if="hasMoreSessions"
+                  type="button"
+                  class="btn btn-xs"
+                  style="width:100%;margin-top:4px;"
+                  :disabled="store.loadingSessions"
+                  @click="handleLoadMoreSessions(activeBot)"
+                >
+                  {{ store.loadingSessions ? '加载中...' : `加载更多 (${activeSessions.length}/${totalSessionsCount})` }}
+                </button>
+              </div>
+              <div class="session-dropdown-empty" v-else>暂无历史会话，发送首条消息后自动记录</div>
+            </div>
+          </div>
           <button
             v-if="activeBot"
             class="btn btn-icon"
@@ -743,9 +869,24 @@
         </div>
       </div>
 
+      <div class="session-notice-bar" v-if="activeSessionObj && activeSessionObj.read_only">
+        <span>📜 只读「早期历史记录」，不可续聊。</span>
+        <button type="button" class="btn btn-xs btn-primary" @click="handleStartNewSession(activeBot)">＋ 新会话</button>
+      </div>
+      <div class="session-notice-bar warn" v-else-if="isViewingOtherSessionWhileBusy">
+        <span>⏳ Bot 正在其他会话运行中，回看期间暂不可发送。</span>
+        <button type="button" class="btn btn-xs" v-if="runningSessionForActiveBot" @click="handleSelectSession(activeBot, runningSessionForActiveBot.session_id)">切回运行中</button>
+      </div>
+
       <section class="event-stream" ref="streamEl">
+        <div class="load-older-wrap" v-if="canLoadOlderEvents">
+          <button type="button" class="btn btn-xs" :disabled="store.loadingOlderEvents" @click="handleLoadOlderEvents">
+            {{ store.loadingOlderEvents ? '正在加载更早历史...' : '⬆ 加载更早的历史消息' }}
+          </button>
+        </div>
         <div class="empty-state" v-if="!activeTimeline.length">
-          <p v-if="store.loadingEvents">正在拉取历史事件...</p>
+          <p v-if="store.loadingEvents">正在拉取会话记录...</p>
+          <p v-else-if="activeSessionId === null">✨ 已开启新会话（保留当前 Bot 配置），输入首条指令即可开始；点右上角 <strong>▾</strong> 可随时切回历史会话。</p>
           <p v-else>向该 Bot 下发第一条指令，实时查看工具调用与执行进度。</p>
         </div>
 
@@ -826,7 +967,7 @@
       <!-- 内联权限审批栈（整体高度受限可滚 + 单卡长命令折叠，确保多张卡时按钮与输入框也不被挤出视口） -->
       <div class="approval-stack" v-if="activeBotApprovals.length">
         <div class="approval-bar" v-for="appr in activeBotApprovals" :key="appr.approval_id">
-          <div class="approval-title">⚠️ 等待权限审批 · {{ appr.tool_name }}</div>
+          <div class="approval-title">⚠️ 等待权限审批 · {{ appr.tool_name }} <span class="approval-session-tag" v-if="formatApprovalSessionTag(appr)">{{ formatApprovalSessionTag(appr) }}</span></div>
           <details class="approval-details">
             <summary class="approval-preview">{{ appr.summary || appr.tool_name }}</summary>
             <div class="approval-full">{{ formatApprovalFullDetail(appr) }}</div>
@@ -874,7 +1015,7 @@
           {{ voiceState === 'transcribing' && voiceTarget === 'prompt' ? '⏳' : (voiceState === 'recording' && voiceTarget === 'prompt' ? '⏹' : '🎙') }}
         </button>
         <button
-          v-if="isActiveBotBusy"
+          v-if="canCancelCurrentSession"
           type="button"
           class="btn btn-danger"
           :disabled="cancelling"
@@ -883,7 +1024,7 @@
         >
           {{ cancelling ? '停止中...' : '■ 停止' }}
         </button>
-        <button v-else class="btn btn-primary" :disabled="sending || updatingApprovalMode || (!promptInput.trim() && pendingAttachments.length === 0)" @click="handleSendPrompt">
+        <button v-else class="btn btn-primary" :disabled="isActiveBotBusy || sending || updatingApprovalMode || (!promptInput.trim() && pendingAttachments.length === 0)" @click="handleSendPrompt">
           发送
         </button>
       </footer>

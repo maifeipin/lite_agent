@@ -33,13 +33,21 @@ const STATUS_WEIGHT = {
 
 export const store = reactive({
   token: readInitialToken(),
+  credentialEpoch: 0,
   wsState: 'disconnected', // disconnected | connecting | connected | auth_required
   nodes: [],
   bots: [],
   activeBotId: null,
   selectedNodeFilter: '',
   eventsByBot: {},
-  historySyncSeqByBot: {}, // 独立历史分页同步游标，绝不被实时 WS 推送提前推进
+  historySyncSeqByBot: {}, // 兼容旧引用
+  sessionsByBot: {},
+  sessionsMetaByBot: {}, // { [botId]: { loaded, failed, total, hasMore, nextOffset, activeSessionId } }
+  activeSessionByBot: {}, // { [botId]: string | null }，null 代表本机新建会话草稿态
+  viewSeqByBot: {}, // { [botId]: number }，每次本机切换会话/草稿递增，防止迟到回执覆盖选择
+  draftKeyByBot: {}, // { [botId]: string }，本地草稿唯一标识，隔离草稿输入/附件/语音
+  eventsBySession: {}, // { ["botId::sessionId"]: Event[] }
+  sessionCursorByKey: {}, // { ["botId::sessionId"]: { newestSeq, oldestSeq, hasMoreOlder, initialized } }
   pendingApprovals: [],
   activeTab: 'bots', // bots | dashboard | manager
   models: [],
@@ -48,7 +56,9 @@ export const store = reactive({
   managerMessages: [],
   toastMsg: '',
   loadingBots: false,
+  loadingSessions: false,
   loadingEvents: false,
+  loadingOlderEvents: false,
   favorites: [],
   botFavorites: [],
   collectedSourceKeys: [],
@@ -112,13 +122,22 @@ function resetCredentialBoundState() {
   store.selectedNodeFilter = '';
   store.eventsByBot = {};
   store.historySyncSeqByBot = {};
+  store.sessionsByBot = {};
+  store.sessionsMetaByBot = {};
+  store.activeSessionByBot = {};
+  store.viewSeqByBot = {};
+  store.draftKeyByBot = {};
+  store.eventsBySession = {};
+  store.sessionCursorByKey = {};
   store.pendingApprovals = [];
   store.models = [];
   store.selectedManagerModel = '';
   store.stats = null;
   store.managerMessages = [];
   store.loadingBots = false;
+  store.loadingSessions = false;
   store.loadingEvents = false;
+  store.loadingOlderEvents = false;
   store.favorites = [];
   store.botFavorites = [];
   store.collectedSourceKeys = [];
@@ -135,6 +154,7 @@ export function saveToken(tok, options = {}) {
   }
   if (!isInternalRefresh) {
     _credentialEpoch += 1;
+    store.credentialEpoch = _credentialEpoch;
     _webRefreshPromise = null;
     _wsWebRefreshAttempts = 0;
     _webAuthRefreshPending = false;
@@ -394,16 +414,181 @@ export async function deleteBot(botId) {
   store.bots = store.bots.filter((b) => b.bot_id !== botId);
   delete store.eventsByBot[botId];
   delete store.historySyncSeqByBot[botId];
+  delete store.sessionsByBot[botId];
+  delete store.sessionsMetaByBot[botId];
+  delete store.activeSessionByBot[botId];
+  delete store.viewSeqByBot[botId];
+  delete store.draftKeyByBot[botId];
+  const prefix = `${botId}::`;
+  for (const k of Object.keys(store.eventsBySession)) {
+    if (k.startsWith(prefix)) delete store.eventsBySession[k];
+  }
+  for (const k of Object.keys(store.sessionCursorByKey)) {
+    if (k.startsWith(prefix)) delete store.sessionCursorByKey[k];
+  }
   if (store.activeBotId === botId) {
     store.activeBotId = null;
   }
 }
 
-export function mergeEvents(botId, newEvents, { advanceHistoryCursor = false } = {}) {
-  if (!store.eventsByBot[botId]) {
-    store.eventsByBot[botId] = [];
+let _draftKeyCounter = 0;
+
+export function getBotViewSeq(botId) {
+  return Number(store.viewSeqByBot[botId] || 0);
+}
+
+export function bumpBotViewSeq(botId) {
+  const next = getBotViewSeq(botId) + 1;
+  store.viewSeqByBot[botId] = next;
+  return next;
+}
+
+export function ensureBotDraftKey(botId, { forceNew = false } = {}) {
+  if (!botId) return '';
+  if (forceNew || !store.draftKeyByBot[botId]) {
+    store.draftKeyByBot[botId] = `draft_${++_draftKeyCounter}_${Date.now()}`;
   }
-  const existing = store.eventsByBot[botId];
+  return store.draftKeyByBot[botId];
+}
+
+export function setLocalActiveSession(botId, sessionId, { newDraft = false } = {}) {
+  if (!botId) return 0;
+  store.activeSessionByBot[botId] = sessionId;
+  if (sessionId === null) {
+    ensureBotDraftKey(botId, { forceNew: Boolean(newDraft) });
+  }
+  return bumpBotViewSeq(botId);
+}
+
+export function getSessionKey(botId, sessionId) {
+  return `${botId || ''}::${sessionId || ''}`;
+}
+
+export function getSessionEvents(botId, sessionId) {
+  if (!botId || !sessionId) return [];
+  return store.eventsBySession[getSessionKey(botId, sessionId)] || [];
+}
+
+export function getSessionCursor(botId, sessionId) {
+  if (!botId || !sessionId) return null;
+  return store.sessionCursorByKey[getSessionKey(botId, sessionId)] || null;
+}
+
+function ensureSessionCursor(key) {
+  if (!store.sessionCursorByKey[key]) {
+    store.sessionCursorByKey[key] = {
+      newestSeq: 0, // 仅由连续 REST 分页推进，严禁被 WS / sendTurn 跳步推进
+      oldestSeq: 0,
+      hasMoreOlder: false,
+      initialized: false,
+    };
+  }
+  return store.sessionCursorByKey[key];
+}
+
+function sortSessionsStable(list) {
+  return list.sort((a, b) => {
+    const uDiff = (b.updated_at || 0) - (a.updated_at || 0);
+    if (uDiff !== 0) return uDiff;
+    const actDiff = (b.is_active ? 1 : 0) - (a.is_active ? 1 : 0);
+    if (actDiff !== 0) return actDiff;
+    const cDiff = (b.created_at || 0) - (a.created_at || 0);
+    if (cDiff !== 0) return cDiff;
+    return String(b.session_id || '').localeCompare(String(a.session_id || ''));
+  });
+}
+
+export function upsertBotSession(botId, sessionObj) {
+  if (!botId || !sessionObj || !sessionObj.session_id) return;
+  const list = Array.isArray(store.sessionsByBot[botId]) ? store.sessionsByBot[botId].slice() : [];
+  const idx = list.findIndex((s) => s.session_id === sessionObj.session_id);
+  if (idx >= 0) {
+    list.splice(idx, 1, { ...list[idx], ...sessionObj });
+  } else {
+    list.unshift(sessionObj);
+  }
+  sortSessionsStable(list);
+  store.sessionsByBot[botId] = list;
+}
+
+export async function fetchBotSessions(botId, { limit = 50, offset = 0, append = false } = {}) {
+  if (!botId) return { sessions: [], active_session_id: null, total: 0, has_more: false };
+  const startEpoch = _credentialEpoch;
+  store.loadingSessions = true;
+  try {
+    const data = await apiFetch(
+      `/bots/${encodeURIComponent(botId)}/sessions?limit=${encodeURIComponent(limit)}&offset=${encodeURIComponent(offset)}`,
+      {},
+      false,
+      startEpoch
+    );
+    if (_credentialEpoch !== startEpoch) {
+      return { sessions: [], active_session_id: null, total: 0, has_more: false };
+    }
+    const incoming = Array.isArray(data.sessions) ? data.sessions : [];
+    const prevList = Array.isArray(store.sessionsByBot[botId]) ? store.sessionsByBot[botId] : [];
+    const byId = new Map();
+
+    // 保留已加载的更深页会话与当前选中的会话，按 ID 去重合并，防止刷新首页丢失第 51+ 条选中项
+    for (const s of prevList) {
+      if (s && s.session_id) byId.set(s.session_id, s);
+    }
+    for (const s of incoming) {
+      if (s && s.session_id) byId.set(s.session_id, { ...(byId.get(s.session_id) || {}), ...s });
+    }
+    const merged = sortSessionsStable(Array.from(byId.values()));
+    store.sessionsByBot[botId] = merged;
+
+    const total = typeof data.total === 'number' ? data.total : Math.max(merged.length, offset + incoming.length);
+    const hasMore = typeof data.has_more === 'boolean' ? data.has_more : merged.length < total;
+    const prevMeta = store.sessionsMetaByBot[botId] || {};
+    const nextOffset = append
+      ? Math.max(prevMeta.nextOffset || 0, offset + incoming.length)
+      : Math.max(prevMeta.nextOffset || 0, incoming.length);
+
+    store.sessionsMetaByBot[botId] = {
+      loaded: true,
+      failed: false,
+      total,
+      hasMore: hasMore && merged.length < total,
+      nextOffset,
+      activeSessionId: data.active_session_id !== undefined ? data.active_session_id : null,
+    };
+    return {
+      sessions: merged,
+      active_session_id: data.active_session_id !== undefined ? data.active_session_id : null,
+      total,
+      has_more: store.sessionsMetaByBot[botId].hasMore,
+    };
+  } catch (err) {
+    if (_credentialEpoch === startEpoch) {
+      const prevMeta = store.sessionsMetaByBot[botId] || {};
+      store.sessionsMetaByBot[botId] = {
+        ...prevMeta,
+        loaded: Boolean(prevMeta.loaded),
+        failed: true,
+      };
+    }
+    throw err;
+  } finally {
+    if (_credentialEpoch === startEpoch) {
+      store.loadingSessions = false;
+    }
+  }
+}
+
+export function mergeSessionEvents(
+  botId,
+  sessionId,
+  newEvents,
+  { advanceNewest = false, updateOldest = false, replace = false } = {}
+) {
+  if (!botId || !sessionId || !Array.isArray(newEvents)) return;
+  const key = getSessionKey(botId, sessionId);
+  if (replace || !store.eventsBySession[key]) {
+    store.eventsBySession[key] = [];
+  }
+  const existing = store.eventsBySession[key];
   const seen = new Set(existing.map((e) => e.seq_id));
   const jobByJobId = new Map();
   for (const e of existing) {
@@ -411,7 +596,10 @@ export function mergeEvents(botId, newEvents, { advanceHistoryCursor = false } =
       jobByJobId.set(e.payload.job_id, e);
     }
   }
-  let maxBatchSeq = store.historySyncSeqByBot[botId] || 0;
+  const cursor = ensureSessionCursor(key);
+  let maxBatchSeq = replace ? 0 : (cursor.newestSeq || 0);
+  let minBatchSeq = replace ? 0 : (cursor.oldestSeq || 0);
+
   for (const ev of newEvents) {
     if (ev.event_type === 'job_update' && ev.payload && ev.payload.job_id) {
       const cur = jobByJobId.get(ev.payload.job_id);
@@ -433,81 +621,247 @@ export function mergeEvents(botId, newEvents, { advanceHistoryCursor = false } =
       existing.push(ev);
       seen.add(ev.seq_id);
     }
-    if (advanceHistoryCursor && ev.seq_id > maxBatchSeq) {
+    if (advanceNewest && ev.seq_id > maxBatchSeq) {
       maxBatchSeq = ev.seq_id;
+    }
+    if (updateOldest && ev.seq_id > 0) {
+      minBatchSeq = minBatchSeq === 0 ? ev.seq_id : Math.min(minBatchSeq, ev.seq_id);
     }
   }
   existing.sort((a, b) => (a.anchor_seq_id || a.seq_id) - (b.anchor_seq_id || b.seq_id));
-  if (advanceHistoryCursor) {
-    store.historySyncSeqByBot[botId] = maxBatchSeq;
+  if (advanceNewest) {
+    cursor.newestSeq = maxBatchSeq;
+  }
+  if (updateOldest && minBatchSeq > 0) {
+    cursor.oldestSeq = minBatchSeq;
+  }
+}
+
+export function mergeEvents(botId, newEvents, { advanceHistoryCursor = false } = {}) {
+  if (!botId || !Array.isArray(newEvents) || !newEvents.length) return;
+  const bySid = new Map();
+  const botLevel = [];
+  for (const ev of newEvents) {
+    if (ev.session_id) {
+      if (!bySid.has(ev.session_id)) bySid.set(ev.session_id, []);
+      bySid.get(ev.session_id).push(ev);
+    } else {
+      botLevel.push(ev);
+    }
+  }
+  for (const [sid, evs] of bySid.entries()) {
+    const key = getSessionKey(botId, sid);
+    const cursor = store.sessionCursorByKey[key];
+    // 仅合入已初始化或当前正在查看的会话缓存，且 WS 绝不推进 REST 同步游标（防止跳步产生历史缺口）
+    if ((cursor && cursor.initialized) || store.activeSessionByBot[botId] === sid) {
+      mergeSessionEvents(botId, sid, evs, { advanceNewest: advanceHistoryCursor });
+    }
+  }
+  if (botLevel.length) {
+    const curSid = store.activeSessionByBot[botId];
+    if (curSid) {
+      mergeSessionEvents(botId, curSid, botLevel, { advanceNewest: advanceHistoryCursor });
+    }
   }
 }
 
 const eventSyncs = new Map();
 
-export function fetchEventsIncremental(botId) {
-  const key = `${_credentialEpoch}:${botId}`;
-  if (eventSyncs.has(key)) return eventSyncs.get(key);
-  const pending = syncEventsIncrementally(botId).finally(() => eventSyncs.delete(key));
-  eventSyncs.set(key, pending);
-  return pending;
-}
-
-async function syncEventsIncrementally(botId) {
+export function fetchSessionEventsInitial(botId, sessionId, { pageSize = 200 } = {}) {
+  if (!botId || !sessionId) return Promise.resolve([]);
+  const cacheKey = getSessionKey(botId, sessionId);
+  const existingCursor = ensureSessionCursor(cacheKey);
+  // 若该会话已初始化，严禁再次用 tail=1 合并进旧缓存（避免中间出现永久缺口），改为从已确认 REST 游标连续追赶
+  if (existingCursor.initialized) {
+    return fetchSessionEventsIncremental(botId, sessionId);
+  }
+  const syncKey = `${_credentialEpoch}:${botId}:${sessionId}:init`;
+  if (eventSyncs.has(syncKey)) return eventSyncs.get(syncKey);
   const startEpoch = _credentialEpoch;
-  const pageSize = 200;
-  const maxPagesPerBatch = 25;
-  const initialSeq = store.historySyncSeqByBot[botId] || 0;
-  store.loadingEvents = initialSeq === 0;
-  let hasMore = false;
-  try {
-    for (let page = 0; page < maxPagesPerBatch; page++) {
-      const afterSeq = store.historySyncSeqByBot[botId] || 0;
+  const pending = (async () => {
+    const isCurrentView = () => _credentialEpoch === startEpoch && store.activeBotId === botId && store.activeSessionByBot[botId] === sessionId;
+    if (isCurrentView()) {
+      store.loadingEvents = true;
+    }
+    try {
       const data = await apiFetch(
-        `/bots/${encodeURIComponent(botId)}/events?after_seq=${afterSeq}&limit=${pageSize}`,
+        `/bots/${encodeURIComponent(botId)}/events?session_id=${encodeURIComponent(sessionId)}&tail=1&limit=${pageSize}`,
         typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? { signal: AbortSignal.timeout(12000) } : {},
         false,
         startEpoch
       );
-      if (_credentialEpoch !== startEpoch) return;
+      if (_credentialEpoch !== startEpoch) return [];
+      const batch = data.events || [];
+      // 首次初始化原子替换尾页，重置游标连续区间 [oldestSeq .. newestSeq]
+      mergeSessionEvents(botId, sessionId, batch, { advanceNewest: true, updateOldest: true, replace: true });
+      const cur = ensureSessionCursor(cacheKey);
+      cur.initialized = true;
+      cur.hasMoreOlder = batch.length >= pageSize;
+      return store.eventsBySession[cacheKey] || [];
+    } finally {
+      if (_credentialEpoch === startEpoch) {
+        store.loadingEvents = false;
+      }
+    }
+  })().finally(() => eventSyncs.delete(syncKey));
+  eventSyncs.set(syncKey, pending);
+  return pending;
+}
+
+export function fetchSessionEventsOlder(botId, sessionId, { pageSize = 200 } = {}) {
+  if (!botId || !sessionId) return Promise.resolve([]);
+  const cacheKey = getSessionKey(botId, sessionId);
+  const cursor = ensureSessionCursor(cacheKey);
+  if (!cursor.oldestSeq || !cursor.hasMoreOlder) return Promise.resolve([]);
+  const syncKey = `${_credentialEpoch}:${botId}:${sessionId}:older:${cursor.oldestSeq}`;
+  if (eventSyncs.has(syncKey)) return eventSyncs.get(syncKey);
+  const startEpoch = _credentialEpoch;
+  const beforeSeq = cursor.oldestSeq;
+  const pending = (async () => {
+    if (_credentialEpoch === startEpoch && store.activeBotId === botId && store.activeSessionByBot[botId] === sessionId) {
+      store.loadingOlderEvents = true;
+    }
+    try {
+      const data = await apiFetch(
+        `/bots/${encodeURIComponent(botId)}/events?session_id=${encodeURIComponent(sessionId)}&before_seq=${beforeSeq}&limit=${pageSize}`,
+        typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? { signal: AbortSignal.timeout(12000) } : {},
+        false,
+        startEpoch
+      );
+      if (_credentialEpoch !== startEpoch) return [];
       const batch = data.events || [];
       if (batch.length > 0) {
-        mergeEvents(botId, batch, { advanceHistoryCursor: true });
+        mergeSessionEvents(botId, sessionId, batch, { advanceNewest: false, updateOldest: true });
       }
-      if (batch.length < pageSize) {
-        hasMore = false;
-        break;
+      const cur = ensureSessionCursor(cacheKey);
+      cur.hasMoreOlder = batch.length >= pageSize;
+      return batch;
+    } finally {
+      if (_credentialEpoch === startEpoch) {
+        store.loadingOlderEvents = false;
       }
-      hasMore = true;
     }
-    if (hasMore && _credentialEpoch === startEpoch && store.activeBotId === botId) {
-      showToast('历史事件较多，正在继续同步...', 1500);
-      setTimeout(() => {
-        if (_credentialEpoch === startEpoch && store.activeBotId === botId) {
-          fetchEventsIncremental(botId).catch(() => {});
-        }
-      }, 60);
+  })().finally(() => eventSyncs.delete(syncKey));
+  eventSyncs.set(syncKey, pending);
+  return pending;
+}
+
+export function fetchSessionEventsIncremental(botId, sessionId) {
+  if (!botId || !sessionId) return Promise.resolve([]);
+  const cacheKey = getSessionKey(botId, sessionId);
+  const cursor = store.sessionCursorByKey[cacheKey];
+  if (!cursor || !cursor.initialized) {
+    return fetchSessionEventsInitial(botId, sessionId);
+  }
+  const syncKey = `${_credentialEpoch}:${botId}:${sessionId}:inc`;
+  if (eventSyncs.has(syncKey)) return eventSyncs.get(syncKey);
+  const pending = syncSessionEventsIncrementally(botId, sessionId).finally(() => eventSyncs.delete(syncKey));
+  eventSyncs.set(syncKey, pending);
+  return pending;
+}
+
+async function syncSessionEventsIncrementally(botId, sessionId) {
+  const startEpoch = _credentialEpoch;
+  const pageSize = 200;
+  const maxPagesPerBatch = 10;
+  const cacheKey = getSessionKey(botId, sessionId);
+  let hasMore = false;
+  for (let page = 0; page < maxPagesPerBatch; page++) {
+    const cur = ensureSessionCursor(cacheKey);
+    const afterSeq = cur.newestSeq || 0;
+    const data = await apiFetch(
+      `/bots/${encodeURIComponent(botId)}/events?session_id=${encodeURIComponent(sessionId)}&after_seq=${afterSeq}&limit=${pageSize}`,
+      typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? { signal: AbortSignal.timeout(12000) } : {},
+      false,
+      startEpoch
+    );
+    if (_credentialEpoch !== startEpoch) return;
+    const batch = data.events || [];
+    if (batch.length > 0) {
+      mergeSessionEvents(botId, sessionId, batch, { advanceNewest: true, updateOldest: cur.oldestSeq === 0 });
     }
-  } finally {
+    if (batch.length < pageSize) {
+      hasMore = false;
+      break;
+    }
+    hasMore = true;
+  }
+  // 漏收超过 10 页（2000 条）时继续自动调度追赶，确保不遗留任何区间缺口
+  if (hasMore && _credentialEpoch === startEpoch) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
     if (_credentialEpoch === startEpoch) {
-      store.loadingEvents = false;
+      await syncSessionEventsIncrementally(botId, sessionId);
     }
   }
 }
 
-export async function sendTurn(botId, prompt, inputSource = 'text') {
+export function fetchEventsIncremental(botId) {
+  if (!botId) return Promise.resolve([]);
+  const sid = store.activeSessionByBot[botId];
+  if (!sid) return Promise.resolve([]);
+  return fetchSessionEventsIncremental(botId, sid);
+}
+
+export async function sendTurn(
+  botId,
+  prompt,
+  inputSource = 'text',
+  sessionId = undefined,
+  { expectedViewSeq = null, expectedDraftKey = null } = {}
+) {
+  const startEpoch = _credentialEpoch;
+  const viewSeqAtSend = expectedViewSeq !== null ? expectedViewSeq : getBotViewSeq(botId);
+  const draftKeyAtSend = expectedDraftKey !== null ? expectedDraftKey : (store.draftKeyByBot[botId] || '');
+  const payload = { prompt, input_source: inputSource };
+  if (sessionId !== undefined) {
+    payload.session_id = sessionId;
+  }
   const data = await apiFetch(`/bots/${encodeURIComponent(botId)}/turns`, {
     method: 'POST',
-    body: JSON.stringify({ prompt, input_source: inputSource }),
-  });
-  if (data.event) {
+    body: JSON.stringify(payload),
+  }, false, startEpoch);
+  if (_credentialEpoch !== startEpoch) {
+    return data;
+  }
+  const resolvedSid = data.session_id || (data.turn && data.turn.session_id) || (data.event && data.event.session_id) || null;
+  if (data.session) {
+    upsertBotSession(botId, data.session);
+  }
+  if (resolvedSid) {
+    const cacheKey = getSessionKey(botId, resolvedSid);
+    const cur = ensureSessionCursor(cacheKey);
+    if (sessionId === null && !cur.initialized) {
+      // 显式新建会话：先标记初始化并写入首条消息，但不跳过游标，随后立即补拉以覆盖 WS 早于 HTTP 到达的流式事件
+      cur.initialized = true;
+      cur.hasMoreOlder = false;
+      if (data.event) {
+        mergeSessionEvents(botId, resolvedSid, [data.event], { advanceNewest: false, updateOldest: true });
+      }
+      fetchSessionEventsIncremental(botId, resolvedSid).catch(() => {});
+    } else if (data.event && cur.initialized) {
+      // 续聊：只合入展示数组，不推进 REST 同步游标，避免跳过断线期间的中间事件
+      mergeSessionEvents(botId, resolvedSid, [data.event], { advanceNewest: false, updateOldest: false });
+    }
+
+    // 只有本机仍停留在发出时的同一视图（且草稿态匹配同一 draftKey）时，才把草稿转正；迟到回执绝不覆盖用户新选择！
+    const sameView = store.activeBotId === botId && getBotViewSeq(botId) === viewSeqAtSend;
+    const sameDraft = sessionId !== null || (store.activeSessionByBot[botId] === null && (store.draftKeyByBot[botId] || '') === draftKeyAtSend);
+    if (sameView && sameDraft) {
+      store.activeSessionByBot[botId] = resolvedSid;
+      bumpBotViewSeq(botId);
+    }
+  } else if (data.event) {
     mergeEvents(botId, [data.event]);
   }
   return data;
 }
 
-export async function cancelTurn(botId) {
-  return apiFetch(`/bots/${encodeURIComponent(botId)}/cancel`, { method: 'POST' });
+export async function cancelTurn(botId, expectedTurnId = null) {
+  const options = { method: 'POST' };
+  if (expectedTurnId) {
+    options.body = JSON.stringify({ expected_turn_id: expectedTurnId });
+  }
+  return apiFetch(`/bots/${encodeURIComponent(botId)}/cancel`, options);
 }
 
 export async function fetchPendingApprovals(botId = null) {
@@ -923,8 +1277,16 @@ export function connectWs() {
     }
 
     if (msg.type === 'bot.event' && msg.event) {
-      mergeEvents(msg.event.bot_id, [msg.event]);
-      if (msg.event.event_type === 'approval_request') {
+      const ev = msg.event;
+      const evBotId = ev.bot_id;
+      // WS 只按事件归属入对应缓存，严禁凭草稿态为空认领远端消息
+      mergeEvents(evBotId, [ev], { advanceHistoryCursor: false });
+      if (ev.session_id && evBotId && (ev.event_type === 'user_message' || ev.event_type === 'turn_status')) {
+        if (store.activeBotId === evBotId) {
+          fetchBotSessions(evBotId).catch(() => {});
+        }
+      }
+      if (ev.event_type === 'approval_request') {
         fetchPendingApprovals().catch(() => {});
       }
     }

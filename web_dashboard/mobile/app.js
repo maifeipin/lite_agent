@@ -1,14 +1,16 @@
 /**
  * Lite Agent PC CLI Mobile PWA 根应用 (零构建 Vue 3 ESM)
  */
-import { createApp, computed, nextTick, onMounted, onUnmounted, ref, watch } from './vendor/vue.esm-browser.prod.js';
+import { createApp, computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from './vendor/vue.esm-browser.prod.js';
 import {
   cancelTurn,
   connectWs,
   createBot,
   deleteBot,
   deleteFavorite,
+  ensureBotDraftKey,
   fetchBotFavorites,
+  fetchBotSessions,
   fetchBots,
   fetchEventsIncremental,
   fetchFavorites,
@@ -17,15 +19,21 @@ import {
   fetchNodes,
   fetchNoteForQuote,
   fetchEbookForQuote,
+  fetchSessionEventsInitial,
+  fetchSessionEventsOlder,
   searchEbooks,
   fetchPendingApprovals,
   fetchStats,
+  getBotViewSeq,
   getCredentialEpoch,
+  getSessionCursor,
+  getSessionEvents,
   saveFavorite,
   saveToken,
   searchNotes,
   sendManagerChat,
   sendTurn,
+  setLocalActiveSession,
   showToast,
   store,
   submitApproval,
@@ -33,7 +41,7 @@ import {
   updateBot,
   updateNoteRules,
   uploadBotAttachment,
-} from './store.js?v=21';
+} from './store.js?v=23';
 
 function escapeHtml(raw) {
   return String(raw || '')
@@ -255,6 +263,8 @@ const app = createApp({
     const collectNote = ref('');
     const collectItems = ref([]);
     const savingFavorite = ref(false);
+    let collectModalToken = 0;
+    const showSessionMenu = ref(false);
     const showFavoritesDrawer = ref(false);
     const favSearchQuery = ref('');
     const favScope = ref('all'); // all | current_bot
@@ -267,7 +277,8 @@ const app = createApp({
     const loggingIn = ref(false);
     let loginAttemptSeq = 0;
     const tokenInput = ref(localStorage.getItem('pc_cli_client_token') || '');
-    const promptInput = ref('');
+    const draftTextByScope = reactive({});
+    const draftAttachmentsByScope = reactive({});
     const sending = ref(false);
     const updatingApprovalMode = ref(false);
     const streamEl = ref(null);
@@ -295,6 +306,8 @@ const app = createApp({
     let voiceReqSeq = 0;
     let activeVoiceReqId = '';
     let activeVoiceBotId = '';
+    let activeVoiceScopeKey = '';
+    let activeVoiceEpoch = -1;
 
     const instructionTemplates = [
       {
@@ -391,9 +404,174 @@ const app = createApp({
 
     const activeBot = computed(() => store.bots.find((b) => b.bot_id === store.activeBotId) || null);
 
+    const activeSessions = computed(() => {
+      if (!store.activeBotId) return [];
+      return store.sessionsByBot[store.activeBotId] || [];
+    });
+
+    const activeSessionId = computed(() => {
+      if (!store.activeBotId) return null;
+      if (Object.prototype.hasOwnProperty.call(store.activeSessionByBot, store.activeBotId)) {
+        return store.activeSessionByBot[store.activeBotId];
+      }
+      return null;
+    });
+
+    const activeSessionObj = computed(() => {
+      if (!activeSessionId.value) return null;
+      return activeSessions.value.find((s) => s.session_id === activeSessionId.value) || null;
+    });
+
+    const activeSessionsMeta = computed(() => {
+      if (!store.activeBotId) return { loaded: false, failed: false, total: 0, hasMore: false, nextOffset: 0, activeSessionId: null };
+      return store.sessionsMetaByBot[store.activeBotId] || { loaded: false, failed: false, total: 0, hasMore: false, nextOffset: 0, activeSessionId: null };
+    });
+
+    const hasMoreSessions = computed(() => Boolean(activeSessionsMeta.value && activeSessionsMeta.value.hasMore));
+    const totalSessionsCount = computed(() => Math.max(activeSessions.value.length, Number((activeSessionsMeta.value && activeSessionsMeta.value.total) || 0)));
+
+    const currentInputScopeKey = computed(() => {
+      const botId = store.activeBotId;
+      if (!botId) return '';
+      const epoch = store.credentialEpoch;
+      if (activeSessionId.value) {
+        return `e${epoch}::${botId}::${activeSessionId.value}`;
+      }
+      const dkey = store.draftKeyByBot[botId] || ensureBotDraftKey(botId);
+      return `e${epoch}::${botId}::${dkey}`;
+    });
+
+    function clearAllDraftsAndAttachments() {
+      for (const k of Object.keys(draftAttachmentsByScope)) {
+        const list = draftAttachmentsByScope[k] || [];
+        for (const att of list) {
+          if (att && att.previewUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+            URL.revokeObjectURL(att.previewUrl);
+          }
+        }
+        delete draftAttachmentsByScope[k];
+      }
+      for (const k of Object.keys(draftTextByScope)) {
+        delete draftTextByScope[k];
+      }
+    }
+
+    watch(() => store.credentialEpoch, () => {
+      // 非内部续期导致凭证代次切换时，立刻清空所有草稿与附件、作废语音与收藏弹窗，杜绝跨凭证泄露
+      clearAllDraftsAndAttachments();
+      cancelActiveVoice();
+      exitSessionScopedSelection();
+      showSessionMenu.value = false;
+      if (showCollectModal.value) {
+        showCollectModal.value = false;
+        collectModalToken += 1;
+      }
+    }, { flush: 'sync' });
+
+    const promptInput = computed({
+      get() {
+        const k = currentInputScopeKey.value;
+        return k ? (draftTextByScope[k] || '') : '';
+      },
+      set(val) {
+        const k = currentInputScopeKey.value;
+        if (k) {
+          draftTextByScope[k] = String(val ?? '');
+        }
+      },
+    });
+
+    const runningSessionForActiveBot = computed(() => {
+      const bot = activeBot.value;
+      if (bot && bot.running_session_id) {
+        const found = activeSessions.value.find((s) => s.session_id === bot.running_session_id);
+        return found || { session_id: bot.running_session_id };
+      }
+      return activeSessions.value.find((s) => s.has_running_turn) || null;
+    });
+
+    const canCancelCurrentSession = computed(() => {
+      const bot = activeBot.value;
+      if (!bot || (bot.status !== 'running' && bot.status !== 'waiting_approval')) return false;
+      // 中止严格依赖同一份 Bot 快照中的 running_turn_id 与 running_session_id，严禁使用历史列表缓存推断
+      const runTurnId = String(bot.running_turn_id || '').trim();
+      const runSid = String(bot.running_session_id || '').trim();
+      if (!runTurnId || !runSid) {
+        return false;
+      }
+      return activeSessionId.value === runSid;
+    });
+
+    const isViewingOtherSessionWhileBusy = computed(() => {
+      const bot = activeBot.value;
+      if (!bot || (bot.status !== 'running' && bot.status !== 'waiting_approval')) return false;
+      const runSess = runningSessionForActiveBot.value;
+      if (!runSess) return false;
+      return activeSessionId.value !== runSess.session_id;
+    });
+
+    const canLoadOlderEvents = computed(() => {
+      if (!store.activeBotId || !activeSessionId.value) return false;
+      const cur = getSessionCursor(store.activeBotId, activeSessionId.value);
+      return Boolean(cur && cur.hasMoreOlder);
+    });
+
+    const groupedSessions = computed(() => {
+      const list = activeSessions.value;
+      if (!list.length) return [];
+      const now = new Date();
+      const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+      const yesterdayStart = todayStart - 86400000;
+      const groups = [
+        { key: 'today', label: '今天', items: [] },
+        { key: 'yesterday', label: '昨天', items: [] },
+        { key: 'earlier', label: '更早', items: [] },
+      ];
+      for (const s of list) {
+        const ts = Number(s.updated_at || s.created_at || 0);
+        if (ts >= todayStart) groups[0].items.push(s);
+        else if (ts >= yesterdayStart) groups[1].items.push(s);
+        else groups[2].items.push(s);
+      }
+      return groups.filter((g) => g.items.length > 0);
+    });
+
+    function formatSessionTime(ts) {
+      if (!ts) return '';
+      const d = new Date(ts);
+      const now = new Date();
+      const pad = (n) => String(n).padStart(2, '0');
+      if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) {
+        return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      }
+      return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    }
+
+    function formatApprovalSessionTag(appr) {
+      if (!appr) return '';
+      const sid = appr.session_id || (appr.raw_request && appr.raw_request.session_id) || '';
+      const title = appr.session_title || (appr.raw_request && appr.raw_request.session_title) || '';
+      if (sid) {
+        const shortId = sid.slice(-6);
+        return title ? `会话: ${title.slice(0, 22)} (#${shortId})` : `会话 #${shortId}`;
+      }
+      if (appr.turn_id) {
+        return `回合 ${appr.turn_id.slice(-8)}`;
+      }
+      return appr.bot_id ? `Bot ${appr.bot_id}` : '';
+    }
+
     const activeBotApprovals = computed(() => {
       if (!store.activeBotId) return [];
-      return store.pendingApprovals.filter((a) => a.bot_id === store.activeBotId);
+      const curSid = activeSessionId.value;
+      return store.pendingApprovals.filter((a) => {
+        if (a.bot_id !== store.activeBotId) return false;
+        // 单会话聊天只显示对应回合所属会话的审批（无会话归属的 Bot 级审批如删 Bot 除外）
+        if (a.session_id) {
+          return curSid && a.session_id === curSid;
+        }
+        return true;
+      });
     });
 
     // 将原始事件流聚合为结构化展示项（把连续 text_delta 合并、把 tool_start/tool_end 配对）
@@ -402,8 +580,8 @@ const app = createApp({
       const refNow = dayParts.length === 3 && dayParts.every(Number.isFinite)
         ? new Date(dayParts[0], dayParts[1] - 1, dayParts[2], 12, 0, 0)
         : new Date();
-      if (!store.activeBotId) return [];
-      const raw = store.eventsByBot[store.activeBotId] || [];
+      if (!store.activeBotId || !activeSessionId.value) return [];
+      const raw = getSessionEvents(store.activeBotId, activeSessionId.value);
       const items = [];
       const toolIndexByKey = new Map();
       const jobsById = new Map();
@@ -612,6 +790,8 @@ const app = createApp({
       const hadActive = Boolean(activeVoiceReqId || voiceState.value !== 'idle');
       activeVoiceReqId = '';
       activeVoiceBotId = '';
+      activeVoiceScopeKey = '';
+      activeVoiceEpoch = -1;
       voiceState.value = 'idle';
       voiceTarget.value = '';
       if (hadActive && window.AndroidPcCliVoiceChannel && typeof window.AndroidPcCliVoiceChannel.postMessage === 'function') {
@@ -621,13 +801,31 @@ const app = createApp({
       }
     }
 
+    function confirmLeaveCollectModalIfNeeded() {
+      if (!showCollectModal.value) return true;
+      const ok = window.confirm('当前有未保存的收藏弹窗，切换会话将放弃已编辑内容，是否继续？');
+      if (ok) {
+        showCollectModal.value = false;
+        collectModalToken += 1;
+      }
+      return ok;
+    }
+
+    function exitSessionScopedSelection() {
+      selectFavMode.value = false;
+      selectedFavKeys.value = [];
+    }
+
     async function openBot(botId) {
+      if (store.activeBotId && store.activeBotId !== botId) {
+        if (!confirmLeaveCollectModalIfNeeded()) return;
+      }
       const startEpoch = getCredentialEpoch();
+      showSessionMenu.value = false;
       if (store.activeBotId !== botId) {
         cancelActiveVoice();
         promptInputSource.value = 'text';
-        selectFavMode.value = false;
-        selectedFavKeys.value = [];
+        exitSessionScopedSelection();
       }
       store.activeBotId = botId;
       window.location.hash = `#bot/${botId}`;
@@ -637,22 +835,123 @@ const app = createApp({
         return;
       }
       try {
-        await fetchEventsIncremental(botId);
+        const sessRes = await fetchBotSessions(botId, { limit: 50, offset: 0, append: false });
         if (getCredentialEpoch() !== startEpoch || store.activeBotId !== botId) {
           return;
         }
-        await fetchPendingApprovals(botId);
+        const sessions = sessRes.sessions || [];
+        const hasLocalChoice = Object.prototype.hasOwnProperty.call(store.activeSessionByBot, botId);
+        let chosenSid = hasLocalChoice ? store.activeSessionByBot[botId] : undefined;
+
+        // 严格优先本次 sessions 响应的 active_session_id：服务端明确为 null（如已重置/新建）时初次进入草稿态，绝不回退 sessions[0]
+        if (!hasLocalChoice) {
+          const srvActive = sessRes.active_session_id;
+          if (srvActive) {
+            chosenSid = srvActive;
+          } else {
+            chosenSid = null;
+          }
+          setLocalActiveSession(botId, chosenSid, { newDraft: chosenSid === null });
+        } else if (chosenSid !== null && !sessions.some((s) => s.session_id === chosenSid)) {
+          // 若本机旧选中的会话已不在列表里，按服务端 active_session_id 重置（不擅自选旧会话）
+          chosenSid = sessRes.active_session_id || null;
+          setLocalActiveSession(botId, chosenSid, { newDraft: chosenSid === null });
+        }
+
+        if (chosenSid) {
+          await fetchSessionEventsInitial(botId, chosenSid);
+          if (getCredentialEpoch() !== startEpoch || store.activeBotId !== botId) {
+            return;
+          }
+        }
+        await fetchPendingApprovals();
         if (getCredentialEpoch() === startEpoch && store.activeBotId === botId) {
           scrollToBottom();
         }
       } catch (e) {
         if (getCredentialEpoch() === startEpoch) {
-          showToast(e.message);
+          showToast(e.message || '加载会话列表失败');
         }
       }
     }
 
+    function toggleSessionMenu(bot) {
+      if (!bot) return;
+      showSessionMenu.value = !showSessionMenu.value;
+      if (showSessionMenu.value) {
+        fetchBotSessions(bot.bot_id, { limit: 50, offset: 0, append: false }).catch(() => {});
+      }
+    }
+
+    async function handleLoadMoreSessions(bot) {
+      if (!bot || store.loadingSessions) return;
+      const meta = store.sessionsMetaByBot[bot.bot_id];
+      if (!meta || !meta.hasMore) return;
+      try {
+        await fetchBotSessions(bot.bot_id, {
+          limit: 50,
+          offset: meta.nextOffset || (store.sessionsByBot[bot.bot_id] || []).length,
+          append: true,
+        });
+      } catch (e) {
+        showToast(e.message || '加载更多会话失败');
+      }
+    }
+
+    function handleStartNewSession(bot) {
+      if (!bot) return;
+      if (!confirmLeaveCollectModalIfNeeded()) return;
+      showSessionMenu.value = false;
+      exitSessionScopedSelection();
+      // 同一凭证、同一 Bot 下复用未发送的本地草稿（回看历史后再返回可完整恢复文字、引用与附件）
+      setLocalActiveSession(bot.bot_id, null, { newDraft: false });
+      showToast('已进入新会话草稿，发送首条消息后自动创建历史记录', 2200);
+    }
+
+    async function handleSelectSession(bot, sessionId) {
+      if (!bot || !sessionId) return;
+      if (store.activeSessionByBot[bot.bot_id] === sessionId) {
+        showSessionMenu.value = false;
+        return;
+      }
+      if (!confirmLeaveCollectModalIfNeeded()) return;
+      const startEpoch = getCredentialEpoch();
+      showSessionMenu.value = false;
+      exitSessionScopedSelection();
+      setLocalActiveSession(bot.bot_id, sessionId);
+      try {
+        await fetchSessionEventsInitial(bot.bot_id, sessionId);
+        if (getCredentialEpoch() === startEpoch && store.activeBotId === bot.bot_id && store.activeSessionByBot[bot.bot_id] === sessionId) {
+          scrollToBottom();
+        }
+      } catch (e) {
+        if (getCredentialEpoch() === startEpoch) {
+          showToast(e.message || '加载历史会话失败');
+        }
+      }
+    }
+
+    async function handleLoadOlderEvents() {
+      const botId = store.activeBotId;
+      const sid = activeSessionId.value;
+      if (!botId || !sid || store.loadingOlderEvents) return;
+      const el = streamEl.value;
+      const prevHeight = el ? el.scrollHeight : 0;
+      const prevTop = el ? el.scrollTop : 0;
+      try {
+        await fetchSessionEventsOlder(botId, sid);
+        await nextTick();
+        if (el && store.activeBotId === botId && store.activeSessionByBot[botId] === sid) {
+          el.scrollTop = prevTop + (el.scrollHeight - prevHeight);
+        }
+      } catch (e) {
+        showToast(e.message || '加载更早历史失败');
+      }
+    }
+
     function backToList() {
+      if (!confirmLeaveCollectModalIfNeeded()) return;
+      showSessionMenu.value = false;
       cancelActiveVoice();
       store.activeBotId = null;
       window.location.hash = '';
@@ -771,11 +1070,21 @@ const app = createApp({
       }
     }
 
-    const pendingAttachments = ref([]);
+    const pendingAttachments = computed(() => {
+      const k = currentInputScopeKey.value;
+      return k ? (draftAttachmentsByScope[k] || []) : [];
+    });
     const attachmentInputRef = ref(null);
     let _attSeq = 0;
     const MAX_ATTACHMENT_BYTES = 2.5 * 1024 * 1024;
     const MAX_PENDING_ATTACHMENTS = 5;
+
+    function _ensureScopeAttachments(scopeKey) {
+      if (!draftAttachmentsByScope[scopeKey]) {
+        draftAttachmentsByScope[scopeKey] = [];
+      }
+      return draftAttachmentsByScope[scopeKey];
+    }
 
     function readFileAsBase64(file) {
       return new Promise((resolve, reject) => {
@@ -791,10 +1100,15 @@ const app = createApp({
     }
 
     async function addAttachmentFiles(files) {
+      const startEpoch = getCredentialEpoch();
+      const scopeKey = currentInputScopeKey.value;
+      if (!scopeKey) return;
       const list = Array.from(files || []).filter(Boolean);
       if (list.length === 0) return;
       for (const file of list) {
-        if (pendingAttachments.value.length >= MAX_PENDING_ATTACHMENTS) {
+        if (getCredentialEpoch() !== startEpoch) return;
+        const bucket = _ensureScopeAttachments(scopeKey);
+        if (bucket.length >= MAX_PENDING_ATTACHMENTS) {
           showToast(`单次最多附加 ${MAX_PENDING_ATTACHMENTS} 个文件`);
           break;
         }
@@ -811,12 +1125,22 @@ const app = createApp({
         }
         try {
           const dataBase64 = await readFileAsBase64(file);
+          // 异步读文件期间若已切换登录凭证，直接丢弃，绝不写回新凭证缓存
+          if (getCredentialEpoch() !== startEpoch) {
+            return;
+          }
           const ext = (mime.split('/')[1] || (isImg ? 'png' : 'mp3')).replace(/[^a-z0-9]/g, '') || (isImg ? 'png' : 'mp3');
           const filename = file.name || `${isImg ? 'pasted-image' : 'pasted-audio'}-${Date.now()}.${ext}`;
           const previewUrl = isImg && typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
             ? URL.createObjectURL(file)
             : '';
-          pendingAttachments.value.push({
+          if (getCredentialEpoch() !== startEpoch) {
+            if (previewUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+              URL.revokeObjectURL(previewUrl);
+            }
+            return;
+          }
+          _ensureScopeAttachments(scopeKey).push({
             id: `att_${++_attSeq}_${Date.now()}`,
             kind: isImg ? 'image' : 'audio',
             filename,
@@ -826,7 +1150,9 @@ const app = createApp({
             dataBase64,
           });
         } catch (e) {
-          showToast(e.message || '读取粘贴附件失败');
+          if (getCredentialEpoch() === startEpoch) {
+            showToast(e.message || '读取粘贴附件失败');
+          }
         }
       }
     }
@@ -864,57 +1190,85 @@ const app = createApp({
 
     function handleAttachmentFileSelect(event) {
       const files = event && event.target && event.target.files;
+      let pending = Promise.resolve();
       if (files && files.length > 0) {
-        addAttachmentFiles(files);
+        pending = addAttachmentFiles(files);
       }
       if (event && event.target) {
         event.target.value = '';
       }
+      return pending;
     }
 
-    function removePendingAttachment(id) {
-      const idx = pendingAttachments.value.findIndex((a) => a.id === id);
+    function removePendingAttachment(id, scopeKey = currentInputScopeKey.value) {
+      if (!scopeKey || !draftAttachmentsByScope[scopeKey]) return;
+      const bucket = draftAttachmentsByScope[scopeKey];
+      const idx = bucket.findIndex((a) => a.id === id);
       if (idx < 0) return;
-      const [removed] = pendingAttachments.value.splice(idx, 1);
+      const [removed] = bucket.splice(idx, 1);
       if (removed && removed.previewUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
         URL.revokeObjectURL(removed.previewUrl);
       }
     }
 
-    function clearPendingAttachments() {
-      for (const att of pendingAttachments.value) {
-        if (att && att.previewUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+    function clearPendingAttachments(scopeKey = currentInputScopeKey.value, onlyIds = null) {
+      if (!scopeKey || !draftAttachmentsByScope[scopeKey]) return;
+      const bucket = draftAttachmentsByScope[scopeKey];
+      const idSet = onlyIds ? new Set(onlyIds) : null;
+      const kept = [];
+      for (const att of bucket) {
+        if (idSet && !idSet.has(att.id)) {
+          kept.push(att);
+        } else if (att && att.previewUrl && typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
           URL.revokeObjectURL(att.previewUrl);
         }
       }
-      pendingAttachments.value = [];
+      draftAttachmentsByScope[scopeKey] = kept;
     }
-
-    watch(() => store.activeBotId, (nextId, prevId) => {
-      if (nextId !== prevId && pendingAttachments.value.length > 0) {
-        clearPendingAttachments();
-      }
-    });
 
     async function handleSendPrompt() {
       const targetBotId = store.activeBotId;
-      const text = promptInput.value.trim();
-      const attachmentsToSend = pendingAttachments.value.slice();
+      const targetBot = activeBot.value;
+      const sessMeta = targetBotId ? store.sessionsMetaByBot[targetBotId] : null;
+      if (sessMeta && sessMeta.failed && !sessMeta.loaded) {
+        showToast('会话列表加载失败，请先刷新或重试后再发送');
+        return;
+      }
+      if (!targetBotId || !Object.prototype.hasOwnProperty.call(store.activeSessionByBot, targetBotId)) {
+        showToast('正在初始化会话状态，请稍候再发送');
+        return;
+      }
+      const targetSessionId = store.activeSessionByBot[targetBotId];
+      const snapScopeKey = currentInputScopeKey.value;
+      const snapViewSeq = getBotViewSeq(targetBotId);
+      const snapDraftKey = store.draftKeyByBot[targetBotId] || '';
+      const rawText = snapScopeKey ? (draftTextByScope[snapScopeKey] || '') : '';
+      const text = rawText.trim();
+      const attachmentsToSend = snapScopeKey ? (draftAttachmentsByScope[snapScopeKey] || []).slice() : [];
+      const sentAttIds = attachmentsToSend.map((a) => a.id);
+
       if ((!text && attachmentsToSend.length === 0) || !targetBotId || sending.value || updatingApprovalMode.value) {
         if (updatingApprovalMode.value) {
           showToast('正在切换审批模式，请稍候再发送');
         }
         return;
       }
+      if (targetBot && (targetBot.status === 'running' || targetBot.status === 'waiting_approval')) {
+        showToast('当前 Bot 有运行中的回合，请待结束或中止后再发送');
+        return;
+      }
+      if (activeSessionObj.value && activeSessionObj.value.read_only) {
+        showToast('早期历史记录为只读归档，请点「＋ 新会话」继续对话');
+        return;
+      }
       sending.value = true;
       const src = promptInputSource.value === 'voice' ? 'voice' : 'text';
       try {
-        // 发送回合前实时回源复核所有 [[kb:note:<id>]] / [[kb:ebook:<id>]] 引用，并按服务端最新内容展开
         let finalPrompt = text;
         if (attachmentsToSend.length > 0) {
           const uploadedLines = [];
           for (const att of attachmentsToSend) {
-            if (store.activeBotId !== targetBotId) {
+            if (store.activeBotId !== targetBotId || getBotViewSeq(targetBotId) !== snapViewSeq) {
               throw new Error('已切换会话，已取消本次发送');
             }
             const up = await uploadBotAttachment(targetBotId, {
@@ -971,15 +1325,45 @@ const app = createApp({
             return `【引用电子书：${b.title}】${meta ? `（${meta}）` : ''} book_id=${b.book_id}`;
           });
         }
-        if (store.activeBotId !== targetBotId) {
+        if (store.activeBotId !== targetBotId || getBotViewSeq(targetBotId) !== snapViewSeq) {
           throw new Error('已切换会话，已取消本次发送');
         }
-        await sendTurn(targetBotId, finalPrompt, src);
+        const startEpoch = getCredentialEpoch();
+        await sendTurn(targetBotId, finalPrompt, src, targetSessionId, {
+          expectedViewSeq: snapViewSeq,
+          expectedDraftKey: snapDraftKey,
+        });
+        if (getCredentialEpoch() !== startEpoch) {
+          return;
+        }
+        fetchBotSessions(targetBotId, { limit: 50, offset: 0, append: false }).catch(() => {});
         lastTurnSentAt = Date.now();
-        promptInput.value = '';
-        promptInputSource.value = 'text';
-        clearPendingAttachments();
-        scrollToBottom();
+        // 核对发送快照后仅清理来源 scope 中已发送的草稿与附件，绝不误清用户切走后的新输入
+        if (snapScopeKey && (draftTextByScope[snapScopeKey] || '') === rawText) {
+          draftTextByScope[snapScopeKey] = '';
+        }
+        if (snapScopeKey && sentAttIds.length > 0) {
+          clearPendingAttachments(snapScopeKey, sentAttIds);
+        }
+        // 草稿首发成功后轮换草稿键；若发送途中用户在原草稿又输入了新内容，迁移到新草稿键保留
+        if (targetSessionId === null) {
+          const leftoverText = snapScopeKey ? (draftTextByScope[snapScopeKey] || '') : '';
+          const leftoverAtts = snapScopeKey ? (draftAttachmentsByScope[snapScopeKey] || []).slice() : [];
+          if (snapScopeKey) {
+            delete draftTextByScope[snapScopeKey];
+            delete draftAttachmentsByScope[snapScopeKey];
+          }
+          const nextDraftKey = ensureBotDraftKey(targetBotId, { forceNew: true });
+          const nextDraftScope = `e${startEpoch}::${targetBotId}::${nextDraftKey}`;
+          if (leftoverText) draftTextByScope[nextDraftScope] = leftoverText;
+          if (leftoverAtts.length) draftAttachmentsByScope[nextDraftScope] = leftoverAtts;
+        }
+        if (currentInputScopeKey.value === snapScopeKey) {
+          promptInputSource.value = 'text';
+        }
+        if (store.activeBotId === targetBotId) {
+          scrollToBottom();
+        }
       } catch (e) {
         showToast(e.message || '发送失败');
       } finally {
@@ -1006,6 +1390,8 @@ const app = createApp({
       const boundBotId = safeTarget === 'prompt' ? String(store.activeBotId || '') : '';
       activeVoiceReqId = nextReqId;
       activeVoiceBotId = boundBotId;
+      activeVoiceScopeKey = safeTarget === 'prompt' ? currentInputScopeKey.value : '';
+      activeVoiceEpoch = getCredentialEpoch();
       window.AndroidPcCliVoiceChannel.postMessage(JSON.stringify({
         action: 'toggle',
         reqId: nextReqId,
@@ -1023,6 +1409,8 @@ const app = createApp({
       if (state === 'idle') {
         activeVoiceReqId = '';
         activeVoiceBotId = '';
+        activeVoiceScopeKey = '';
+        activeVoiceEpoch = -1;
       }
       if (message) {
         showToast(message, state === 'recording' ? 2200 : 3200);
@@ -1033,7 +1421,10 @@ const app = createApp({
       if (!reqId || reqId !== activeVoiceReqId) {
         return;
       }
-      if (target === 'prompt' && String(botId || '') !== String(store.activeBotId || '')) {
+      if (activeVoiceEpoch !== getCredentialEpoch()) {
+        return;
+      }
+      if (target === 'prompt' && (String(botId || '') !== String(store.activeBotId || '') || activeVoiceScopeKey !== currentInputScopeKey.value)) {
         return;
       }
       const clean = String(text || '').trim();
@@ -1057,9 +1448,17 @@ const app = createApp({
       if (!store.activeBotId || cancelling.value) return;
       // 防止刚点「发送」后手抖双击立即把刚发出的回合停掉
       if (Date.now() - lastTurnSentAt < 400) return;
+      const bot = activeBot.value;
+      const expectedTurnId = bot ? String(bot.running_turn_id || '').trim() : '';
+      const runningSid = bot ? String(bot.running_session_id || '').trim() : '';
+      if (!canCancelCurrentSession.value || !expectedTurnId || !runningSid || activeSessionId.value !== runningSid) {
+        fetchBots().catch(() => {});
+        showToast('运行回合信息尚未同步，正在刷新状态，请稍后再试');
+        return;
+      }
       cancelling.value = true;
       try {
-        const res = await cancelTurn(store.activeBotId);
+        const res = await cancelTurn(store.activeBotId, expectedTurnId);
         showToast(res.forced ? '节点离线，已强制重置状态' : '已下发中止指令');
       } catch (e) {
         showToast(e.message);
@@ -1273,6 +1672,8 @@ const app = createApp({
         await updateBot(targetId, payload);
         showPromptModal.value = false;
         if (doReset) {
+          exitSessionScopedSelection();
+          setLocalActiveSession(targetId, null, { newDraft: false });
           showToast('已保存角色指令并开启新会话（下一条消息立即生效）');
         } else if (promptEditHasSession.value && nextPrompt) {
           showToast('已保存角色指令（将在下次开启「新会话」时注入）');
@@ -1288,7 +1689,7 @@ const app = createApp({
     }
 
     async function handleDeleteBot(bot) {
-      if (!window.confirm(`确认删除 Bot "${bot.name}" 及其全部历史日志？`)) return;
+      if (!window.confirm(`确认删除 Bot "${bot.name}" 及其全部历史会话与日志？（已保存的独立知识库收藏将保留）`)) return;
       try {
         await deleteBot(bot.bot_id);
         showToast(`已删除 ${bot.name}`);
@@ -1431,6 +1832,8 @@ const app = createApp({
 
     async function _openCollectModalWithItems(items, overrideContent = '') {
       if (!activeBot.value || !items.length) return;
+      const myToken = ++collectModalToken;
+      const snapBotId = activeBot.value.bot_id;
       collectItems.value = items;
       collectTitle.value = _buildDefaultCollectTitle(items);
       if (overrideContent) {
@@ -1446,8 +1849,8 @@ const app = createApp({
       collectTargetId.value = '';
       showCollectModal.value = true;
       try {
-        const list = await fetchBotFavorites(activeBot.value.bot_id);
-        if (list.length) {
+        const list = await fetchBotFavorites(snapBotId);
+        if (myToken === collectModalToken && showCollectModal.value && list.length && !collectTargetId.value) {
           collectTargetId.value = list[0].id;
         }
       } catch (_) {}
@@ -1502,24 +1905,43 @@ const app = createApp({
         showToast('请选择要追加的已有收藏');
         return;
       }
+      // 固定本次保存的来源、目标和弹窗代数，异步返回不得污染切换后的新会话选择或覆盖新弹窗
+      const snapToken = collectModalToken;
+      const snapBot = {
+        bot_id: activeBot.value.bot_id,
+        name: activeBot.value.name || '',
+        node_id: activeBot.value.node_id || '',
+        cwd: activeBot.value.cwd || '',
+      };
+      const snapSessionId = activeSessionId.value;
+      const snapItems = collectItems.value.slice();
+      const snapTitle = collectTitle.value.trim();
+      const snapTags = collectTags.value.trim();
+      const snapNote = collectNote.value.trim();
+      const snapAppendToId = collectMode.value === 'append' ? collectTargetId.value : '';
+
       savingFavorite.value = true;
       try {
         const res = await saveFavorite({
-          bot_id: activeBot.value.bot_id,
-          bot_name: activeBot.value.name || '',
-          node_id: activeBot.value.node_id || '',
-          cwd: activeBot.value.cwd || '',
-          title: collectTitle.value.trim(),
+          bot_id: snapBot.bot_id,
+          bot_name: snapBot.name,
+          node_id: snapBot.node_id,
+          cwd: snapBot.cwd,
+          title: snapTitle,
           content,
-          tags: collectTags.value.trim(),
-          note: collectNote.value.trim(),
-          items: collectItems.value,
-          append_to_id: collectMode.value === 'append' ? collectTargetId.value : '',
+          tags: snapTags,
+          note: snapNote,
+          items: snapItems,
+          append_to_id: snapAppendToId,
         });
-        showCollectModal.value = false;
-        selectFavMode.value = false;
-        selectedFavKeys.value = [];
-        await fetchBotFavorites(activeBot.value.bot_id).catch(() => {});
+        if (snapToken === collectModalToken) {
+          showCollectModal.value = false;
+          if (store.activeBotId === snapBot.bot_id && activeSessionId.value === snapSessionId) {
+            selectFavMode.value = false;
+            selectedFavKeys.value = [];
+          }
+        }
+        await fetchBotFavorites(snapBot.bot_id).catch(() => {});
         if (showFavoritesDrawer.value) {
           await handleSearchFavorites();
         }
@@ -1746,11 +2168,23 @@ const app = createApp({
       }
     });
 
+    const handleDocClickCloseMenu = () => {
+      if (showSessionMenu.value) {
+        showSessionMenu.value = false;
+      }
+    };
+
+    onMounted(() => {
+      window.addEventListener('resize', handleResize);
+      document.addEventListener('click', handleDocClickCloseMenu);
+    });
+
     onUnmounted(() => {
       window.removeEventListener('resize', handleResize);
       window.removeEventListener('focus', handleVisibilityOrFocus);
       if (typeof document !== 'undefined' && document.removeEventListener) {
         document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+        document.removeEventListener('click', handleDocClickCloseMenu);
       }
       if (midnightTimerId !== null) {
         clearTimeout(midnightTimerId);
@@ -1763,6 +2197,24 @@ const app = createApp({
       isDesktop,
       selectDesktopBot,
       copyBotId,
+      showSessionMenu,
+      activeSessions,
+      activeSessionId,
+      activeSessionObj,
+      hasMoreSessions,
+      totalSessionsCount,
+      groupedSessions,
+      runningSessionForActiveBot,
+      canCancelCurrentSession,
+      isViewingOtherSessionWhileBusy,
+      canLoadOlderEvents,
+      formatSessionTime,
+      formatApprovalSessionTag,
+      toggleSessionMenu,
+      handleLoadMoreSessions,
+      handleStartNewSession,
+      handleSelectSession,
+      handleLoadOlderEvents,
       showCreateDrawer,
       showPromptModal,
       promptEditBotName,

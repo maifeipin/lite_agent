@@ -75,6 +75,20 @@ def unwrap_agy_event(ev: Dict[str, Any]) -> Dict[str, Any]:
     return ev
 
 
+def validate_explicit_agy_session_id(native_session_id: Optional[str]) -> Optional[str]:
+    """校验显式提供的 AGY 会话 ID；为空返回 None，非空但非法直接抛 ValueError，严禁静默新开对话。"""
+    if native_session_id is None:
+        return None
+    clean = str(native_session_id).strip()
+    if not clean:
+        return None
+    if not _AGY_CONV_UUID_RE.match(clean):
+        raise ValueError(
+            f"无法恢复历史会话（AGY 会话 ID 格式无效: {clean}），已停止发送以避免静默新建上下文；请另开新会话"
+        )
+    return clean
+
+
 class AgyCliAdapter(BaseCliAdapter):
     """AGY CLI Phase 1 流式 JSONL 适配器。"""
 
@@ -127,8 +141,9 @@ class AgyCliAdapter(BaseCliAdapter):
             cli_args.append("--dangerously-skip-permissions")
         if model:
             cli_args.extend(["--model", model])
-        if native_session_id and _AGY_CONV_UUID_RE.match(native_session_id.strip()):
-            cli_args.extend(["--conversation", native_session_id.strip()])
+        clean_sid = validate_explicit_agy_session_id(native_session_id)
+        if clean_sid:
+            cli_args.extend(["--conversation", clean_sid])
         if cwd:
             cli_args.extend(["--add-dir", cwd])
         return build_spawn_argv(self.executable, cli_args, self.env)
@@ -163,6 +178,13 @@ class AgyCliAdapter(BaseCliAdapter):
         execution_mode: str = "agent",
         reasoning_effort: str = "",
     ) -> TurnResult:
+        try:
+            validated_sid = validate_explicit_agy_session_id(native_session_id)
+        except ValueError as exc:
+            err_msg = str(exc)
+            await on_event("error", {"message": err_msg})
+            return TurnResult(status="failed", native_session_id=native_session_id, error=err_msg)
+
         mode = normalize_execution_mode(execution_mode)
         if approval_mode == "ask" or self.prefer_acp or mode in ("plan", "chat"):
             return await self._run_acp_turn(
@@ -170,7 +192,7 @@ class AgyCliAdapter(BaseCliAdapter):
                 turn_id=turn_id,
                 cwd=cwd,
                 prompt=prompt,
-                native_session_id=native_session_id,
+                native_session_id=validated_sid,
                 approval_mode=approval_mode,
                 model=model,
                 on_event=on_event,
@@ -183,7 +205,7 @@ class AgyCliAdapter(BaseCliAdapter):
             turn_id=turn_id,
             cwd=cwd,
             prompt=prompt,
-            native_session_id=native_session_id,
+            native_session_id=validated_sid,
             approval_mode=approval_mode,
             model=model,
             on_event=on_event,
@@ -329,13 +351,18 @@ class AgyCliAdapter(BaseCliAdapter):
                     "initialize",
                     {"protocolVersion": 1, "clientCapabilities": {}},
                 )
-                if session_id and _AGY_CONV_UUID_RE.match(session_id.strip()):
+                if session_id:
+                    clean_sid = session_id.strip()
+                    if not _AGY_CONV_UUID_RE.match(clean_sid):
+                        raise RuntimeError(
+                            f"无法恢复历史会话（AGY 会话 ID 格式无效: {clean_sid}），已停止发送以避免静默新建上下文；请另开新会话"
+                        )
                     try:
-                        await _call_phase("session/load", {"sessionId": session_id, "cwd": cwd, "mcpServers": []})
-                    except Exception:
-                        created = await _call_phase("session/new", {"cwd": cwd, "mcpServers": []})
-                        if isinstance(created, dict) and created.get("sessionId"):
-                            session_id = str(created["sessionId"])
+                        await _call_phase("session/load", {"sessionId": clean_sid, "cwd": cwd, "mcpServers": []})
+                    except Exception as load_exc:
+                        raise RuntimeError(
+                            f"无法恢复历史会话 ({clean_sid}): {load_exc}。已停止发送以避免静默切换至新上下文，请重试或开启新会话"
+                        ) from load_exc
                 else:
                     created = await _call_phase("session/new", {"cwd": cwd, "mcpServers": []})
                     if isinstance(created, dict) and created.get("sessionId"):

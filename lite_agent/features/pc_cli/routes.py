@@ -11,7 +11,7 @@ from typing import Any, Dict
 from urllib.parse import parse_qs
 
 from lite_agent.features.pc_cli.favorites import PcCliFavoritesService
-from lite_agent.features.pc_cli.hub import PcCliHub
+from lite_agent.features.pc_cli.hub import PcCliHub, SESSION_UNSET
 from lite_agent.features.pc_cli.manager import PcCliManager
 from lite_agent.features.pc_cli.stats import collect_dashboard_stats
 
@@ -101,7 +101,7 @@ def handle_post_bots(handler: Any, parsed_url: Any, hub: PcCliHub) -> None:
 def handle_bots_sub_dispatch(handler: Any, parsed_url: Any, hub: PcCliHub) -> None:
     path = _strip_agent_prefix(parsed_url.path)
     method = handler.command.upper()
-    m = re.match(r"^/api/v1/pc-cli/bots/([^/]+)(?:/(events|turns|cancel|attachments))?$", path)
+    m = re.match(r"^/api/v1/pc-cli/bots/([^/]+)(?:/(sessions|events|turns|cancel|attachments))?$", path)
     if not m:
         _send_json(handler, 404, {"error": "Not found"})
         return
@@ -165,18 +165,51 @@ def handle_bots_sub_dispatch(handler: Any, parsed_url: Any, hub: PcCliHub) -> No
             _send_json(handler, 405, {"error": "Method not allowed"})
         return
 
+    if action == "sessions" and method == "GET":
+        qs = parse_qs(parsed_url.query)
+        try:
+            limit = int(qs.get("limit", ["50"])[0] or "50")
+            offset = int(qs.get("offset", ["0"])[0] or "0")
+            if not 1 <= limit <= 200 or offset < 0:
+                raise ValueError
+        except ValueError:
+            _send_json(handler, 400, {"error": "无效的会话分页参数"})
+            return
+        ok, res = hub.list_bot_sessions(bot_id, limit=limit, offset=offset)
+        _send_json(handler, 200 if ok else 404, {"success": ok, **res})
+        return
+
     if action == "events" and method == "GET":
         qs = parse_qs(parsed_url.query)
         try:
             after_seq = int(qs.get("after_seq", ["0"])[0] or "0")
             limit = int(qs.get("limit", ["200"])[0] or "200")
+            raw_before = qs.get("before_seq", [None])[0]
+            before_seq = int(raw_before) if raw_before not in (None, "") else None
             if not 0 <= after_seq <= 2**63 - 1 or not 1 <= limit <= 1000:
+                raise ValueError
+            if before_seq is not None and not 1 <= before_seq <= 2**63 - 1:
                 raise ValueError
         except ValueError:
             _send_json(handler, 400, {"error": "无效的事件游标或分页大小"})
             return
-        events = hub.repo.list_events(bot_id=bot_id, after_seq=after_seq, limit=limit)
-        _send_json(handler, 200, {"success": True, "bot_id": bot_id, "events": events})
+        raw_sid = qs.get("session_id", [None])[0]
+        session_id = raw_sid.strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
+        raw_tail = str(qs.get("tail", ["0"])[0] or "0").strip().lower()
+        tail = raw_tail in ("1", "true", "yes")
+        events = hub.repo.list_events(
+            bot_id=bot_id,
+            after_seq=after_seq,
+            limit=limit,
+            session_id=session_id,
+            before_seq=before_seq,
+            tail=tail,
+        )
+        _send_json(
+            handler,
+            200,
+            {"success": True, "bot_id": bot_id, "session_id": session_id, "events": events},
+        )
         return
 
     if action == "turns" and method == "POST":
@@ -187,10 +220,12 @@ def handle_bots_sub_dispatch(handler: Any, parsed_url: Any, hub: PcCliHub) -> No
         except Exception as e:
             _send_json(handler, 400, {"error": f"无效 JSON: {e}"})
             return
+        req_session_id = body["session_id"] if "session_id" in body else SESSION_UNSET
         ok, res = hub.start_turn(
             bot_id=bot_id,
             prompt=str(body.get("prompt") or ""),
             input_source=str(body.get("input_source") or "text"),
+            session_id=req_session_id,
         )
         _send_json(handler, 201 if ok else 400, {"success": ok, **res})
         return
@@ -213,7 +248,26 @@ def handle_bots_sub_dispatch(handler: Any, parsed_url: Any, hub: PcCliHub) -> No
         return
 
     if action == "cancel" and method == "POST":
-        ok, res = hub.cancel_turn(bot_id)
+        expected_turn_id = None
+        try:
+            content_len = int(handler.headers.get("Content-Length") or "0")
+        except (TypeError, ValueError):
+            content_len = 0
+        if content_len > 0:
+            try:
+                body = _read_body_json(handler)
+            except ValueError:
+                return
+            except Exception as e:
+                _send_json(handler, 400, {"error": f"无效 JSON: {e}"})
+                return
+            raw_tid = body.get("expected_turn_id")
+            if raw_tid is not None:
+                if not isinstance(raw_tid, str) or not raw_tid.strip():
+                    _send_json(handler, 400, {"error": "expected_turn_id 必须为非空字符串"})
+                    return
+                expected_turn_id = raw_tid.strip()
+        ok, res = hub.cancel_turn(bot_id, expected_turn_id=expected_turn_id)
         _send_json(handler, 200 if ok else 400, {"success": ok, **res})
         return
 

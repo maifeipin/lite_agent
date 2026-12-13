@@ -15,21 +15,24 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from lite_agent.core.model_management import build_model_snapshot
 from lite_agent.features.pc_cli.contracts import ApprovalType
-from lite_agent.features.pc_cli.hub import PcCliHub
+from lite_agent.features.pc_cli.hub import PcCliHub, SESSION_UNSET
 from lite_agent.features.pc_cli.stats import collect_dashboard_stats
 
 logger = logging.getLogger("features.pc_cli.manager")
 
 _SYSTEM_PROMPT = (
     "你是 Lite Agent 多 PC CLI (Codex / AGY) 手机总管助理。\n"
-    "职责：帮助用户查看在线 PC 节点、创建或调度 Bot、汇总执行进度与统计看板。\n"
+    "职责：帮助用户查看在线 PC 节点、创建或调度 Bot、查询会话历史、汇总执行进度与统计看板。\n"
     "安全与工作流铁律：\n"
     "1. 你没有直接删除 Bot 或强杀回合的权限；若用户要求删除 Bot 或中止任务，"
     "必须调用 request_delete_bot 或 request_cancel_turn 发起授权单，并提醒用户在手机确认。\n"
-    "2. 创建 Bot 前必须先调用 list_nodes 与 list_node_dirs 核对目标节点在线状态、可用引擎与真实存在的目录；"
+    "2. request_delete_bot 会删除整个 Bot 及其全部历史会话（独立知识库收藏保留）；严禁将删除单个会话的要求映射为删除 Bot。\n"
+    "3. 创建 Bot 前必须先调用 list_nodes 与 list_node_dirs 核对目标节点在线状态、可用引擎与真实存在的目录；"
     "严禁凭空编造不存在的子目录路径（如找不到合适子目录，直接使用白名单根目录或先向用户确认）。\n"
-    "3. 若用户的建 Bot 指令缺少关键上下文（目标任务、数据来源或工作目录不明确），先用 1~2 句简洁追问确认，再调用 create_bot。\n"
-    "4. 回复简洁清晰，使用中文。"
+    "4. 每个 Bot 支持多会话：可用 list_bot_sessions 查看会话列表（只读，不改变默认派发目标）；"
+    "若用户指定历史会话但同名或指代不清，先列候选向用户确认，绝不猜测或静默转投。\n"
+    "5. 若用户的建 Bot 指令缺少关键上下文（目标任务、数据来源或工作目录不明确），先用 1~2 句简洁追问确认，再调用 create_bot。\n"
+    "6. 回复简洁清晰，使用中文。"
 )
 
 MANAGER_TOOLS_SCHEMA: List[Dict[str, Any]] = [
@@ -74,12 +77,29 @@ MANAGER_TOOLS_SCHEMA: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "get_bot_progress",
-            "description": "获取指定 Bot 最近若干条事件日志，用于汇总进度或定位报错。",
+            "name": "list_bot_sessions",
+            "description": "只读列出指定 Bot 的历史会话清单（含内部 session_id、标题、轮数、最近活动时间、运行中与当前激活标记），不会改变默认派发目标。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "bot_id": {"type": "string", "description": "Bot ID"},
+                    "limit": {"type": "integer", "description": "返回会话上限，默认 20，最大 100"},
+                    "offset": {"type": "integer", "description": "分页偏移量，默认 0"},
+                },
+                "required": ["bot_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_bot_progress",
+            "description": "获取指定 Bot 某个会话最近若干条事件日志，用于汇总进度或定位报错。未指定 session_id 时优先查运行中回合所属会话，其次查服务端激活会话。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "bot_id": {"type": "string", "description": "Bot ID"},
+                    "session_id": {"type": "string", "description": "可选：指定要查询的会话 ID"},
                     "limit": {"type": "integer", "description": "返回最近条数，默认 20"},
                 },
                 "required": ["bot_id"],
@@ -134,12 +154,16 @@ MANAGER_TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "dispatch_turn",
-            "description": "向指定空闲 Bot 下发一条执行指令。",
+            "description": "向指定空闲 Bot 下发一条执行指令。session_id 省略时沿用服务端当前激活会话（无激活会话则新建）；显式传 null 表示开启新会话；传具体 session_id 表示续聊该历史会话。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "bot_id": {"type": "string", "description": "目标 Bot ID"},
                     "prompt": {"type": "string", "description": "下发给 CLI 的指令文本"},
+                    "session_id": {
+                        "type": ["string", "null"],
+                        "description": "可选：省略沿用当前激活会话；传 null 显式新建会话；传具体 session_id 续聊该历史会话",
+                    },
                 },
                 "required": ["bot_id", "prompt"],
             },
@@ -149,7 +173,7 @@ MANAGER_TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "request_delete_bot",
-            "description": "【高危授权】发起删除指定 Bot 的审批单（不会直接删除，需用户在手机确认后执行）。",
+            "description": "【高危授权】发起删除整个 Bot 及其全部历史会话的审批单（独立收藏保留；不会直接删除，需用户在手机确认后执行）。严禁用于单会话删除请求。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -164,12 +188,13 @@ MANAGER_TOOLS_SCHEMA: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "request_cancel_turn",
-            "description": "【高危授权】发起中止指定 Bot 当前运行回合的审批单（需用户在手机确认后执行）。",
+            "description": "【高危授权】发起中止指定 Bot 当前运行回合的审批单（需用户在手机确认后执行）。若指定 session_id 且与实际运行回合所属会话不符则拒绝。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "bot_id": {"type": "string", "description": "目标 Bot ID"},
                     "reason": {"type": "string", "description": "中止原因说明"},
+                    "session_id": {"type": "string", "description": "可选：核对要中止的会话 ID，避免误杀其他会话"},
                 },
                 "required": ["bot_id", "reason"],
             },
@@ -185,7 +210,7 @@ def _serialize_tool_output(out: Dict[str, Any], max_chars: int = 8000) -> str:
         return raw
 
     trimmed = dict(out)
-    for list_key in ("entries", "recent_events", "bots", "nodes"):
+    for list_key in ("entries", "recent_events", "sessions", "bots", "nodes"):
         items = trimmed.get(list_key)
         if isinstance(items, list) and items:
             cur = list(items)
@@ -275,14 +300,75 @@ class PcCliManager:
         if name == "list_bots":
             return {"bots": self.hub.list_bots(include_archived=bool(args.get("include_archived", False)))}
 
+        if name == "list_bot_sessions":
+            bot_id = str(args.get("bot_id") or "").strip()
+            try:
+                limit = max(1, min(int(args.get("limit") or 20), 100))
+            except (TypeError, ValueError):
+                limit = 20
+            try:
+                offset = max(0, int(args.get("offset") or 0))
+            except (TypeError, ValueError):
+                offset = 0
+            ok, res = self.hub.list_bot_sessions(bot_id, limit=limit, offset=offset)
+            return {"ok": ok, **res}
+
         if name == "get_bot_progress":
-            bot_id = str(args.get("bot_id") or "")
+            bot_id = str(args.get("bot_id") or "").strip()
             bot = self.hub.repo.get_bot(bot_id)
             if not bot:
                 return {"error": f"Bot '{bot_id}' 不存在"}
             limit = max(1, min(int(args.get("limit") or 20), 100))
-            recent = self.hub.repo.list_recent_events(bot_id, limit=limit)
-            return {"bot": bot, "recent_events": recent}
+            req_sid = str(args.get("session_id") or "").strip() if args.get("session_id") is not None else ""
+            target_session: Optional[Dict[str, Any]] = None
+
+            if req_sid:
+                target_session = self.hub.repo.get_session(req_sid)
+                if not target_session or target_session["bot_id"] != bot_id:
+                    return {"error": f"会话 '{req_sid}' 不存在或不属于 Bot '{bot_id}'"}
+            else:
+                active_turn = self.hub.repo.get_active_turn_for_bot(bot_id)
+                if active_turn and active_turn.get("session_id"):
+                    target_session = self.hub.repo.get_session(active_turn["session_id"])
+                elif bot.get("active_session_id"):
+                    target_session = self.hub.repo.get_session(bot["active_session_id"])
+
+            if target_session:
+                sid = target_session["session_id"]
+                recent = self.hub.repo.list_recent_events(bot_id, limit=limit, session_id=sid)
+                sess_summary = self.hub.repo.get_session_last_summary(bot_id, sid)
+                bot_view = dict(bot)
+                bot_view["last_summary"] = sess_summary
+                return {
+                    "bot": bot_view,
+                    "session_id": sid,
+                    "session_title": target_session.get("title") or "",
+                    "session_summary": sess_summary,
+                    "session": target_session,
+                    "recent_events": recent,
+                }
+
+            # 无激活会话时，仅在存在未迁移旧事件时保留兼容回退并显式标注，否则明确返回无激活会话
+            all_sessions = self.hub.repo.list_sessions(bot_id, limit=5)
+            if not all_sessions:
+                legacy_recent = self.hub.repo.list_recent_events(bot_id, limit=limit)
+                if legacy_recent:
+                    return {
+                        "bot": bot,
+                        "session_id": None,
+                        "session_title": "",
+                        "session_summary": bot.get("last_summary") or "",
+                        "legacy_unmigrated": True,
+                        "recent_events": legacy_recent,
+                    }
+            return {
+                "bot": {**bot, "last_summary": ""},
+                "session_id": None,
+                "session_title": "",
+                "session_summary": "",
+                "notice": "当前 Bot 没有激活会话（已重置或尚未发送消息），可先调用 list_bot_sessions 查看历史会话。",
+                "recent_events": [],
+            }
 
         if name == "get_dashboard_stats":
             days = int(args.get("days") or 7)
@@ -317,12 +403,25 @@ class PcCliManager:
             return {"ok": ok, **res}
 
         if name == "dispatch_turn":
+            req_session_id = args["session_id"] if "session_id" in args else SESSION_UNSET
             ok, res = self.hub.start_turn(
                 bot_id=str(args.get("bot_id") or ""),
                 prompt=str(args.get("prompt") or ""),
                 input_source="llm_manager",
+                session_id=req_session_id,
             )
-            return {"ok": ok, **res}
+            if ok:
+                sess = res.get("session") or {}
+                turn = res.get("turn") or {}
+                return {
+                    "ok": True,
+                    "bot_id": str(args.get("bot_id") or ""),
+                    "session_id": res.get("session_id") or turn.get("session_id"),
+                    "session_title": sess.get("title") or "",
+                    "turn_id": turn.get("turn_id"),
+                    **res,
+                }
+            return {"ok": False, **res}
 
         if name == "request_delete_bot":
             bot_id = str(args.get("bot_id") or "")
@@ -330,12 +429,15 @@ class PcCliManager:
             bot = self.hub.repo.get_bot(bot_id)
             if not bot:
                 return {"ok": False, "error": f"Bot '{bot_id}' 不存在"}
+            sessions = self.hub.repo.list_sessions(bot_id, limit=200)
+            sess_count = len(sessions)
+            scope_note = f"将删除该 Bot 下的全部 {sess_count} 个历史会话与日志（已保存的独立收藏保留）"
             appr = self.hub.repo.create_approval(
                 bot_id=bot_id,
                 turn_id=None,
                 tool_name="delete_bot",
-                summary=f"删除 Bot [{bot['name']}] ({bot['node_id']}/{bot['engine']}): {reason}",
-                raw_request={"bot_id": bot_id, "reason": reason},
+                summary=f"删除 Bot [{bot['name']}] ({bot['node_id']}/{bot['engine']}，{scope_note}): {reason}",
+                raw_request={"bot_id": bot_id, "reason": reason, "session_count": sess_count},
                 approval_type=ApprovalType.BOT_DELETE.value,
                 requested_by="llm_manager",
             )
@@ -347,18 +449,34 @@ class PcCliManager:
         if name == "request_cancel_turn":
             bot_id = str(args.get("bot_id") or "")
             reason = str(args.get("reason") or "AI 总管建议中止").strip()
+            req_sid = str(args.get("session_id") or "").strip() if args.get("session_id") is not None else ""
             bot = self.hub.repo.get_bot(bot_id)
             if not bot:
                 return {"ok": False, "error": f"Bot '{bot_id}' 不存在"}
             active = self.hub.repo.get_active_turn_for_bot(bot_id)
             if not active:
                 return {"ok": False, "error": "该 Bot 当前没有运行中的回合"}
+            active_sid = active.get("session_id") or ""
+            if req_sid and req_sid != active_sid:
+                return {
+                    "ok": False,
+                    "error": f"指定会话 '{req_sid}' 与当前实际运行回合所属会话 '{active_sid or '未知'}' 不符，拒绝发起误中止授权",
+                }
+            sess = self.hub.repo.get_session(active_sid) if active_sid else None
+            sess_title = (sess.get("title") or "") if sess else ""
+            sess_tag = f" [会话: {sess_title[:24]} ({active_sid[-6:]})]" if active_sid else ""
             appr = self.hub.repo.create_approval(
                 bot_id=bot_id,
                 turn_id=active["turn_id"],
                 tool_name="cancel_turn",
-                summary=f"中止 Bot [{bot['name']}] 当前回合: {reason}",
-                raw_request={"bot_id": bot_id, "turn_id": active["turn_id"], "reason": reason},
+                summary=f"中止 Bot [{bot['name']}]{sess_tag} 当前回合: {reason}",
+                raw_request={
+                    "bot_id": bot_id,
+                    "turn_id": active["turn_id"],
+                    "session_id": active_sid or None,
+                    "session_title": sess_title,
+                    "reason": reason,
+                },
                 approval_type=ApprovalType.TURN_CANCEL.value,
                 requested_by="llm_manager",
             )

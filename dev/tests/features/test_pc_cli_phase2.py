@@ -859,7 +859,8 @@ def test_reset_session_and_mobile_markdown_upgrade():
     assert "getSafeMarkdownRenderer" in app_js
     assert "md-table-wrap" in app_js and ".md-table-wrap" in style_css
     assert "md-file-ref" in app_js and "code.md-file-ref" in style_css
-    assert "handleResetSession" in app_js and "handleResetSession(activeBot)" in index_html
+    assert "handleStartNewSession" in app_js and "handleStartNewSession(activeBot)" in index_html
+    assert "toggleSessionMenu(activeBot)" in index_html
     assert 'class="msg-assistant is-streaming"' in index_html
     assert "_markdownRenderCache" in app_js
     assert "if (item.kind === 'delta')" in app_js

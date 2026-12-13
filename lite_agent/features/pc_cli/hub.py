@@ -35,6 +35,7 @@ from lite_agent.features.pc_cli.repository import PcCliRepository
 logger = logging.getLogger("features.pc_cli.hub")
 
 SendFunc = Callable[[Dict[str, Any]], None]
+SESSION_UNSET: Any = object()
 
 # 心跳对账宽限：回合启动不足该时长时不因心跳未上报而收尾（避免与派发/握手竞态误杀）
 HEARTBEAT_RECONCILE_GRACE_MS = 45_000
@@ -743,12 +744,14 @@ class PcCliHub:
                 bot_status,
                 last_summary=summary,
                 native_session_id=str(native_session_id) if native_session_id else None,
+                session_id=_turn.get("session_id"),
             )
         ev = self.repo.append_event(
             bot_id=bot_id,
             turn_id=turn_id,
             event_type=EventType.TURN_STATUS.value,
             payload={"status": status, "error": error_msg, "native_session_id": native_session_id},
+            session_id=_turn.get("session_id"),
         )
         self._emit_bot_summary(bot_id)
         self._broadcast_clients({"type": "bot.event", "event": ev}, bot_id_filter=bot_id)
@@ -1011,11 +1014,29 @@ class PcCliHub:
                 active = self.repo.get_active_turn_for_bot(bot_id)
                 if active:
                     return False, {"error": "当前回合运行中，请待结束或中止后再修改会话或工作目录"}
+            if new_cwd is not None:
+                prev_bot = self.repo.get_bot(bot_id)
+                if prev_bot and self._normalize_cwd_for_compare(prev_bot.get("cwd") or "", node_id=prev_bot.get("node_id")) != self._normalize_cwd_for_compare(new_cwd, node_id=prev_bot.get("node_id")):
+                    # 工作目录变化后自动断开默认续接，避免新目录携带旧目录的 native_session_id
+                    kwargs["reset_session"] = True
             bot = self.repo.update_bot(bot_id, **kwargs)
             if not bot:
                 return False, {"error": f"Bot '{bot_id}' 不存在"}
         self._emit_bot_summary(bot_id)
         return True, {"bot": bot}
+
+    def _normalize_cwd_for_compare(self, path_val: str, *, node_id: Optional[str] = None) -> str:
+        raw = str(path_val or "").strip()
+        if not raw:
+            return ""
+        node = self.repo.get_node(node_id) if node_id else None
+        plat = str((node or {}).get("platform") or "").lower()
+        is_win = plat.startswith("win") or (len(raw) >= 2 and raw[1] == ":") or ("\\" in raw)
+        if is_win:
+            norm = ntpath.normpath(raw.replace("/", "\\")).rstrip("\\").lower()
+            return norm
+        norm = posixpath.normpath(raw)
+        return norm.rstrip("/") or "/"
 
     def delete_bot(self, bot_id: str) -> Tuple[bool, Dict[str, Any]]:
         bot = self.repo.get_bot(bot_id)
@@ -1041,15 +1062,55 @@ class PcCliHub:
         self._broadcast_clients({"type": "bot.deleted", "bot_id": bot_id})
         return True, {"deleted": True, "bot_id": bot_id}
 
+    def list_bot_sessions(
+        self,
+        bot_id: str,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        bot = self.repo.get_bot(bot_id)
+        if not bot:
+            return False, {"error": f"Bot '{bot_id}' 不存在"}
+        safe_limit = max(1, min(int(limit or 50), 200))
+        safe_offset = max(0, int(offset or 0))
+        sessions = self.repo.list_sessions(bot_id, limit=safe_limit, offset=safe_offset)
+        total = self.repo.count_sessions(bot_id)
+        return True, {
+            "bot_id": bot_id,
+            "active_session_id": bot.get("active_session_id"),
+            "sessions": sessions,
+            "total": total,
+            "limit": safe_limit,
+            "offset": safe_offset,
+            "has_more": (safe_offset + len(sessions)) < total,
+        }
+
     def start_turn(
         self,
         bot_id: str,
         prompt: str,
         input_source: str = "text",
+        session_id: Any = SESSION_UNSET,
     ) -> Tuple[bool, Dict[str, Any]]:
         prompt = (prompt or "").strip()
         if not prompt:
             return False, {"error": "指令内容 prompt 不能为空"}
+
+        create_new_session = False
+        explicit_session_id: Optional[str] = None
+        if session_id is SESSION_UNSET:
+            pass
+        elif session_id is None:
+            create_new_session = True
+        elif isinstance(session_id, str):
+            clean_sid = session_id.strip()
+            if not clean_sid:
+                return False, {"error": "session_id 不能为空字符串（新建会话请显式传 null）"}
+            explicit_session_id = clean_sid
+        else:
+            return False, {"error": "session_id 必须为字符串或 null"}
+
         with self._lock:
             bot = self.repo.get_bot(bot_id)
             if not bot:
@@ -1063,13 +1124,45 @@ class PcCliHub:
             if active:
                 return False, {"error": f"Bot 当前已有运行中的回合 ({active['turn_id']})，请等待完成或先中止"}
 
+            target_native_session_id: Optional[str] = None
+            if create_new_session:
+                target_native_session_id = None
+            elif explicit_session_id is not None:
+                target_sess = self.repo.get_session(explicit_session_id)
+                if not target_sess or target_sess["bot_id"] != bot_id:
+                    return False, {"error": f"会话 '{explicit_session_id}' 不存在或不属于当前 Bot"}
+                if target_sess.get("read_only"):
+                    return False, {"error": "该历史记录为只读归档，请开启新会话继续对话"}
+                sess_cwd = str(target_sess.get("cwd") or "").strip()
+                if sess_cwd:
+                    cur_cwd_norm = self._normalize_cwd_for_compare(bot.get("cwd") or "", node_id=bot.get("node_id"))
+                    sess_cwd_norm = self._normalize_cwd_for_compare(sess_cwd, node_id=bot.get("node_id"))
+                    if cur_cwd_norm != sess_cwd_norm:
+                        return False, {
+                            "error": f"无法恢复该历史会话：原会话目录 '{sess_cwd}' 与当前 Bot 目录 '{bot.get('cwd')}' 不一致，请切回原目录或开启新会话"
+                        }
+                target_native_session_id = target_sess.get("native_session_id")
+            else:
+                if bot.get("active_session_id"):
+                    cur_sess = self.repo.get_session(bot["active_session_id"])
+                    if cur_sess and cur_sess["bot_id"] == bot_id and not cur_sess.get("read_only"):
+                        target_native_session_id = cur_sess.get("native_session_id")
+                    else:
+                        target_native_session_id = None
+                else:
+                    target_native_session_id = bot.get("native_session_id") or None
+
             try:
                 turn, ev = self.repo.start_turn_atomic(
                     bot_id=bot_id,
                     prompt=prompt,
                     input_source=input_source,
                     summary=f"指令: {prompt[:80]}",
+                    session_id=explicit_session_id,
+                    create_new_session=create_new_session,
                 )
+            except ValueError as ve:
+                return False, {"error": str(ve)}
             except Exception as e:
                 return False, {"error": f"创建回合冲突（可能已有并发运行中的回合）: {e}"}
             turn_id = turn["turn_id"]
@@ -1096,7 +1189,7 @@ class PcCliHub:
             "engine": bot["engine"],
             "cwd": bot["cwd"],
             "prompt": prompt,
-            "native_session_id": bot.get("native_session_id"),
+            "native_session_id": target_native_session_id,
             "approval_mode": bot["approval_mode"],
             "execution_mode": bot.get("execution_mode") or "agent",
             "reasoning_effort": bot.get("reasoning_effort") or "",
@@ -1274,7 +1367,14 @@ class PcCliHub:
 
         self._emit_bot_summary(bot_id)
         self._broadcast_clients({"type": "bot.event", "event": ev}, bot_id_filter=bot_id)
-        return True, {"turn": cur_turn or turn, "event": ev}
+        final_turn = cur_turn or turn
+        session_obj = self.repo.get_session(final_turn.get("session_id") or "")
+        return True, {
+            "turn": final_turn,
+            "event": ev,
+            "session_id": final_turn.get("session_id"),
+            "session": session_obj,
+        }
 
     def cancel_turn(self, bot_id: str, expected_turn_id: Optional[str] = None) -> Tuple[bool, Dict[str, Any]]:
         bot = self.repo.get_bot(bot_id)
