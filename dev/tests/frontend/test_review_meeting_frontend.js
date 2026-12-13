@@ -320,18 +320,19 @@ function login() {
     storeMod.saveToken('cred-state-A', { source: 'session', refreshToken: 'rt-A-1' });
     await storeMod.fetchBots();
     storeMod.store.activeBotId = 'bot_A';
+    storeMod.setLocalActiveSession('bot_A', 'sess_A');
     await storeMod.fetchEventsIncremental('bot_A');
     assert.equal(storeMod.store.bots.length, 1);
-    assert.equal(storeMod.store.eventsByBot['bot_A'].length, 1);
-    assert.equal(storeMod.store.historySyncSeqByBot['bot_A'], 7);
+    assert.equal(storeMod.getSessionEvents('bot_A', 'sess_A').length, 1);
+    assert.equal(storeMod.getSessionCursor('bot_A', 'sess_A').newestSeq, 7);
 
     // 同一会话内部自动续期必须保留已加载状态与游标
     assert.equal(await storeMod.refreshWebSession(), true);
     assert.equal(storeMod.store.token, 'cred-A-refreshed');
     assert.equal(storeMod.store.bots.length, 1);
     assert.equal(storeMod.store.activeBotId, 'bot_A');
-    assert.equal(storeMod.store.eventsByBot['bot_A'].length, 1);
-    assert.equal(storeMod.store.historySyncSeqByBot['bot_A'], 7);
+    assert.equal(storeMod.getSessionEvents('bot_A', 'sess_A').length, 1);
+    assert.equal(storeMod.getSessionCursor('bot_A', 'sess_A').newestSeq, 7);
 
     // 显式切换到无效凭证 B（B 鉴权失败 403），绝不可残留 A 的任何数据或卡在 loading 态
     storeMod.store.loadingBots = true;
@@ -341,6 +342,8 @@ function login() {
     assert.equal(storeMod.store.activeBotId, null);
     assert.deepEqual(storeMod.store.eventsByBot, {});
     assert.deepEqual(storeMod.store.historySyncSeqByBot, {});
+    assert.deepEqual(storeMod.store.eventsBySession, {});
+    assert.deepEqual(storeMod.store.sessionCursorByKey, {});
     assert.equal(storeMod.store.loadingBots, false);
     assert.equal(storeMod.store.loadingEvents, false);
     await assert.rejects(storeMod.fetchBots(), /鉴权失败/);
@@ -371,7 +374,10 @@ function login() {
     });
     const vueStubCode = `
       export const ref = (v) => ({ value: v });
-      export const computed = (fn) => ({ get value() { return fn(); } });
+      export const reactive = (v) => v;
+      export const computed = (opt) => typeof opt === 'function'
+        ? { get value() { return opt(); } }
+        : { get value() { return opt.get(); }, set value(v) { if (opt.set) opt.set(v); } };
       export const watch = () => {};
       export const onMounted = () => {};
       export const onUnmounted = () => {};
@@ -645,10 +651,11 @@ function login() {
     assert.equal(appMod.getLocalDayKey(refNow), '2026-12-13');
 
     storeMod.store.activeBotId = 'bot_ts_test';
-    storeMod.store.eventsByBot.bot_ts_test = [
-        { seq_id: 1, bot_id: 'bot_ts_test', turn_id: 't1', event_type: 'user_message', payload: { text: 'hi' }, created_at: sameDayTs },
-        { seq_id: 2, bot_id: 'bot_ts_test', turn_id: 't1', event_type: 'assistant_message', payload: { text: 'today reply' }, created_at: sameDayTs },
-        { seq_id: 3, bot_id: 'bot_ts_test', turn_id: 't1', event_type: 'assistant_message', payload: { text: 'old reply' }, created_at: crossYearTs },
+    storeMod.setLocalActiveSession('bot_ts_test', 'sess_ts');
+    storeMod.store.eventsBySession['bot_ts_test::sess_ts'] = [
+        { seq_id: 1, bot_id: 'bot_ts_test', turn_id: 't1', session_id: 'sess_ts', event_type: 'user_message', payload: { text: 'hi' }, created_at: sameDayTs },
+        { seq_id: 2, bot_id: 'bot_ts_test', turn_id: 't1', session_id: 'sess_ts', event_type: 'assistant_message', payload: { text: 'today reply' }, created_at: sameDayTs },
+        { seq_id: 3, bot_id: 'bot_ts_test', turn_id: 't1', session_id: 'sess_ts', event_type: 'assistant_message', payload: { text: 'old reply' }, created_at: crossYearTs },
     ];
     capturedSetup.currentDayKey.value = '2026-12-13';
     let timelineItems = capturedSetup.activeTimeline.value;
