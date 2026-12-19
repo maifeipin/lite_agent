@@ -462,6 +462,31 @@ html, body, #app {
   background: rgba(99, 102, 241, 0.18);
   color: #c7d2fe;
 }
+.msg-assistant button.md-file-download {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 1px solid rgba(99, 102, 241, 0.38);
+  background: rgba(99, 102, 241, 0.16);
+  color: #c7d2fe;
+  border-radius: 6px;
+  padding: 1px 7px;
+  font-family: var(--mono);
+  font-size: 0.86em;
+  line-height: 1.4;
+  cursor: pointer;
+  vertical-align: baseline;
+  transition: all 0.15s ease;
+}
+.msg-assistant button.md-file-download:hover {
+  background: rgba(99, 102, 241, 0.3);
+  border-color: rgba(129, 140, 248, 0.7);
+  color: #eef2ff;
+}
+.msg-assistant button.md-file-download.is-loading {
+  opacity: 0.6;
+  cursor: wait;
+}
 .msg-assistant .md-table-wrap {
   width: 100%;
   overflow-x: auto;
@@ -826,9 +851,10 @@ html, body, #app {
 }
 .msg-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
-  gap: 8px;
+  gap: 6px 8px;
   margin-top: 4px;
   max-width: 96%;
 }

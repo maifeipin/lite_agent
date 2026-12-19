@@ -5,10 +5,18 @@ PC CLI 中枢协调核心 (features.pc_cli.hub).
 
 from __future__ import annotations
 
+import base64
+import hmac
 import logging
+import os
 import posixpath
 import ntpath
+import re
+import secrets
+import shutil
+import tempfile
 import threading
+import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -60,6 +68,28 @@ class PcCliHub:
         self._dir_waiters: Dict[str, Tuple[threading.Event, Dict[str, Any]]] = {}
         # req_id -> (Event, attachment_upload_holder)
         self._attachment_waiters: Dict[str, Tuple[threading.Event, Dict[str, Any]]] = {}
+        # req_id -> (Event, file_download_holder)
+        self._file_download_waiters: Dict[str, Tuple[threading.Event, Dict[str, Any]]] = {}
+        # download_id -> {file_path, filename, mime_type, size, ticket, expires_at, bot_id}
+        self._download_tickets: Dict[str, Dict[str, Any]] = {}
+        self._ephemeral_download_dir = self.repo.db_path == ":memory:"
+        if self._ephemeral_download_dir:
+            self._download_dir = tempfile.mkdtemp(prefix="pc_cli_downloads_")
+        else:
+            self._download_dir = os.path.join(
+                os.path.dirname(os.path.abspath(self.repo.db_path)),
+                "pc_cli_downloads",
+            )
+            os.makedirs(self._download_dir, exist_ok=True)
+            # 启动时清理上次异常退出残留的临时下载文件
+            self._cleanup_stale_download_files()
+        self._download_cleanup_stop = threading.Event()
+        self._download_cleanup_thread = threading.Thread(
+            target=self._download_cleanup_loop,
+            name="pc-cli-download-cleaner",
+            daemon=True,
+        )
+        self._download_cleanup_thread.start()
         # approval_id -> (Event, ack_holder)
         self._approval_ack_waiters: Dict[str, Tuple[threading.Event, Dict[str, Any]]] = {}
         # turn_id -> conn_id（绑定回合所属的 Daemon 连接，防跨连接串扰）
@@ -74,6 +104,9 @@ class PcCliHub:
         self.repo.mark_all_nodes_offline()
 
     def close(self) -> None:
+        self._download_cleanup_stop.set()
+        if self._download_cleanup_thread.is_alive():
+            self._download_cleanup_thread.join(timeout=1.5)
         with self._lock:
             self._daemons.clear()
             self._clients.clear()
@@ -89,6 +122,20 @@ class PcCliHub:
                 holder["error"] = "hub_closing"
                 ev.set()
             self._attachment_waiters.clear()
+            for ev, holder in self._file_download_waiters.values():
+                holder["error"] = "hub_closing"
+                ev.set()
+            self._file_download_waiters.clear()
+            for entry in list(self._download_tickets.values()):
+                fp = entry.get("file_path")
+                if fp:
+                    try:
+                        os.unlink(fp)
+                    except OSError:
+                        pass
+            self._download_tickets.clear()
+            if self._ephemeral_download_dir:
+                shutil.rmtree(self._download_dir, ignore_errors=True)
             for ev, holder in self._approval_ack_waiters.values():
                 holder["accepted"] = False
                 holder["reason"] = "hub_closing"
@@ -552,6 +599,246 @@ class PcCliHub:
             holder["kind"] = str(payload.get("kind") or "")
             holder["size"] = int(payload.get("size") or 0)
         ev.set()
+
+    MAX_DOWNLOAD_BYTES = 15 * 1024 * 1024  # 15 MiB
+    DOWNLOAD_TICKET_TTL_SEC = 300  # 5 分钟短效签名下载票据
+    DOWNLOAD_CLEANUP_INTERVAL_SEC = 60.0
+    MAX_CACHED_DOWNLOADS = 64
+    _SAFE_DOWNLOAD_TICKET_RE = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+
+    def _cleanup_stale_download_files(self) -> int:
+        removed = 0
+        try:
+            for name in os.listdir(self._download_dir):
+                if not (name.startswith("dl_") and name.endswith(".bin")):
+                    continue
+                fp = os.path.join(self._download_dir, name)
+                try:
+                    if os.path.isfile(fp) and not os.path.islink(fp):
+                        os.unlink(fp)
+                        removed += 1
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return removed
+
+    def _download_cleanup_loop(self) -> None:
+        while not self._download_cleanup_stop.wait(timeout=self.DOWNLOAD_CLEANUP_INTERVAL_SEC):
+            try:
+                with self._lock:
+                    self._prune_expired_downloads_locked()
+            except Exception:
+                pass
+
+    def _prune_expired_downloads_locked(self) -> None:
+        now = time.time()
+        expired_ids = [
+            dl_id
+            for dl_id, info in self._download_tickets.items()
+            if now > float(info.get("expires_at") or 0)
+        ]
+        for dl_id in expired_ids:
+            info = self._download_tickets.pop(dl_id, None)
+            if info and info.get("file_path"):
+                try:
+                    os.unlink(info["file_path"])
+                except OSError:
+                    pass
+        if len(self._download_tickets) > self.MAX_CACHED_DOWNLOADS:
+            ordered = sorted(
+                self._download_tickets.items(),
+                key=lambda kv: float(kv[1].get("expires_at") or 0),
+            )
+            for dl_id, info in ordered[: len(self._download_tickets) - self.MAX_CACHED_DOWNLOADS]:
+                self._download_tickets.pop(dl_id, None)
+                if info and info.get("file_path"):
+                    try:
+                        os.unlink(info["file_path"])
+                    except OSError:
+                        pass
+
+    def handle_daemon_file_download_result(
+        self,
+        payload: Dict[str, Any],
+        sender_node_id: Optional[str] = None,
+        conn_id: Optional[str] = None,
+    ) -> None:
+        req_id = str(payload.get("req_id") or "")
+        with self._lock:
+            waiter = self._file_download_waiters.get(req_id)
+        if not waiter:
+            return
+        ev, holder = waiter
+        expected_node = holder.get("_expected_node_id")
+        if sender_node_id and expected_node and sender_node_id != expected_node:
+            logger.warning(f"拒绝跨节点 file.download_result: sender={sender_node_id} expected={expected_node}")
+            return
+        if sender_node_id and not self._is_active_daemon_conn(sender_node_id, conn_id):
+            return
+        with self._lock:
+            if holder.get("_done"):
+                return
+            if payload.get("error"):
+                holder["error"] = str(payload["error"])
+                holder["_done"] = True
+                ev.set()
+                return
+            try:
+                chunk_index = int(payload.get("chunk_index", 0))
+                total_chunks = int(payload.get("total_chunks", 1))
+                declared_size = int(payload.get("size", -1))
+                if total_chunks < 1 or total_chunks > 32 or not (0 <= chunk_index < total_chunks):
+                    raise ValueError("非法分片序号")
+                if declared_size < 0 or declared_size > self.MAX_DOWNLOAD_BYTES:
+                    raise ValueError("非法文件大小声明")
+                raw_chunk = base64.b64decode(str(payload.get("data_base64") or ""), validate=True)
+            except Exception as e:
+                holder["error"] = f"下载分片解码失败: {e}"
+                holder["_done"] = True
+                ev.set()
+                return
+            chunks = holder.setdefault("chunks", {})
+            # 固定首片声明的总片数、文件大小与文件名，防止后续分片篡改元数据
+            if "total_chunks" not in holder:
+                holder["total_chunks"] = total_chunks
+                holder["declared_size"] = declared_size
+                holder["filename"] = str(payload.get("filename") or "download")
+                holder["mime_type"] = str(payload.get("mime_type") or "application/octet-stream")
+            else:
+                if (
+                    holder["total_chunks"] != total_chunks
+                    or holder["declared_size"] != declared_size
+                    or (payload.get("filename") and str(payload.get("filename")) != holder["filename"])
+                    or (payload.get("mime_type") and str(payload.get("mime_type")) != holder["mime_type"])
+                ):
+                    holder["error"] = "下载分片元数据不一致"
+                    holder["_done"] = True
+                    ev.set()
+                    return
+            if chunk_index in chunks:
+                if chunks[chunk_index] != raw_chunk:
+                    holder["error"] = "收到内容冲突的重复分片"
+                    holder["_done"] = True
+                    ev.set()
+                    return
+            else:
+                new_total = int(holder.get("_received_bytes", 0)) + len(raw_chunk)
+                if new_total > self.MAX_DOWNLOAD_BYTES or new_total > holder["declared_size"]:
+                    holder["error"] = "下载文件实际字节数超过声明大小或上限"
+                    holder["_done"] = True
+                    ev.set()
+                    return
+                chunks[chunk_index] = raw_chunk
+                holder["_received_bytes"] = new_total
+            if len(chunks) == holder["total_chunks"]:
+                expected_keys = set(range(holder["total_chunks"]))
+                if set(chunks.keys()) != expected_keys or holder.get("_received_bytes") != holder["declared_size"]:
+                    holder["error"] = "文件分片序号不连续或实际字节数与声明不符"
+                holder["_done"] = True
+                ev.set()
+
+    def request_bot_file_download(
+        self,
+        bot_id: str,
+        *,
+        path: str,
+        timeout: float = 30.0,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        bot = self.repo.get_bot(bot_id)
+        if not bot:
+            return False, {"error": f"Bot '{bot_id}' 不存在"}
+        node_id = str(bot.get("node_id") or "")
+        if not self.is_node_online(node_id):
+            return False, {"error": f"节点 '{node_id}' 当前不在线"}
+        clean_path = str(path or "").strip()
+        if not clean_path:
+            return False, {"error": "文件路径不能为空"}
+
+        req_id = f"dlreq_{uuid.uuid4().hex[:10]}"
+        ev = threading.Event()
+        holder: Dict[str, Any] = {"_expected_node_id": node_id, "chunks": {}, "_received_bytes": 0}
+        with self._lock:
+            self._prune_expired_downloads_locked()
+            self._file_download_waiters[req_id] = (ev, holder)
+        try:
+            sent = self._send_to_daemon(
+                node_id,
+                {
+                    "type": "file.download_request",
+                    "req_id": req_id,
+                    "bot_id": bot_id,
+                    "cwd": str(bot.get("cwd") or ""),
+                    "path": clean_path,
+                },
+            )
+            if not sent:
+                return False, {"error": f"向节点 '{node_id}' 请求下载文件失败"}
+            if not ev.wait(timeout=timeout):
+                return False, {"error": "从 PC 节点拉取文件超时（请确认本机 Daemon 已更新并在线）"}
+            if holder.get("error"):
+                return False, {"error": holder["error"]}
+            total_chunks = int(holder.get("total_chunks") or 0)
+            chunks = holder.get("chunks") or {}
+            if total_chunks < 1 or set(chunks.keys()) != set(range(total_chunks)):
+                return False, {"error": "文件分片接收不完整"}
+            raw_bytes = b"".join(chunks[i] for i in range(total_chunks))
+            if "declared_size" in holder and len(raw_bytes) != int(holder["declared_size"]):
+                return False, {"error": "文件实际字节数与声明大小不一致"}
+            download_id = f"dl_{uuid.uuid4().hex[:12]}"
+            ticket = secrets.token_urlsafe(32)
+            os.makedirs(self._download_dir, exist_ok=True)
+            file_path = os.path.join(self._download_dir, f"{download_id}.bin")
+            fd = os.open(file_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw_bytes)
+            filename = os.path.basename(str(holder.get("filename") or "download")) or "download"
+            mime_type = str(holder.get("mime_type") or "application/octet-stream")
+            expires_at = time.time() + self.DOWNLOAD_TICKET_TTL_SEC
+            with self._lock:
+                self._download_tickets[download_id] = {
+                    "download_id": download_id,
+                    "bot_id": bot_id,
+                    "file_path": file_path,
+                    "filename": filename,
+                    "mime_type": mime_type,
+                    "size": len(raw_bytes),
+                    "ticket": ticket,
+                    "expires_at": expires_at,
+                }
+                self._prune_expired_downloads_locked()
+            return True, {
+                "download_id": download_id,
+                "bot_id": bot_id,
+                "filename": filename,
+                "mime_type": mime_type,
+                "size": len(raw_bytes),
+                "expires_in_sec": self.DOWNLOAD_TICKET_TTL_SEC,
+                "download_url": f"/agent/api/v1/pc-cli/downloads/{download_id}?ticket={ticket}",
+            }
+        finally:
+            with self._lock:
+                self._file_download_waiters.pop(req_id, None)
+
+    def resolve_download_ticket(self, download_id: str, ticket: str) -> Tuple[bool, Dict[str, Any]]:
+        dl_id = str(download_id or "").strip()
+        tok = str(ticket or "").strip()
+        if not dl_id or not tok:
+            return False, {"error": "缺少下载票据"}
+        if not self._SAFE_DOWNLOAD_TICKET_RE.match(tok):
+            return False, {"error": "下载票据无效"}
+        with self._lock:
+            self._prune_expired_downloads_locked()
+            entry = self._download_tickets.get(dl_id)
+            if not entry:
+                return False, {"error": "下载链接不存在或已过期"}
+            expected_tok = str(entry.get("ticket") or "")
+            if not hmac.compare_digest(expected_tok.encode("ascii"), tok.encode("ascii")):
+                return False, {"error": "下载票据无效"}
+            if not os.path.isfile(str(entry.get("file_path") or "")):
+                self._download_tickets.pop(dl_id, None)
+                return False, {"error": "临时文件已失效"}
+            return True, dict(entry)
 
     def handle_job_observation(self, message: Dict[str, Any]) -> str:
         raw_bot = str(message.get("bot_id") or "")[:100]

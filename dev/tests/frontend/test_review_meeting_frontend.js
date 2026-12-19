@@ -676,5 +676,37 @@ function login() {
     const timeSpanMatches = mobileHtml.match(/class="msg-time"/g) || [];
     assert.equal(timeSpanMatches.length, 2, 'both desktop and mobile assistant cards must render .msg-time outside .msg-assistant');
 
-    console.log('Meeting & PC CLI session frontend: 19 scenarios passed');
+    // 20: PC CLI 长 MD 原文复制 / 导出 .md 与 file:// 附件下载链接契约（桌面 + 移动端）
+    assert.equal(appMod.parseFileUrlToPath('file:///Users/lilee/Projects/my%20report.md#L10-L20'), '/Users/lilee/Projects/my report.md');
+    assert.equal(appMod.parseFileUrlToPath('file:///C:/Projects/out.pdf'), 'C:/Projects/out.pdf');
+    assert.equal(appMod.parseFileUrlToPath('https://example.com/a.md'), '');
+    const mdName = appMod.buildMarkdownFilename('运维助手/1', sameDayTs);
+    assert.ok(mdName.startsWith('运维助手_1_20261213_070509') && mdName.endsWith('.md'), mdName);
+    assert.equal((mobileHtml.match(/copyMessageMarkdown\(item\)/g) || []).length, 2, 'desktop + mobile copy MD button');
+    assert.equal((mobileHtml.match(/downloadMessageMarkdown\(item\)/g) || []).length, 2, 'desktop + mobile download .md button');
+    assert.equal((mobileHtml.match(/@click="handleStreamClick"/g) || []).length, 2, 'desktop + mobile file download click delegation');
+
+    // Android WebView 原生保存桥接契约：存在 AndroidPcCliVoiceChannel 时导出 .md 走 saveTextFile
+    const androidSaveCalls = [];
+    globalThis.window.AndroidPcCliVoiceChannel = {
+        postMessage: (raw) => androidSaveCalls.push(JSON.parse(raw)),
+    };
+    try {
+        capturedSetup.downloadMessageMarkdown({ rawText: '# Android MD', createdAt: sameDayTs });
+        assert.equal(androidSaveCalls.length, 1);
+        assert.equal(androidSaveCalls[0].action, 'saveTextFile');
+        assert.equal(androidSaveCalls[0].content, '# Android MD');
+        assert.ok(androidSaveCalls[0].filename.endsWith('.md'));
+    } finally {
+        delete globalThis.window.AndroidPcCliVoiceChannel;
+    }
+
+    const ktPath = 'app/android/app/src/main/java/com/liteagent/mobile/ui/pcbots/PcBotsScreen.kt';
+    if (fs.existsSync(ktPath)) {
+        const ktSrc = fs.readFileSync(ktPath, 'utf8');
+        assert.ok(ktSrc.includes('setDownloadListener'), 'Android WebView must register DownloadListener');
+        assert.ok(ktSrc.includes('"saveTextFile"'), 'Android bridge must handle saveTextFile for .md export');
+    }
+
+    console.log('Meeting & PC CLI session frontend: 20 scenarios passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

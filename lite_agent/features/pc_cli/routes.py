@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import re
 from typing import Any, Dict
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, quote
 
 from lite_agent.features.pc_cli.favorites import PcCliFavoritesService
 from lite_agent.features.pc_cli.hub import PcCliHub, SESSION_UNSET
@@ -101,7 +101,7 @@ def handle_post_bots(handler: Any, parsed_url: Any, hub: PcCliHub) -> None:
 def handle_bots_sub_dispatch(handler: Any, parsed_url: Any, hub: PcCliHub) -> None:
     path = _strip_agent_prefix(parsed_url.path)
     method = handler.command.upper()
-    m = re.match(r"^/api/v1/pc-cli/bots/([^/]+)(?:/(sessions|events|turns|cancel|attachments))?$", path)
+    m = re.match(r"^/api/v1/pc-cli/bots/([^/]+)(?:/(sessions|events|turns|cancel|attachments|files/download-ticket))?$", path)
     if not m:
         _send_json(handler, 404, {"error": "Not found"})
         return
@@ -247,6 +247,22 @@ def handle_bots_sub_dispatch(handler: Any, parsed_url: Any, hub: PcCliHub) -> No
         _send_json(handler, 201 if ok else 400, {"success": ok, **res})
         return
 
+    if action == "files/download-ticket" and method == "POST":
+        try:
+            body = _read_body_json(handler)
+        except ValueError:
+            return
+        except Exception as e:
+            _send_json(handler, 400, {"error": f"无效 JSON: {e}"})
+            return
+        raw_path = body.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            _send_json(handler, 400, {"success": False, "error": "path 必须为非空字符串"})
+            return
+        ok, res = hub.request_bot_file_download(bot_id=bot_id, path=raw_path)
+        _send_json(handler, 201 if ok else 400, {"success": ok, **res})
+        return
+
     if action == "cancel" and method == "POST":
         expected_turn_id = None
         try:
@@ -272,6 +288,45 @@ def handle_bots_sub_dispatch(handler: Any, parsed_url: Any, hub: PcCliHub) -> No
         return
 
     _send_json(handler, 405, {"error": "Method not allowed"})
+
+
+def handle_download_artifact(handler: Any, parsed_url: Any, hub: PcCliHub) -> None:
+    """短效签名票据文件下载端点（支持浏览器/Android WebView 原生下载）。"""
+    path = _strip_agent_prefix(parsed_url.path)
+    m = re.match(r"^/api/v1/pc-cli/downloads/(dl_[a-f0-9]{12})$", path)
+    if not m or handler.command.upper() != "GET":
+        _send_json(handler, 404, {"error": "Not found"})
+        return
+    download_id = m.group(1)
+    qs = parse_qs(parsed_url.query)
+    ticket = str(qs.get("ticket", [""])[0] or "").strip()
+    ok, entry = hub.resolve_download_ticket(download_id, ticket)
+    if not ok:
+        _send_json(handler, 403, {"success": False, **entry})
+        return
+    filename = str(entry.get("filename") or "download").replace("\r", "").replace("\n", "")
+    ascii_fallback = re.sub(r'[^A-Za-z0-9._-]+', '_', filename) or "download"
+    encoded_name = quote(filename, safe="")
+    mime_type = str(entry.get("mime_type") or "application/octet-stream").replace("\r", "").replace("\n", "")
+    try:
+        with open(entry["file_path"], "rb") as fh:
+            data = fh.read()
+    except OSError:
+        _send_json(handler, 404, {"success": False, "error": "临时文件已失效"})
+        return
+    handler.send_response(200)
+    if hasattr(handler, "_send_cors_headers"):
+        handler._send_cors_headers()
+    handler.send_header("Content-Type", mime_type)
+    handler.send_header("Content-Length", str(len(data)))
+    handler.send_header(
+        "Content-Disposition",
+        f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded_name}',
+    )
+    handler.send_header("X-Content-Type-Options", "nosniff")
+    handler.send_header("Cache-Control", "no-store")
+    handler.end_headers()
+    handler.wfile.write(data)
 
 
 def handle_get_approvals(handler: Any, parsed_url: Any, hub: PcCliHub) -> None:

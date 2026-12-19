@@ -1354,3 +1354,334 @@ def test_rpc_timeout_edge_cases_forwarding_exit_phase_and_approval():
         assert res_appr.status == "completed"
         assert res_appr.final_text == "approved_done"
 
+
+def test_bot_file_download_ticket_end_to_end_and_security(tmp_path):
+    """验证 PC CLI 附件下载全链路：白名单沙箱、敏感凭据拦截、多分片回传、短效签名票据及 HTTP 响应头。"""
+    import asyncio
+    import base64
+    import io
+    import json
+    import threading
+    from urllib.parse import urlparse
+    from lite_agent.features.pc_cli import routes
+    from lite_agent.features.pc_cli.daemon.daemon import (
+        _DOWNLOAD_CHUNK_RAW_BYTES,
+        _read_safe_file,
+    )
+    from lite_agent.features.pc_cli.daemon.env_probe import close_pinned_roots, pin_workspace_roots
+
+    ws_root = tmp_path / "workspace"
+    ws_root.mkdir()
+    outside_file = tmp_path / "outside.txt"
+    outside_file.write_text("secret outside", encoding="utf-8")
+
+    # 构造正常文件（含 >1MB 多分片文件）与多种敏感/越权路径
+    report_md = ws_root / "长报告 2026.md"
+    report_md.write_text("# 标题\n正文内容\n", encoding="utf-8")
+    big_bin = ws_root / "bundle.bin"
+    big_payload = (b"PC_CLI_CHUNK_DATA_" * 70000)  # ~1.26 MB (> 1 MiB chunk size)
+    big_bin.write_bytes(big_payload)
+
+    (ws_root / ".env").write_text("SECRET=1", encoding="utf-8")
+    (ws_root / "daemon.json").write_text("{}", encoding="utf-8")
+    (ws_root / "config.json.bak-20261206041900").write_text('{"api":"secret"}', encoding="utf-8")
+    (ws_root / "private.key").write_text("KEY", encoding="utf-8")
+    (ws_root / "cert.pem.bak").write_text("CERT", encoding="utf-8")
+    (ws_root / "pc_cli.db").write_bytes(b"SQLite format 3\x00")
+    ssh_dir = ws_root / ".ssh"
+    ssh_dir.mkdir()
+    (ssh_dir / "id_ed25519").write_text("SSHKEY", encoding="utf-8")
+    escape_link = ws_root / "escape.txt"
+    escape_link.symlink_to(outside_file)
+    fifo_path = ws_root / "trap.fifo"
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(fifo_path)
+
+    pinned = pin_workspace_roots([str(ws_root)])
+    try:
+        # 1. 安全边界校验
+        ok_md, info_md, raw_md, err_md = _read_safe_file(
+            str(ws_root), str(report_md), [str(ws_root)], pinned_roots=pinned
+        )
+        assert ok_md and err_md == ""
+        assert info_md["filename"] == "长报告 2026.md"
+        assert "text/markdown" in info_md["mime_type"]
+        assert raw_md == report_md.read_bytes()
+
+        for bad_target in (
+            str(outside_file),
+            str(ws_root / ".." / "outside.txt"),
+            str(escape_link),
+            str(ws_root / ".env"),
+            str(ws_root / "daemon.json"),
+            str(ws_root / "config.json.bak-20261206041900"),
+            str(ws_root / "private.key"),
+            str(ws_root / "cert.pem.bak"),
+            str(ws_root / "pc_cli.db"),
+            str(ssh_dir / "id_ed25519"),
+        ):
+            ok_bad, _, _, err_bad = _read_safe_file(
+                str(ws_root), bad_target, [str(ws_root)], pinned_roots=pinned
+            )
+            assert ok_bad is False and err_bad, f"should block {bad_target}"
+
+        # POSIX FIFO 命名管道：必须 O_NONBLOCK 立即拒绝，绝不阻塞
+        if hasattr(os, "mkfifo"):
+            t0 = time.monotonic()
+            ok_fifo, _, _, err_fifo = _read_safe_file(
+                str(ws_root), str(fifo_path), [str(ws_root)], pinned_roots=pinned
+            )
+            assert ok_fifo is False and "普通文件" in err_fifo
+            assert time.monotonic() - t0 < 0.5
+
+        # 2. Hub + Daemon 多分片端到端下载 + 跨节点伪造拦截 + 短效签名票据 HTTP 路由
+        repo = PcCliRepository(":memory:")
+        hub = PcCliHub(repo=repo)
+        try:
+            def _mock_daemon_send(msg):
+                if msg.get("type") != "file.download_request":
+                    return
+                ok_f, f_info, f_raw, f_err = _read_safe_file(
+                    msg["cwd"], msg["path"], [str(ws_root)], pinned_roots=pinned
+                )
+                # 先注入一次跨节点伪造回包，应被忽略
+                hub.handle_daemon_file_download_result(
+                    {"req_id": msg["req_id"], "error": "spoofed"},
+                    sender_node_id="evil-node",
+                    conn_id="c_evil",
+                )
+                if not ok_f:
+                    hub.handle_daemon_file_download_result(
+                        {"req_id": msg["req_id"], "error": f_err},
+                        sender_node_id="mac-1",
+                        conn_id="c_mac",
+                    )
+                    return
+                total_chunks = max(1, (len(f_raw) + _DOWNLOAD_CHUNK_RAW_BYTES - 1) // _DOWNLOAD_CHUNK_RAW_BYTES)
+                for idx in range(total_chunks):
+                    chunk = f_raw[idx * _DOWNLOAD_CHUNK_RAW_BYTES:(idx + 1) * _DOWNLOAD_CHUNK_RAW_BYTES]
+                    hub.handle_daemon_file_download_result(
+                        {
+                            "req_id": msg["req_id"],
+                            "filename": f_info["filename"],
+                            "mime_type": f_info["mime_type"],
+                            "size": len(f_raw),
+                            "chunk_index": idx,
+                            "total_chunks": total_chunks,
+                            "data_base64": base64.b64encode(chunk).decode("ascii"),
+                        },
+                        sender_node_id="mac-1",
+                        conn_id="c_mac",
+                    )
+
+            hub.handle_daemon_hello(
+                "c_mac",
+                _mock_daemon_send,
+                {"node_id": "mac-1", "engines": ["agy"], "workspace_roots": [str(ws_root)], "active_turns": []},
+            )
+            ok_b, b_res = hub.create_bot(name="mac-bot", node_id="mac-1", engine="agy", cwd=str(ws_root))
+            assert ok_b is True
+            bot_id = b_res["bot"]["bot_id"]
+
+            class _FakeHandler:
+                def __init__(self, method: str, body: bytes = b""):
+                    self.command = method
+                    self.headers = {"Content-Length": str(len(body))}
+                    self.rfile = io.BytesIO(body)
+                    self.wfile = io.BytesIO()
+                    self.status_code = 0
+                    self.resp_headers: dict[str, str] = {}
+
+                def send_response(self, code: int):
+                    self.status_code = code
+
+                def send_header(self, k: str, v: str):
+                    self.resp_headers[k] = v
+
+                def end_headers(self):
+                    pass
+
+            # POST 申请多分片大文件下载票据
+            post_body = json.dumps({"path": str(big_bin)}).encode("utf-8")
+            h_post = _FakeHandler("POST", post_body)
+            routes.handle_bots_sub_dispatch(
+                h_post,
+                urlparse(f"/agent/api/v1/pc-cli/bots/{bot_id}/files/download-ticket"),
+                hub,
+            )
+            assert h_post.status_code == 201
+            ticket_resp = json.loads(h_post.wfile.getvalue().decode("utf-8"))
+            assert ticket_resp["success"] is True
+            assert ticket_resp["filename"] == "bundle.bin"
+            assert ticket_resp["size"] == len(big_payload)
+            dl_url = ticket_resp["download_url"]
+            assert dl_url.startswith("/agent/api/v1/pc-cli/downloads/dl_")
+
+            # GET 有效票据下载：校验二进制字节完整与安全响应头
+            h_get = _FakeHandler("GET")
+            routes.handle_download_artifact(h_get, urlparse(dl_url), hub)
+            assert h_get.status_code == 200
+            assert h_get.wfile.getvalue() == big_payload
+            assert "attachment;" in h_get.resp_headers.get("Content-Disposition", "")
+            assert h_get.resp_headers.get("X-Content-Type-Options") == "nosniff"
+            assert h_get.resp_headers.get("Cache-Control") == "no-store"
+
+            # GET 篡改票据与非 ASCII 票据：必须 403 拒绝且不抛 TypeError
+            for bad_tok in ("wrong_token", "中文票据🔥"):
+                h_bad = _FakeHandler("GET")
+                routes.handle_download_artifact(
+                    h_bad,
+                    urlparse(f"/agent/api/v1/pc-cli/downloads/{ticket_resp['download_id']}?ticket={bad_tok}"),
+                    hub,
+                )
+                assert h_bad.status_code == 403
+
+            # 票据过期：返回 403 且清理临时文件
+            dl_id = ticket_resp["download_id"]
+            temp_bin = hub._download_tickets[dl_id]["file_path"]
+            assert os.path.isfile(temp_bin)
+            hub._download_tickets[dl_id]["expires_at"] = time.time() - 5
+            h_exp = _FakeHandler("GET")
+            routes.handle_download_artifact(h_exp, urlparse(dl_url), hub)
+            assert h_exp.status_code == 403
+            assert not os.path.exists(temp_bin)
+
+            # 分片元数据不一致：后续分片篡改 total_chunks 必须拒绝
+            def _tampered_daemon_send(msg):
+                if msg.get("type") != "file.download_request":
+                    return
+                hub.handle_daemon_file_download_result(
+                    {
+                        "req_id": msg["req_id"],
+                        "filename": "a.txt",
+                        "mime_type": "text/plain",
+                        "size": 10,
+                        "chunk_index": 0,
+                        "total_chunks": 2,
+                        "data_base64": base64.b64encode(b"12345").decode("ascii"),
+                    },
+                    sender_node_id="mac-1",
+                    conn_id="c_mac",
+                )
+                hub.handle_daemon_file_download_result(
+                    {
+                        "req_id": msg["req_id"],
+                        "filename": "a.txt",
+                        "mime_type": "text/plain",
+                        "size": 10,
+                        "chunk_index": 1,
+                        "total_chunks": 3,
+                        "data_base64": base64.b64encode(b"67890").decode("ascii"),
+                    },
+                    sender_node_id="mac-1",
+                    conn_id="c_mac",
+                )
+
+            hub._daemons["mac-1"] = ("c_mac", _tampered_daemon_send)
+            ok_tamper, res_tamper = hub.request_bot_file_download(bot_id, path=str(report_md))
+            assert ok_tamper is False and "不一致" in res_tamper["error"]
+
+            # 分片 mime_type 不一致：后续分片篡改 mime_type 也必须拒绝
+            def _tampered_mime_send(msg):
+                if msg.get("type") != "file.download_request":
+                    return
+                hub.handle_daemon_file_download_result(
+                    {
+                        "req_id": msg["req_id"],
+                        "filename": "a.txt",
+                        "mime_type": "text/plain",
+                        "size": 10,
+                        "chunk_index": 0,
+                        "total_chunks": 2,
+                        "data_base64": base64.b64encode(b"12345").decode("ascii"),
+                    },
+                    sender_node_id="mac-1",
+                    conn_id="c_mac",
+                )
+                hub.handle_daemon_file_download_result(
+                    {
+                        "req_id": msg["req_id"],
+                        "filename": "a.txt",
+                        "mime_type": "text/html",
+                        "size": 10,
+                        "chunk_index": 1,
+                        "total_chunks": 2,
+                        "data_base64": base64.b64encode(b"67890").decode("ascii"),
+                    },
+                    sender_node_id="mac-1",
+                    conn_id="c_mac",
+                )
+
+            hub._daemons["mac-1"] = ("c_mac", _tampered_mime_send)
+            ok_mime_tamper, res_mime_tamper = hub.request_bot_file_download(bot_id, path=str(report_md))
+            assert ok_mime_tamper is False and "不一致" in res_mime_tamper["error"]
+        finally:
+            hub.close()
+
+        # 3. 异常重启启动清理 + API 访问日志票据脱敏
+        persist_dir = tmp_path / "persist_hub"
+        dl_dir = persist_dir / "pc_cli_downloads"
+        dl_dir.mkdir(parents=True)
+        stale_bin = dl_dir / "dl_deadbeef1234.bin"
+        stale_bin.write_bytes(b"orphan")
+        persist_repo = PcCliRepository(str(persist_dir / "pc_cli.db"))
+        persist_hub = PcCliHub(repo=persist_repo)
+        try:
+            assert not stale_bin.exists(), "startup must purge orphan dl_*.bin files"
+        finally:
+            persist_hub.close()
+
+        from lite_agent.channels.api import _redact_log_text
+        redacted = _redact_log_text('GET /agent/api/v1/pc-cli/downloads/dl_1234567890ab?ticket=secret_tok_999 HTTP/1.1')
+        assert "secret_tok_999" not in redacted and "ticket=***" in redacted
+
+        # 4. 真实 WebSocket 环回传输（PcCliWsServer + PcCliDaemon 多分片 >1MB）
+        import socket
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _s:
+            _s.bind(("127.0.0.1", 0))
+            ws_port = _s.getsockname()[1]
+        ws_repo = PcCliRepository(":memory:")
+        ws_hub = PcCliHub(repo=ws_repo)
+        ws_server = PcCliWsServer(
+            hub=ws_hub,
+            host="127.0.0.1",
+            port=ws_port,
+            daemon_token="dl-daemon-tok",
+            client_token="dl-client-tok",
+        )
+        ws_server.start()
+        daemon_cfg = DaemonConfig(
+            hub_ws_url=f"ws://127.0.0.1:{ws_port}/ws/pc-cli/daemon",
+            daemon_token="dl-daemon-tok",
+            node_id="mac-ws",
+            display_name="Mac WS",
+            workspace_roots=[str(ws_root)],
+            heartbeat_interval_sec=30.0,
+        )
+        ws_daemon = PcCliDaemon(daemon_cfg, adapters={"agy": object()})  # type: ignore[dict-item]
+        daemon_thread = threading.Thread(target=lambda: asyncio.run(ws_daemon.run_forever()), daemon=True)
+        daemon_thread.start()
+        try:
+            deadline = time.time() + 5.0
+            while time.time() < deadline and not ws_hub.is_node_online("mac-ws"):
+                time.sleep(0.05)
+            assert ws_hub.is_node_online("mac-ws")
+            ok_wb, wb_res = ws_hub.create_bot(name="ws-bot", node_id="mac-ws", engine="agy", cwd=str(ws_root))
+            assert ok_wb is True
+            ok_dl, dl_res = ws_hub.request_bot_file_download(wb_res["bot"]["bot_id"], path=str(big_bin))
+            assert ok_dl is True, dl_res
+            assert dl_res["size"] == len(big_payload)
+            ok_tk, tk_entry = ws_hub.resolve_download_ticket(
+                dl_res["download_id"], dl_res["download_url"].split("ticket=", 1)[1]
+            )
+            assert ok_tk is True
+            assert open(tk_entry["file_path"], "rb").read() == big_payload
+        finally:
+            ws_daemon.request_stop()
+            daemon_thread.join(timeout=3.0)
+            ws_daemon.close()
+            ws_server.stop()
+            ws_hub.close()
+    finally:
+        close_pinned_roots(pinned)
+

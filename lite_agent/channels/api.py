@@ -29,6 +29,16 @@ def _extract_api_server(handler: Any) -> Any:
     return getattr(srv, "api_server", None) if srv is not None else None
 
 
+_SENSITIVE_QUERY_RE = re.compile(
+    r'([?&](?:ticket|token|access_token|api_key)=)[^&\s"]+',
+    re.IGNORECASE,
+)
+
+
+def _redact_log_text(text: str) -> str:
+    return _SENSITIVE_QUERY_RE.sub(r'\1***', text)
+
+
 class ApiHandler(BaseHTTPRequestHandler):
     """
     统一的开放 API 处理器，处理 HTTP 请求。
@@ -36,7 +46,11 @@ class ApiHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         if getattr(self, '_quiet', False):
             return
-        super().log_message(format, *args)
+        safe_args = tuple(
+            _redact_log_text(a) if isinstance(a, str) else a
+            for a in args
+        )
+        super().log_message(_redact_log_text(str(format)), *safe_args)
 
     def setup(self):
         super().setup()

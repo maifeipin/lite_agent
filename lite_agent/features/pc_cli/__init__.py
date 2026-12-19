@@ -149,6 +149,14 @@ def register(context: Any) -> None:
         )
         context.register_route(
             "GET",
+            "/api/v1/pc-cli/downloads/",
+            lambda h, u: routes.handle_download_artifact(h, u, hub),
+            is_prefix=True,
+            auth_required=False,
+            description="PC CLI 短效签名票据附件下载端点",
+        )
+        context.register_route(
+            "GET",
             "/api/v1/pc-cli/approvals",
             lambda h, u: routes.handle_get_approvals(h, u, hub),
             description="获取待处理审批列表",

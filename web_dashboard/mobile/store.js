@@ -1035,6 +1035,15 @@ export async function uploadBotAttachment(botId, { filename, mimeType, dataBase6
   });
 }
 
+export async function requestBotFileDownload(botId, filePath) {
+  return apiFetch(`/bots/${encodeURIComponent(String(botId))}/files/download-ticket`, {
+    method: 'POST',
+    body: JSON.stringify({
+      path: String(filePath || ''),
+    }),
+  });
+}
+
 export async function updateNoteRules(noteId, patch) {
   return apiFetch(`/notes/${encodeURIComponent(String(noteId))}/rules`, {
     method: 'POST',

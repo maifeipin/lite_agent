@@ -28,6 +28,7 @@ import {
   getCredentialEpoch,
   getSessionCursor,
   getSessionEvents,
+  requestBotFileDownload,
   saveFavorite,
   saveToken,
   searchNotes,
@@ -41,7 +42,7 @@ import {
   updateBot,
   updateNoteRules,
   uploadBotAttachment,
-} from './store.js?v=23';
+} from './store.js?v=24';
 
 function escapeHtml(raw) {
   return String(raw || '')
@@ -88,6 +89,31 @@ export function formatFullMessageTimestamp(rawTs) {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
 
+export function parseFileUrlToPath(url) {
+  const raw = String(url || '').trim();
+  if (!/^file:/i.test(raw)) return '';
+  let body = raw.replace(/^file:\/\//i, '').replace(/^file:/i, '');
+  body = body.split('#')[0].split('?')[0];
+  try {
+    body = decodeURIComponent(body);
+  } catch (_) {}
+  if (/^\/[A-Za-z]:\//.test(body)) {
+    body = body.slice(1);
+  }
+  return body.trim();
+}
+
+export function buildMarkdownFilename(botName, createdAtMs = Date.now()) {
+  const safeBot = String(botName || 'bot')
+    .replace(/[^A-Za-z0-9._\u4e00-\u9fff-]+/g, '_')
+    .replace(/^[_.-]+|[_.-]+$/g, '')
+    .slice(0, 36) || 'bot';
+  const d = _parseMessageDate(createdAtMs) || new Date();
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const stamp = `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}_${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
+  return `${safeBot}_${stamp}.md`;
+}
+
 function isSafeUrl(url) {
   const trimmed = String(url || '').trim();
   if (!trimmed) return false;
@@ -131,6 +157,10 @@ function getSafeMarkdownRenderer() {
     const url = String(rawHref || '').trim();
     const label = String(rawText || url);
     if (/^file:/i.test(url)) {
+      const filePath = parseFileUrlToPath(url);
+      if (filePath) {
+        return `<button type="button" class="md-file-ref md-file-download" data-file-path="${escapeHtml(filePath)}" title="点击从 PC 节点下载附件: ${escapeHtml(filePath)}">📎 ${label}</button>`;
+      }
       return `<code class="md-file-ref">${label}</code>`;
     }
     if (isSafeUrl(url)) {
@@ -1719,6 +1749,134 @@ const app = createApp({
       }
     }
 
+    function _copyTextWithFallback(text) {
+      const content = String(text || '');
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        return navigator.clipboard.writeText(content).then(
+          () => true,
+          () => _execCopyFallback(content)
+        );
+      }
+      return Promise.resolve(_execCopyFallback(content));
+    }
+
+    function _execCopyFallback(content) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = content;
+        ta.setAttribute('readonly', 'readonly');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        ta.style.pointerEvents = 'none';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand && document.execCommand('copy');
+        document.body.removeChild(ta);
+        return Boolean(ok);
+      } catch (_) {
+        return false;
+      }
+    }
+
+    async function copyMessageMarkdown(item) {
+      const raw = String((item && item.rawText) || '');
+      if (!raw) {
+        showToast('无可复制内容');
+        return;
+      }
+      const ok = await _copyTextWithFallback(raw);
+      showToast(ok ? '已复制 Markdown 原文' : '复制失败，请手动长按选择');
+    }
+
+    function downloadMessageMarkdown(item) {
+      const raw = String((item && item.rawText) || '');
+      if (!raw) {
+        showToast('无可导出内容');
+        return;
+      }
+      const botName = (activeBot.value && activeBot.value.name) || store.activeBotId || 'bot';
+      const filename = buildMarkdownFilename(botName, (item && item.createdAt) || Date.now());
+      if (
+        typeof window !== 'undefined' &&
+        window.AndroidPcCliVoiceChannel &&
+        typeof window.AndroidPcCliVoiceChannel.postMessage === 'function'
+      ) {
+        try {
+          window.AndroidPcCliVoiceChannel.postMessage(
+            JSON.stringify({
+              action: 'saveTextFile',
+              filename,
+              content: raw,
+              mimeType: 'text/markdown',
+            })
+          );
+          showToast(`正在保存到下载目录: ${filename}`);
+          return;
+        } catch (_) {}
+      }
+      try {
+        const blob = new Blob([raw], { type: 'text/markdown;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => {
+          try { URL.revokeObjectURL(url); } catch (_) {}
+        }, 10000);
+        showToast(`已导出 ${filename}`);
+      } catch (e) {
+        showToast(`导出失败: ${e.message || e}`);
+      }
+    }
+
+    const downloadingFilePaths = new Set();
+
+    async function handleDownloadBotFile(filePath, triggerEl = null) {
+      const cleanPath = String(filePath || '').trim();
+      const botId = store.activeBotId;
+      if (!cleanPath || !botId) return;
+      if (downloadingFilePaths.has(cleanPath)) return;
+      downloadingFilePaths.add(cleanPath);
+      if (triggerEl && triggerEl.classList) triggerEl.classList.add('is-loading');
+      try {
+        showToast('正在从 PC 节点生成下载链接...', 2000);
+        const data = await requestBotFileDownload(botId, cleanPath);
+        if (!data || !data.download_url) {
+          throw new Error((data && data.error) || '生成下载链接失败');
+        }
+        const a = document.createElement('a');
+        a.href = data.download_url;
+        a.download = data.filename || '';
+        a.rel = 'noopener noreferrer';
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        showToast(`开始下载 ${data.filename || '附件'}（链接 5 分钟内有效）`, 3000);
+      } catch (e) {
+        showToast(`下载失败: ${e.message || e}`, 3500);
+      } finally {
+        downloadingFilePaths.delete(cleanPath);
+        if (triggerEl && triggerEl.classList) triggerEl.classList.remove('is-loading');
+      }
+    }
+
+    function handleStreamClick(event) {
+      const target = event && event.target && typeof event.target.closest === 'function'
+        ? event.target.closest('.md-file-download[data-file-path]')
+        : null;
+      if (!target) return;
+      event.preventDefault();
+      const filePath = target.getAttribute('data-file-path') || '';
+      if (filePath) {
+        handleDownloadBotFile(filePath, target);
+      }
+    }
+
     function handleSaveToken() {
       loginAttemptSeq += 1;
       loggingIn.value = false;
@@ -2307,6 +2465,10 @@ const app = createApp({
       toggleSelectFavItem,
       openCollectForSingle,
       openCollectForSelected,
+      copyMessageMarkdown,
+      downloadMessageMarkdown,
+      handleDownloadBotFile,
+      handleStreamClick,
       handleSaveFavorite,
       openFavoritesDrawer,
       handleSearchFavorites,

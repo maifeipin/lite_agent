@@ -2,17 +2,26 @@ package com.liteagent.mobile.ui.pcbots
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.DownloadManager
+import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.view.ViewGroup
 import android.webkit.PermissionRequest
+import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -49,9 +58,14 @@ import com.liteagent.mobile.core.voice.OfflineVoiceResult
 import com.liteagent.mobile.ui.theme.PrimaryIndigo
 import com.liteagent.mobile.ui.theme.SurfaceElevated
 import com.liteagent.mobile.ui.theme.TextSecondary
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.UUID
 
 private val pcBotsGson = Gson()
 private const val VOICE_WEB_MESSAGE_CHANNEL = "AndroidPcCliVoiceChannel"
@@ -72,7 +86,10 @@ private data class VoiceBridgeRequest(
     val action: String? = null,
     val reqId: String? = null,
     val target: String? = null,
-    val botId: String? = null
+    val botId: String? = null,
+    val filename: String? = null,
+    val content: String? = null,
+    val mimeType: String? = null
 )
 
 private data class ActiveVoiceSession(
@@ -429,6 +446,33 @@ fun PcBotsScreen(
         }
     }
 
+    var pendingSafSave by remember { mutableStateOf<Pair<String, String>?>(null) }
+    val createDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/markdown")
+    ) { destUri ->
+        val pending = pendingSafSave
+        pendingSafSave = null
+        if (destUri == null || pending == null) return@rememberLauncherForActivityResult
+        val (fileName, content) = pending
+        scope.launch {
+            val saved = withContext(Dispatchers.IO) {
+                try {
+                    val stream = context.contentResolver.openOutputStream(destUri)
+                        ?: return@withContext false
+                    stream.use { it.write(content.toByteArray(Charsets.UTF_8)) }
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            }
+            Toast.makeText(
+                context,
+                if (saved) "已保存文件: $fileName" else "保存文件失败: $fileName",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
     fun handleVoiceToggle(reqId: String, target: String, botId: String) {
         val safeTarget = when (target) {
             "manager", "offline" -> target
@@ -499,6 +543,36 @@ fun PcBotsScreen(
                     )
                     "cancel" -> cancelActiveVoiceSession()
                     "openModels" -> showVoiceModelSheet = true
+                    "saveTextFile" -> {
+                        val rawContent = req.content ?: return@post
+                        if (rawContent.length > 15 * 1024 * 1024) {
+                            Toast.makeText(context, "文件内容过大，无法保存", Toast.LENGTH_SHORT).show()
+                            return@post
+                        }
+                        val safeName = sanitizeDownloadFilename(req.filename.orEmpty(), "reply.md")
+                        val mime = req.mimeType?.takeIf { it.isNotBlank() } ?: "text/markdown"
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            scope.launch {
+                                val saved = withContext(Dispatchers.IO) {
+                                    saveTextToDownloadsQ(context, safeName, rawContent, mime)
+                                }
+                                Toast.makeText(
+                                    context,
+                                    if (saved) "已保存到下载目录: $safeName" else "保存文件失败: $safeName",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        } else {
+                            // Android 8–9 走 SAF CreateDocument，无需申请 WRITE_EXTERNAL_STORAGE 权限
+                            pendingSafSave = safeName to rawContent
+                            try {
+                                createDocumentLauncher.launch(safeName)
+                            } catch (_: Exception) {
+                                pendingSafSave = null
+                                Toast.makeText(context, "无法打开系统保存对话框", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
                     "refreshAuth" -> {
                         val refreshReqId = req.reqId?.trim().orEmpty()
                         if (refreshReqId.isEmpty()) return@post
@@ -766,6 +840,52 @@ fun PcBotsScreen(
 
                             registerVoiceWebMessageListener(this, activeSnap.targetUrl)
 
+                            setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+                                val snap = currentSnapshotState.value
+                                val uri = try {
+                                    Uri.parse(url)
+                                } catch (_: Exception) {
+                                    null
+                                }
+                                if (uri == null || (uri.scheme != "http" && uri.scheme != "https")) {
+                                    return@setDownloadListener
+                                }
+                                if (snap == null || !isSameOrigin(url, snap.targetUrl)) {
+                                    Toast.makeText(context, "已拦截非同源下载请求", Toast.LENGTH_SHORT).show()
+                                    return@setDownloadListener
+                                }
+                                val guessed = URLUtil.guessFileName(url, contentDisposition, mimetype)
+                                val uniqueName = makeUniqueDownloadFilename(guessed, "attachment")
+                                try {
+                                    val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
+                                    if (dm != null) {
+                                        val dlReq = DownloadManager.Request(uri).apply {
+                                            if (!mimetype.isNullOrBlank()) setMimeType(mimetype)
+                                            if (!userAgent.isNullOrBlank()) addRequestHeader("User-Agent", userAgent)
+                                            setTitle(uniqueName)
+                                            setDescription("Lite Agent PC Bot 附件下载")
+                                            setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, uniqueName)
+                                            } else {
+                                                // Android 8–9 写入应用专属外部下载目录，避免无 WRITE_EXTERNAL_STORAGE 抛异常
+                                                setDestinationInExternalFilesDir(context, Environment.DIRECTORY_DOWNLOADS, uniqueName)
+                                            }
+                                        }
+                                        dm.enqueue(dlReq)
+                                        Toast.makeText(context, "已加入系统下载: $uniqueName", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, uri))
+                                    }
+                                } catch (_: Exception) {
+                                    try {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, uri))
+                                    } catch (_: Exception) {
+                                        Toast.makeText(context, "启动下载失败: $uniqueName", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            }
+
                             webChromeClient = object : WebChromeClient() {
                                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
                                     loadProgress = newProgress
@@ -994,5 +1114,96 @@ fun PcBotsScreen(
                 }
             }
         }
+    }
+}
+
+private fun truncateUtf8(text: String, maxBytes: Int): String {
+    if (maxBytes <= 0) return ""
+    val sb = StringBuilder()
+    var usedBytes = 0
+    var i = 0
+    while (i < text.length) {
+        val cp = text.codePointAt(i)
+        val chCount = Character.charCount(cp)
+        val cpStr = text.substring(i, i + chCount)
+        val cpBytes = cpStr.toByteArray(Charsets.UTF_8).size
+        if (usedBytes + cpBytes > maxBytes) break
+        sb.append(cpStr)
+        usedBytes += cpBytes
+        i += chCount
+    }
+    return sb.toString()
+}
+
+private fun splitSafeStemAndExt(rawName: String, fallback: String): Pair<String, String> {
+    val base = rawName.substringAfterLast('/').substringAfterLast('\\').trim()
+    val cleaned = base.replace(Regex("[^A-Za-z0-9._\\u4e00-\\u9fff-]+"), "_").trimStart('.')
+    val effective = cleaned.ifBlank { fallback }
+    val dotIdx = effective.lastIndexOf('.')
+    return if (dotIdx > 0 && dotIdx < effective.length - 1) {
+        val rawExt = effective.substring(dotIdx)
+        val safeExt = if (rawExt.toByteArray(Charsets.UTF_8).size <= 16) rawExt else ""
+        val rawStem = if (safeExt.isNotEmpty()) effective.substring(0, dotIdx) else effective
+        rawStem.ifBlank { fallback.substringBeforeLast('.') } to safeExt
+    } else {
+        effective to ""
+    }
+}
+
+internal fun sanitizeDownloadFilename(rawName: String, fallback: String): String {
+    val (stem, ext) = splitSafeStemAndExt(rawName, fallback)
+    val maxStemBytes = (180 - ext.toByteArray(Charsets.UTF_8).size).coerceAtLeast(16)
+    val truncatedStem = truncateUtf8(stem, maxStemBytes).trimEnd('.', '_', '-').ifBlank { "file" }
+    return "$truncatedStem$ext"
+}
+
+internal fun makeUniqueDownloadFilename(rawName: String, fallback: String): String {
+    val (stem, ext) = splitSafeStemAndExt(rawName, fallback)
+    val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+    val rand = UUID.randomUUID().toString().replace("-", "").take(6)
+    val suffix = "_${stamp}_${rand}"
+    val reservedBytes = suffix.toByteArray(Charsets.UTF_8).size + ext.toByteArray(Charsets.UTF_8).size
+    val maxStemBytes = (180 - reservedBytes).coerceAtLeast(16)
+    val truncatedStem = truncateUtf8(stem, maxStemBytes).trimEnd('.', '_', '-').ifBlank { "file" }
+    return "$truncatedStem$suffix$ext"
+}
+
+private fun saveTextToDownloadsQ(
+    context: Context,
+    filename: String,
+    content: String,
+    mimeType: String
+): Boolean {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+    val resolver = context.contentResolver
+    val values = ContentValues().apply {
+        put(MediaStore.MediaColumns.DISPLAY_NAME, filename)
+        put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+        put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+        put(MediaStore.MediaColumns.IS_PENDING, 1)
+    }
+    val uri = try {
+        resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+    } catch (_: Exception) {
+        null
+    } ?: return false
+    return try {
+        val outStream = resolver.openOutputStream(uri)
+            ?: throw IllegalStateException("openOutputStream returned null")
+        outStream.use { it.write(content.toByteArray(Charsets.UTF_8)) }
+        val publishValues = ContentValues().apply {
+            put(MediaStore.MediaColumns.IS_PENDING, 0)
+        }
+        val updated = resolver.update(uri, publishValues, null, null)
+        if (updated <= 0) {
+            throw IllegalStateException("MediaStore publish update returned $updated")
+        }
+        true
+    } catch (_: Exception) {
+        try {
+            resolver.delete(uri, null, null)
+        } catch (_: Exception) {
+        }
+        false
     }
 }

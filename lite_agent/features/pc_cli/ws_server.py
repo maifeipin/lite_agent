@@ -448,6 +448,8 @@ class PcCliWsServer:
                     self.hub.handle_daemon_dir_list_result(msg, sender_node_id=node_id, conn_id=conn_id)
                 elif mtype == "attachment.upload_result":
                     self.hub.handle_daemon_attachment_upload_result(msg, sender_node_id=node_id, conn_id=conn_id)
+                elif mtype == "file.download_result":
+                    self.hub.handle_daemon_file_download_result(msg, sender_node_id=node_id, conn_id=conn_id)
         finally:
             if bg_tasks:
                 await asyncio.gather(*list(bg_tasks), return_exceptions=True)

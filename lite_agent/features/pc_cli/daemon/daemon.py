@@ -10,8 +10,10 @@ import base64
 import collections
 import json
 import logging
+import mimetypes
 import os
 import re
+import stat
 import sys
 import time
 import uuid
@@ -55,7 +57,195 @@ _ALLOWED_ATTACHMENT_MIMES: Dict[str, Tuple[str, str]] = {
 }
 _MAX_ATTACHMENT_BYTES = 2_621_440  # 2.5 MiB
 _MAX_STORED_ATTACHMENTS = 50
+_MAX_DOWNLOAD_BYTES = 15 * 1024 * 1024  # 15 MiB
+_DOWNLOAD_CHUNK_RAW_BYTES = 1024 * 1024  # 1 MiB raw (~1.34 MiB base64 < 4 MiB WS frame limit)
 _SAFE_STEM_RE = re.compile(r"[^A-Za-z0-9._\u4e00-\u9fff-]+")
+_BLOCKED_DOWNLOAD_NAMES = frozenset({
+    ".env",
+    "daemon.json",
+    "config.json",
+    "credentials.json",
+    "oauth_creds.json",
+    "google_accounts.json",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "authorized_keys",
+    "known_hosts",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+})
+_BLOCKED_DOWNLOAD_SUFFIXES = (
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+    ".htpasswd",
+    ".kdbx",
+    ".jks",
+    ".keystore",
+    ".db",
+    ".db-wal",
+    ".db-shm",
+    ".sqlite",
+    ".sqlite3",
+    ".sqlite-wal",
+    ".sqlite-shm",
+    ".sqlite3-wal",
+    ".sqlite3-shm",
+)
+_BLOCKED_DOWNLOAD_DIRS = frozenset({".ssh", ".gnupg", ".aws", ".kube", ".docker"})
+_BACKUP_SUFFIX_RE = re.compile(r"(?:\.(?:bak(?:-[^./]+)?|old|orig|tmp|swp|swo|save|copy|backup)|~)+$", re.IGNORECASE)
+
+
+def _is_blocked_secret_path(file_path: str) -> Optional[str]:
+    norm = str(file_path or "").replace("\\", "/")
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return "文件路径不能为空"
+    for p in parts[:-1]:
+        if p.lower() in _BLOCKED_DOWNLOAD_DIRS:
+            return f"拒绝下载敏感目录内文件: {p}"
+    raw_leaf = parts[-1]
+    leaf = raw_leaf.lower()
+    stripped_leaf = _BACKUP_SUFFIX_RE.sub("", leaf)
+    for candidate in (leaf, stripped_leaf):
+        if not candidate:
+            continue
+        if (
+            candidate in _BLOCKED_DOWNLOAD_NAMES
+            or candidate.startswith(".env.")
+            or candidate.endswith(".env")
+            or any(candidate.startswith(f"{name}.") for name in _BLOCKED_DOWNLOAD_NAMES)
+        ):
+            return f"拒绝下载敏感凭据或配置备份文件: {raw_leaf}"
+        if any(candidate.endswith(suf) for suf in _BLOCKED_DOWNLOAD_SUFFIXES):
+            return f"拒绝下载密钥、鉴权或数据库文件: {raw_leaf}"
+    if len(parts) >= 2 and parts[-2].lower() == ".git" and stripped_leaf == "config":
+        return "拒绝下载 .git/config"
+    return None
+
+
+def _read_safe_file(
+    cwd: str,
+    req_path: str,
+    workspace_roots: list[str],
+    *,
+    pinned_roots: list[PinnedWorkspaceRoot] | None = None,
+) -> Tuple[bool, Dict[str, Any], bytes, str]:
+    raw_path = str(req_path or "").strip()
+    if not raw_path:
+        return False, {}, b"", "文件路径不能为空"
+    if "\x00" in raw_path:
+        return False, {}, b"", "文件路径包含非法字符"
+    if not os.path.isabs(raw_path):
+        safe_cwd = resolve_safe_cwd(cwd, workspace_roots, pinned_roots=pinned_roots)
+        if not safe_cwd:
+            return False, {}, b"", "Bot 工作目录不在允许的白名单根目录内"
+        target_path = os.path.normpath(os.path.join(safe_cwd, raw_path))
+    else:
+        target_path = os.path.normpath(raw_path)
+
+    blocked_reason = _is_blocked_secret_path(target_path)
+    if blocked_reason:
+        return False, {}, b"", blocked_reason
+
+    parent_dir = os.path.dirname(target_path)
+    leaf_name = os.path.basename(target_path)
+    if not parent_dir or not leaf_name or leaf_name in (".", ".."):
+        return False, {}, b"", "无效的文件路径"
+
+    use_dir_fd = (
+        os.name == "posix"
+        and hasattr(os, "O_DIRECTORY")
+        and hasattr(os, "O_NOFOLLOW")
+        and os.open in os.supports_dir_fd
+    )
+    if use_dir_fd:
+        ok_fd, dir_fd, _pinned_dir, fd_err = open_safe_dir_fd(
+            parent_dir,
+            workspace_roots,
+            pinned_roots=pinned_roots,
+        )
+        if not ok_fd or dir_fd < 0:
+            return False, {}, b"", fd_err or "文件路径不在允许的工作目录白名单内"
+        try:
+            open_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
+            try:
+                file_fd = os.open(leaf_name, open_flags, dir_fd=dir_fd)
+            except OSError as e:
+                return False, {}, b"", f"文件不存在或拒绝通过符号链接/特殊节点读取: {leaf_name} ({e})"
+            try:
+                st = os.fstat(file_fd)
+                if not stat.S_ISREG(st.st_mode):
+                    return False, {}, b"", "仅支持下载普通文件"
+                if st.st_size > _MAX_DOWNLOAD_BYTES:
+                    return (
+                        False,
+                        {},
+                        b"",
+                        f"文件过大（{st.st_size / (1024 * 1024):.1f} MB，上限 {_MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB）",
+                    )
+                with os.fdopen(file_fd, "rb") as fh:
+                    file_fd = -1
+                    raw = fh.read(_MAX_DOWNLOAD_BYTES + 1)
+            finally:
+                if file_fd >= 0:
+                    os.close(file_fd)
+        finally:
+            os.close(dir_fd)
+    else:
+        # Windows 等无 dir_fd 平台：严格校验 realpath 归属白名单根目录且目标非符号链接
+        if os.path.islink(target_path):
+            return False, {}, b"", "拒绝通过符号链接读取文件"
+        real_target = os.path.realpath(target_path)
+        blocked_real = _is_blocked_secret_path(real_target)
+        if blocked_real:
+            return False, {}, b"", blocked_real
+        in_root = False
+        for root in workspace_roots:
+            real_root = os.path.realpath(os.path.expanduser(root))
+            try:
+                if os.path.commonpath([real_root, real_target]) == real_root:
+                    in_root = True
+                    break
+            except ValueError:
+                continue
+        if not in_root:
+            return False, {}, b"", f"文件路径不在允许的工作目录白名单内: {raw_path}"
+        if not os.path.isfile(real_target):
+            return False, {}, b"", "文件不存在或不是普通文件"
+        size = os.path.getsize(real_target)
+        if size > _MAX_DOWNLOAD_BYTES:
+            return (
+                False,
+                {},
+                b"",
+                f"文件过大（{size / (1024 * 1024):.1f} MB，上限 {_MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB）",
+            )
+        with open(real_target, "rb") as fh:
+            raw = fh.read(_MAX_DOWNLOAD_BYTES + 1)
+
+    if len(raw) > _MAX_DOWNLOAD_BYTES:
+        return False, {}, b"", f"文件大小超出上限（{_MAX_DOWNLOAD_BYTES // (1024 * 1024)} MB）"
+
+    guessed_mime, _ = mimetypes.guess_type(leaf_name)
+    if not guessed_mime:
+        ext = os.path.splitext(leaf_name)[1].lower()
+        guessed_mime = {
+            ".md": "text/markdown; charset=utf-8",
+            ".markdown": "text/markdown; charset=utf-8",
+            ".log": "text/plain; charset=utf-8",
+            ".yaml": "text/yaml; charset=utf-8",
+            ".yml": "text/yaml; charset=utf-8",
+            ".toml": "text/plain; charset=utf-8",
+        }.get(ext, "application/octet-stream")
+    elif guessed_mime.startswith("text/") and "charset=" not in guessed_mime:
+        guessed_mime = f"{guessed_mime}; charset=utf-8"
+
+    return True, {"filename": leaf_name, "mime_type": guessed_mime, "size": len(raw)}, raw, ""
 
 
 def _save_safe_attachment(
@@ -357,6 +547,37 @@ class PcCliDaemon:
                 "size": info.get("size", 0) if ok else 0,
                 "error": err if not ok else "",
             })
+        elif mtype == "file.download_request":
+            req_id = str(msg.get("req_id") or "")
+            ok, info, raw, err = await asyncio.to_thread(
+                _read_safe_file,
+                str(msg.get("cwd") or ""),
+                str(msg.get("path") or ""),
+                self.config.workspace_roots,
+                pinned_roots=self._pinned_roots,
+            )
+            if not ok:
+                await ws.send_json({
+                    "type": "file.download_result",
+                    "req_id": req_id,
+                    "error": err or "读取文件失败",
+                })
+                return
+            total_size = len(raw)
+            total_chunks = max(1, (total_size + _DOWNLOAD_CHUNK_RAW_BYTES - 1) // _DOWNLOAD_CHUNK_RAW_BYTES)
+            for idx in range(total_chunks):
+                start = idx * _DOWNLOAD_CHUNK_RAW_BYTES
+                chunk = raw[start:start + _DOWNLOAD_CHUNK_RAW_BYTES]
+                await ws.send_json({
+                    "type": "file.download_result",
+                    "req_id": req_id,
+                    "filename": info["filename"],
+                    "mime_type": info["mime_type"],
+                    "size": total_size,
+                    "chunk_index": idx,
+                    "total_chunks": total_chunks,
+                    "data_base64": base64.b64encode(chunk).decode("ascii"),
+                })
         elif mtype == "turn.start":
             bot_id = str(msg.get("bot_id") or "")
             turn_id = str(msg.get("turn_id") or "")
