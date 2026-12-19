@@ -199,7 +199,10 @@ registerTabModule({
             while (!ctrl.signal.aborted && document.body.contains(feed)) {
                 let d;
                 try {
-                    const r = await ReviewMeetingAPI.fetch(pollUrl(), { signal: ctrl.signal });
+                    const r = await ReviewMeetingAPI.fetch(pollUrl(), {
+                        signal: ctrl.signal,
+                        headers: { 'X-Idle-Poll': '1' },
+                    });
                     d = await r.json().catch(() => ({ error: 'HTTP ' + r.status }));
                     if (!r.ok) {
                         if ([400, 401, 403, 404, 421].includes(r.status)) {

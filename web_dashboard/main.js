@@ -1,33 +1,138 @@
 // ============================================================
-//  Auth guard: check sessionStorage, redirect to login if needed
+//  Auth guard: legacy sessionStorage OR HttpOnly Passkey cookie session
 // ============================================================
-if (!sessionStorage.getItem('dashboard_auth')) {
-    window.location.href = '/login.html';
-}
+(function initDashboardAuth() {
+    const hasLegacy = () => Boolean(sessionStorage.getItem('dashboard_auth'));
+    const origFetch = typeof window !== 'undefined' && typeof window.fetch === 'function'
+        ? window.fetch.bind(window)
+        : null;
 
-// Automatically attach Bearer session token to /agent/api/ requests (Nginx no longer injects static owner token)
-(function installDashboardAuthFetch() {
-    if (typeof window === 'undefined' || typeof window.fetch !== 'function') return;
-    const origFetch = window.fetch.bind(window);
+    window.__passkeyAuth = { active: false, csrf: '', ttl: 0, username: '', mode: '' };
+    let passkeyExpiryTimer = null;
+    let passkeyPollTimer = null;
+
+    const triggerPasskeyLogout = () => {
+        if (passkeyExpiryTimer) clearTimeout(passkeyExpiryTimer);
+        if (passkeyPollTimer) clearInterval(passkeyPollTimer);
+        if (window.ReviewMeetingAPI && typeof window.ReviewMeetingAPI.logout === 'function') {
+            window.ReviewMeetingAPI.logout();
+        } else {
+            window.__passkeyAuth.active = false;
+            window.__passkeyAuth.csrf = '';
+            window.location.replace('/login.html');
+        }
+    };
+
+    const armPasskeySession = (data) => {
+        window.__passkeyAuth.active = true;
+        window.__passkeyAuth.csrf = String(data.csrf || '');
+        window.__passkeyAuth.ttl = Number(data.ttl || 0);
+        window.__passkeyAuth.username = String(data.username || '');
+        window.__passkeyAuth.mode = String(data.mode || '');
+        if (passkeyExpiryTimer) clearTimeout(passkeyExpiryTimer);
+        if (window.__passkeyAuth.ttl > 0) {
+            passkeyExpiryTimer = setTimeout(triggerPasskeyLogout, window.__passkeyAuth.ttl * 1000);
+        }
+    };
+
+    const ensureLogoutButton = () => {
+        if (typeof document === 'undefined' || document.getElementById('sso-logout-btn')) return;
+        const host = document.querySelector('.sidebar');
+        if (!host) return;
+        const btn = document.createElement('button');
+        btn.id = 'sso-logout-btn';
+        btn.type = 'button';
+        btn.textContent = '退出登录';
+        btn.style.cssText = 'margin:12px 16px;padding:8px 12px;border-radius:8px;border:1px solid rgba(255,255,255,0.14);background:rgba(239,68,68,0.14);color:#fca5a5;cursor:pointer;font-size:13px;';
+        btn.addEventListener('click', triggerPasskeyLogout);
+        host.appendChild(btn);
+    };
+
+    const pollPasskeySession = async () => {
+        if (!origFetch || !window.__passkeyAuth.active) return;
+        try {
+            const resp = await origFetch('/agent/api/v1/auth/passkey/session', {
+                headers: { 'X-Mail-View': '1' },
+                credentials: 'same-origin',
+                cache: 'no-store',
+            });
+            if (resp.status === 401 || resp.status === 403) {
+                window.__passkeyAuth.active = false;
+                window.__passkeyAuth.csrf = '';
+                if (passkeyExpiryTimer) clearTimeout(passkeyExpiryTimer);
+                if (passkeyPollTimer) clearInterval(passkeyPollTimer);
+                window.location.replace('/login.html');
+                return;
+            }
+            if (resp.ok) {
+                armPasskeySession(await resp.json());
+            }
+        } catch (_) {
+            // Keep closed/fail-safe behavior on next API call
+        }
+    };
+
+    window.__passkeyReady = (!hasLegacy() && origFetch)
+        ? origFetch('/agent/api/v1/auth/passkey/session', {
+            headers: { 'X-Mail-View': '1' },
+            credentials: 'same-origin',
+            cache: 'no-store',
+        }).then(async (resp) => {
+            if (!resp.ok) {
+                window.location.replace('/login.html');
+                return false;
+            }
+            const data = await resp.json();
+            armPasskeySession(data);
+            passkeyPollTimer = setInterval(pollPasskeySession, 30000);
+            if (document.readyState === 'loading') {
+                document.addEventListener('DOMContentLoaded', ensureLogoutButton, { once: true });
+            } else {
+                ensureLogoutButton();
+            }
+            return true;
+        }).catch(() => {
+            window.location.replace('/login.html');
+            return false;
+        })
+        : Promise.resolve(false);
+
+    if (typeof window === 'undefined' || !origFetch) return;
     window.fetch = async function (input, init) {
         const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+        const isPasskeyInternal = url.startsWith('/agent/api/v1/auth/passkey/');
         const isAgentApi = url.startsWith('/agent/api/') && !url.startsWith('/agent/api/v1/auth');
         let nextInit = init;
         if (isAgentApi) {
+            if (!hasLegacy() && window.__passkeyReady) {
+                await window.__passkeyReady;
+            }
+            const headers = new Headers((init && init.headers) || (input instanceof Request ? input.headers : undefined));
             const token = (sessionStorage.getItem('user_session_token') || '').trim();
             if (token) {
-                const headers = new Headers((init && init.headers) || (input instanceof Request ? input.headers : undefined));
                 if (!headers.has('Authorization')) {
                     headers.set('Authorization', `Bearer ${token}`);
                 }
                 nextInit = { ...(init || {}), headers };
+            } else if (window.__passkeyAuth.active) {
+                const method = String((init && init.method) || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+                headers.set('X-Mail-View', '1');
+                if (method !== 'GET' && method !== 'HEAD' && window.__passkeyAuth.csrf) {
+                    headers.set('X-Mail-CSRF', window.__passkeyAuth.csrf);
+                }
+                nextInit = { ...(init || {}), headers, credentials: 'same-origin', cache: 'no-store' };
             }
         }
         const resp = await origFetch(input, nextInit);
-        if (isAgentApi && resp.status === 401 && !window.location.pathname.endsWith('/login.html')) {
+        if ((isAgentApi || (isPasskeyInternal && url.endsWith('/session'))) && resp.status === 401
+                && !window.location.pathname.endsWith('/login.html')) {
+            window.__passkeyAuth.active = false;
+            window.__passkeyAuth.csrf = '';
+            if (passkeyExpiryTimer) clearTimeout(passkeyExpiryTimer);
+            if (passkeyPollTimer) clearInterval(passkeyPollTimer);
             sessionStorage.removeItem('dashboard_auth');
             sessionStorage.removeItem('user_session_token');
-            window.location.href = '/login.html';
+            window.location.replace('/login.html');
         }
         return resp;
     };
@@ -894,13 +999,14 @@ function initAgentHealthCheck() {
     async function checkHealth() {
         try {
             let resp = null;
+            const healthOpts = { cache: 'no-store', headers: { 'X-Idle-Poll': '1' } };
             try {
-                resp = await fetch('/agent/health');
+                resp = await fetch('/agent/health', healthOpts);
             } catch (e) {
-                resp = await fetch('/health');
+                resp = await fetch('/health', healthOpts);
             }
             if (!resp || !resp.ok) {
-                resp = await fetch('/health');
+                resp = await fetch('/health', healthOpts);
             }
 
             if (resp && resp.ok) {

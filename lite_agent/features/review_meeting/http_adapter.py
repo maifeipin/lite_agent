@@ -80,20 +80,60 @@ def review_admin(http_handler: Any) -> bool:
     bearer = review_bearer(http_handler)
     if token and secrets.compare_digest(bearer, token):
         return True
-    if not 32 <= len(bearer) <= 128:
-        return False
-    session_service = getattr(api, "session_service", None)
-    if session_service:
-        session, _ = session_service.verify_access_token(bearer, required_scope="user:general")
-        if session:
+    session_service = getattr(api, "user_session_service", None) or getattr(api, "session_service", None)
+    if 32 <= len(bearer) <= 128:
+        if session_service:
+            session, _ = session_service.verify_access_token(bearer, required_scope="user:general")
+            if session:
+                return True
+        db_path = Path(os.environ.get('REVIEW_MEETING_DB', room.DEFAULT_DB))
+        try:
+            from lite_agent.core.sqlite_utils import connect_sqlite
+            with closing(connect_sqlite(f'file:{db_path}?mode=ro', uri=True, row_factory=sqlite3.Row, wal=False)) as db:
+                return access.is_host_session(db, bearer)
+        except sqlite3.Error:
+            return False
+
+    # Unified Passkey cookie session (with Origin + CSRF check on unsafe methods)
+    if not bearer and session_service:
+        from http.cookies import SimpleCookie
+        raw_cookie = http_handler.headers.get("Cookie", "")
+        cookie_tok = ""
+        if raw_cookie:
+            jar = SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+                if "__Host-mail-session" in jar:
+                    cookie_tok = jar["__Host-mail-session"].value
+            except Exception:
+                cookie_tok = ""
+        if cookie_tok:
+            cfg = getattr(api, "config", {}) if api else {}
+            dashboard_origin = str((cfg or {}).get("review_dashboard_origin") or "https://mail.maifeipin.com").rstrip("/")
+            method = str(getattr(http_handler, "command", "GET")).upper()
+            if method in ("POST", "PATCH", "PUT", "DELETE"):
+                if (http_handler.headers.get("Origin") or "").rstrip("/") != dashboard_origin:
+                    return False
+            else:
+                if (http_handler.headers.get("Sec-Fetch-Site") or "").strip().lower() == "cross-site":
+                    return False
+            raw_path = str(getattr(http_handler, "path", "") or "")
+            is_idle_poll = (
+                (http_handler.headers.get("X-Idle-Poll") or "").strip() == "1"
+                or (method == "GET" and "wait=" in raw_path)
+            )
+            session, _ = session_service.verify_access_token(
+                cookie_tok, required_scope="user:general", touch=(not is_idle_poll)
+            )
+            if not session:
+                return False
+            if method in ("POST", "PATCH", "PUT", "DELETE"):
+                expected_csrf = str(session.get("csrf_token") or "")
+                supplied_csrf = str(http_handler.headers.get("X-Mail-CSRF") or "")
+                if not expected_csrf or not supplied_csrf or not secrets.compare_digest(expected_csrf, supplied_csrf):
+                    return False
             return True
-    db_path = Path(os.environ.get('REVIEW_MEETING_DB', room.DEFAULT_DB))
-    try:
-        from lite_agent.core.sqlite_utils import connect_sqlite
-        with closing(connect_sqlite(f'file:{db_path}?mode=ro', uri=True, row_factory=sqlite3.Row, wal=False)) as db:
-            return access.is_host_session(db, bearer)
-    except sqlite3.Error:
-        return False
+    return False
 
 
 def review_invite_url(http_handler: Any, meeting_id: str, token: str) -> str:
@@ -132,6 +172,9 @@ def review_host_allowed(http_handler: Any) -> bool:
     expected = urlparse(base).hostname
     extra = cfg.get('review_meeting_allowed_hosts') or []
     allowed = {expected, '127.0.0.1', 'localhost'}
+    dash_host = urlparse(str(cfg.get('review_dashboard_origin') or 'https://mail.maifeipin.com')).hostname
+    if dash_host:
+        allowed.add(dash_host.lower())
     allowed.update(str(h).strip().lower() for h in extra if str(h).strip())
     request_host = (http_handler.headers.get('Host') or '').split(':', 1)[0].lower()
     return request_host in allowed

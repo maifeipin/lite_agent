@@ -42,7 +42,7 @@ import {
   updateBot,
   updateNoteRules,
   uploadBotAttachment,
-} from './store.js?v=24';
+} from './store.js?v=26';
 
 function escapeHtml(raw) {
   return String(raw || '')

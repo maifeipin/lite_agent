@@ -88,6 +88,9 @@ let _webAuthRefreshPending = false;
 let _credentialEpoch = 0;
 let _wsWebRefreshAttempts = 0;
 const MAX_WS_WEB_REFRESH_ATTEMPTS = 1;
+let _passkeySession = { active: false, csrf: '', checked: false };
+let _passkeyProbePromise = null;
+let _passkeyProbePending = false;
 
 export function showToast(msg, durationMs = 2600) {
   store.toastMsg = msg;
@@ -158,6 +161,9 @@ export function saveToken(tok, options = {}) {
     _webRefreshPromise = null;
     _wsWebRefreshAttempts = 0;
     _webAuthRefreshPending = false;
+    _passkeySession = { active: false, csrf: '', checked: false };
+    _passkeyProbePromise = null;
+    _passkeyProbePending = false;
     _nativeAuthRefreshPending = false;
     _nativeRefreshTimedOutEpoch = -1;
     _rejectedNativeTokens.clear();
@@ -210,6 +216,66 @@ function canUseWebRefresh() {
   } catch (_) {
     return false;
   }
+}
+
+export function isPasskeySessionActive() {
+  return Boolean(!store.token && _passkeySession.active && _passkeySession.csrf);
+}
+
+function canProbePasskey() {
+  if (store.token) return false;
+  try {
+    if (sessionStorage.getItem(TOKEN_SOURCE_KEY) === 'manual') return false;
+    if (sessionStorage.getItem(USER_REFRESH_TOKEN_KEY)) return false;
+  } catch (_) {}
+  return true;
+}
+
+export async function ensurePasskeySession({ force = false } = {}) {
+  if (!canProbePasskey()) return false;
+  if (!force && typeof window !== 'undefined' && window.__passkeyAuth
+      && window.__passkeyAuth.active && window.__passkeyAuth.csrf
+      && (!window.__passkeyAuth.mode || window.__passkeyAuth.mode === 'full')) {
+    _passkeySession = { active: true, csrf: String(window.__passkeyAuth.csrf), checked: true };
+    return true;
+  }
+  if (!force && _passkeySession.active && _passkeySession.csrf) return true;
+  if (!force && _passkeySession.checked && !_passkeySession.active) return false;
+  if (_passkeyProbePromise) return _passkeyProbePromise;
+  const startEpoch = _credentialEpoch;
+  const p = (async () => {
+    try {
+      const resp = await fetch('/agent/api/v1/auth/passkey/session', {
+        headers: { 'X-Mail-View': '1' },
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      if (_credentialEpoch !== startEpoch || !canProbePasskey()) return false;
+      if (!resp.ok) {
+        _passkeySession = { active: false, csrf: '', checked: true };
+        return false;
+      }
+      const data = await resp.json().catch(() => ({}));
+      if (_credentialEpoch !== startEpoch || !canProbePasskey()) return false;
+      if (!data || !data.enabled || !data.csrf || (data.mode && data.mode !== 'full')) {
+        _passkeySession = { active: false, csrf: '', checked: true };
+        return false;
+      }
+      _passkeySession = { active: true, csrf: String(data.csrf), checked: true };
+      return true;
+    } catch (_) {
+      if (_credentialEpoch === startEpoch) {
+        _passkeySession = { active: false, csrf: '', checked: true };
+      }
+      return false;
+    }
+  })().finally(() => {
+    if (_passkeyProbePromise === p) {
+      _passkeyProbePromise = null;
+    }
+  });
+  _passkeyProbePromise = p;
+  return p;
 }
 
 function isSessionNearExpiry() {
@@ -314,15 +380,38 @@ async function apiFetch(path, options = {}, _retried = false, _expectedEpoch = _
     }
   }
   const usedToken = store.token;
+  let usePasskey = false;
+  if (!usedToken && !canUseWebRefresh() && canProbePasskey()) {
+    usePasskey = await ensurePasskeySession();
+    if (_credentialEpoch !== _expectedEpoch) {
+      throw new Error('登录凭证已变更，请重新操作');
+    }
+  }
   const headers = { 'Content-Type': 'application/json', ...(options.headers || {}) };
+  const fetchOpts = { ...options, headers };
   if (usedToken) {
     headers['Authorization'] = `Bearer ${usedToken}`;
+  } else if (usePasskey) {
+    const method = String(options.method || 'GET').toUpperCase();
+    headers['X-Mail-View'] = '1';
+    if (method !== 'GET' && method !== 'HEAD' && _passkeySession.csrf) {
+      headers['X-Mail-CSRF'] = _passkeySession.csrf;
+    }
+    fetchOpts.credentials = 'same-origin';
+    fetchOpts.cache = 'no-store';
   }
-  const resp = await fetch(`${baseUrl}${path}`, { ...options, headers });
+  const resp = await fetch(`${baseUrl}${path}`, fetchOpts);
   if (_credentialEpoch !== _expectedEpoch) {
     throw new Error('登录凭证已变更，请重新操作');
   }
   if (resp.status === 401 || resp.status === 403) {
+    if (usePasskey) {
+      _passkeySession = { active: false, csrf: '', checked: true };
+      if (_credentialEpoch === _expectedEpoch) {
+        store.wsState = 'auth_required';
+      }
+      throw new Error('会话已过期或无权限，请重新登录');
+    }
     if (!_retried && canUseWebRefresh()) {
       const ok = await refreshWebSession({ failedToken: usedToken });
       if (_credentialEpoch !== _expectedEpoch) {
@@ -356,8 +445,15 @@ export function sortBotsInPlace() {
   });
 }
 
-export async function fetchNodes() {
-  const data = await apiFetch('/nodes');
+const IDLE_POLL_HEADERS = { 'X-Idle-Poll': '1' };
+
+function withIdlePoll(options = {}, background = false) {
+  if (!background) return options;
+  return { ...options, headers: { ...(options.headers || {}), ...IDLE_POLL_HEADERS } };
+}
+
+export async function fetchNodes({ background = false } = {}) {
+  const data = await apiFetch('/nodes', withIdlePoll({}, background));
   store.nodes = data.nodes || [];
   return store.nodes;
 }
@@ -368,11 +464,11 @@ export async function fetchNodeDirs(nodeId, path = '') {
   return data.entries || [];
 }
 
-export async function fetchBots() {
+export async function fetchBots({ background = false } = {}) {
   const startEpoch = _credentialEpoch;
   store.loadingBots = true;
   try {
-    const data = await apiFetch('/bots', {}, false, startEpoch);
+    const data = await apiFetch('/bots', withIdlePoll({}, background), false, startEpoch);
     store.bots = data.bots || [];
     sortBotsInPlace();
     return store.bots;
@@ -511,14 +607,14 @@ export function upsertBotSession(botId, sessionObj) {
   store.sessionsByBot[botId] = list;
 }
 
-export async function fetchBotSessions(botId, { limit = 50, offset = 0, append = false } = {}) {
+export async function fetchBotSessions(botId, { limit = 50, offset = 0, append = false, background = false } = {}) {
   if (!botId) return { sessions: [], active_session_id: null, total: 0, has_more: false };
   const startEpoch = _credentialEpoch;
   store.loadingSessions = true;
   try {
     const data = await apiFetch(
       `/bots/${encodeURIComponent(botId)}/sessions?limit=${encodeURIComponent(limit)}&offset=${encodeURIComponent(offset)}`,
-      {},
+      withIdlePoll({}, background),
       false,
       startEpoch
     );
@@ -746,7 +842,7 @@ export function fetchSessionEventsOlder(botId, sessionId, { pageSize = 200 } = {
   return pending;
 }
 
-export function fetchSessionEventsIncremental(botId, sessionId) {
+export function fetchSessionEventsIncremental(botId, sessionId, { background = false } = {}) {
   if (!botId || !sessionId) return Promise.resolve([]);
   const cacheKey = getSessionKey(botId, sessionId);
   const cursor = store.sessionCursorByKey[cacheKey];
@@ -755,12 +851,12 @@ export function fetchSessionEventsIncremental(botId, sessionId) {
   }
   const syncKey = `${_credentialEpoch}:${botId}:${sessionId}:inc`;
   if (eventSyncs.has(syncKey)) return eventSyncs.get(syncKey);
-  const pending = syncSessionEventsIncrementally(botId, sessionId).finally(() => eventSyncs.delete(syncKey));
+  const pending = syncSessionEventsIncrementally(botId, sessionId, { background }).finally(() => eventSyncs.delete(syncKey));
   eventSyncs.set(syncKey, pending);
   return pending;
 }
 
-async function syncSessionEventsIncrementally(botId, sessionId) {
+async function syncSessionEventsIncrementally(botId, sessionId, { background = false } = {}) {
   const startEpoch = _credentialEpoch;
   const pageSize = 200;
   const maxPagesPerBatch = 10;
@@ -769,9 +865,13 @@ async function syncSessionEventsIncrementally(botId, sessionId) {
   for (let page = 0; page < maxPagesPerBatch; page++) {
     const cur = ensureSessionCursor(cacheKey);
     const afterSeq = cur.newestSeq || 0;
+    const reqOpts = withIdlePoll(
+      typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? { signal: AbortSignal.timeout(12000) } : {},
+      background
+    );
     const data = await apiFetch(
       `/bots/${encodeURIComponent(botId)}/events?session_id=${encodeURIComponent(sessionId)}&after_seq=${afterSeq}&limit=${pageSize}`,
-      typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? { signal: AbortSignal.timeout(12000) } : {},
+      reqOpts,
       false,
       startEpoch
     );
@@ -790,16 +890,16 @@ async function syncSessionEventsIncrementally(botId, sessionId) {
   if (hasMore && _credentialEpoch === startEpoch) {
     await new Promise((resolve) => setTimeout(resolve, 20));
     if (_credentialEpoch === startEpoch) {
-      await syncSessionEventsIncrementally(botId, sessionId);
+      await syncSessionEventsIncrementally(botId, sessionId, { background });
     }
   }
 }
 
-export function fetchEventsIncremental(botId) {
+export function fetchEventsIncremental(botId, { background = false } = {}) {
   if (!botId) return Promise.resolve([]);
   const sid = store.activeSessionByBot[botId];
   if (!sid) return Promise.resolve([]);
-  return fetchSessionEventsIncremental(botId, sid);
+  return fetchSessionEventsIncremental(botId, sid, { background });
 }
 
 export async function sendTurn(
@@ -864,9 +964,9 @@ export async function cancelTurn(botId, expectedTurnId = null) {
   return apiFetch(`/bots/${encodeURIComponent(botId)}/cancel`, options);
 }
 
-export async function fetchPendingApprovals(botId = null) {
+export async function fetchPendingApprovals(botId = null, { background = false } = {}) {
   const q = botId ? `?bot_id=${encodeURIComponent(botId)}` : '';
-  const data = await apiFetch(`/approvals${q}`);
+  const data = await apiFetch(`/approvals${q}`, withIdlePoll({}, background));
   store.pendingApprovals = data.approvals || [];
   return store.pendingApprovals;
 }
@@ -899,8 +999,8 @@ export async function fetchModels() {
   return store.models;
 }
 
-export async function fetchStats(days = 7) {
-  const data = await apiFetch(`/stats?days=${encodeURIComponent(days)}`);
+export async function fetchStats(days = 7, { background = false } = {}) {
+  const data = await apiFetch(`/stats?days=${encodeURIComponent(days)}`, withIdlePoll({}, background));
   store.stats = data.stats || null;
   if (store.stats && Array.isArray(store.stats.pending_approvals)) {
     store.pendingApprovals = store.stats.pending_approvals;
@@ -1091,6 +1191,7 @@ export function connectWs() {
     try { _ws.close(); } catch (_) {}
     _ws = null;
   }
+  let isCookieWs = false;
   if (!store.token) {
     if (canUseWebRefresh() && !_webAuthRefreshPending && _wsWebRefreshAttempts < MAX_WS_WEB_REFRESH_ATTEMPTS) {
       _wsWebRefreshAttempts += 1;
@@ -1108,8 +1209,26 @@ export function connectWs() {
       });
       return;
     }
-    store.wsState = 'auth_required';
-    return;
+    if (isPasskeySessionActive()) {
+      isCookieWs = true;
+    } else if (canProbePasskey() && !_passkeySession.checked && !_passkeyProbePending) {
+      _passkeyProbePending = true;
+      const wsEpoch = _credentialEpoch;
+      store.wsState = 'connecting';
+      ensurePasskeySession().then((ok) => {
+        if (_credentialEpoch !== wsEpoch) return;
+        _passkeyProbePending = false;
+        if (ok) {
+          connectWs();
+        } else {
+          store.wsState = 'auth_required';
+        }
+      });
+      return;
+    } else {
+      store.wsState = 'auth_required';
+      return;
+    }
   }
 
   if (canUseWebRefresh() && isSessionNearExpiry() && !_webAuthRefreshPending && _wsWebRefreshAttempts < MAX_WS_WEB_REFRESH_ATTEMPTS) {
@@ -1130,13 +1249,19 @@ export function connectWs() {
   }
 
   store.wsState = 'connecting';
-  const ws = new WebSocket(getWsUrl());
+  // Explicitly declare token mode on upgrade query so REST (Bearer) and WS never bind different identities.
+  const ws = new WebSocket(isCookieWs ? getWsUrl() : `${getWsUrl()}?auth=token`);
   const sockEpoch = _credentialEpoch;
   let sentToken = '';
+  let receivedAuthOk = false;
   _ws = ws;
 
   ws.onopen = () => {
     if (_ws !== ws || _credentialEpoch !== sockEpoch) return;
+    if (isCookieWs) {
+      // Cookie handshake is authenticated by server upgrade; wait for server auth.ok.
+      return;
+    }
     sentToken = store.token;
     ws.send(JSON.stringify({ type: 'auth', token: sentToken }));
   };
@@ -1147,6 +1272,7 @@ export function connectWs() {
     try { msg = JSON.parse(evt.data); } catch (_) { return; }
 
     if (msg.type === 'auth.ok') {
+      receivedAuthOk = true;
       _nativeAuthRefreshPending = false;
       _nativeRefreshTimedOutEpoch = -1;
       _rejectedNativeTokens.clear();
@@ -1163,14 +1289,14 @@ export function connectWs() {
         subscribeBotOnWs(activeId)
           .then(() => {
             if (_credentialEpoch === sockEpoch && store.activeBotId === activeId) {
-              return fetchEventsIncremental(activeId);
+              return fetchEventsIncremental(activeId, { background: true });
             }
           })
           .catch(() => {});
       }
-      fetchNodes().catch(() => {});
-      fetchBots().catch(() => {});
-      fetchPendingApprovals().catch(() => {});
+      fetchNodes({ background: true }).catch(() => {});
+      fetchBots({ background: true }).catch(() => {});
+      fetchPendingApprovals(null, { background: true }).catch(() => {});
       return;
     }
 
@@ -1185,6 +1311,13 @@ export function connectWs() {
     }
 
     if (msg.type === 'auth.error') {
+      if (isCookieWs) {
+        _passkeySession = { active: false, csrf: '', checked: true };
+        store.wsState = 'auth_required';
+        showToast('会话已过期，请重新登录');
+        ws.close();
+        return;
+      }
       const canAskNative =
         typeof window !== 'undefined' &&
         window.AndroidPcCliVoiceChannel &&
@@ -1266,7 +1399,7 @@ export function connectWs() {
       }
       sortBotsInPlace();
       if (msg.bot.status === 'waiting_approval') {
-        fetchPendingApprovals().catch(() => {});
+        fetchPendingApprovals(null, { background: true }).catch(() => {});
       }
       return;
     }
@@ -1280,8 +1413,8 @@ export function connectWs() {
     }
 
     if (msg.type === 'approval.created' && msg.approval) {
-      fetchPendingApprovals().catch(() => {});
-      fetchStats().catch(() => {});
+      fetchPendingApprovals(null, { background: true }).catch(() => {});
+      fetchStats(7, { background: true }).catch(() => {});
       return;
     }
 
@@ -1292,18 +1425,39 @@ export function connectWs() {
       mergeEvents(evBotId, [ev], { advanceHistoryCursor: false });
       if (ev.session_id && evBotId && (ev.event_type === 'user_message' || ev.event_type === 'turn_status')) {
         if (store.activeBotId === evBotId) {
-          fetchBotSessions(evBotId).catch(() => {});
+          fetchBotSessions(evBotId, { background: true }).catch(() => {});
         }
       }
       if (ev.event_type === 'approval_request') {
-        fetchPendingApprovals().catch(() => {});
+        fetchPendingApprovals(null, { background: true }).catch(() => {});
       }
     }
   };
 
-  ws.onclose = () => {
+  ws.onclose = (evt) => {
     if (_ws !== ws) return;
     _ws = null;
+    if (isCookieWs && evt && evt.code === 4001) {
+      _passkeySession = { active: false, csrf: '', checked: true };
+      store.wsState = 'auth_required';
+      showToast('会话已过期，请重新登录');
+      return;
+    }
+    if (isCookieWs && !receivedAuthOk && _credentialEpoch === sockEpoch) {
+      store.wsState = 'disconnected';
+      ensurePasskeySession({ force: true }).then((ok) => {
+        if (_credentialEpoch !== sockEpoch || _ws) return;
+        if (!ok) {
+          store.wsState = 'auth_required';
+          return;
+        }
+        _reconnectTimer = setTimeout(() => {
+          _reconnectDelay = Math.min(_reconnectDelay * 2, 15000);
+          connectWs();
+        }, _reconnectDelay);
+      });
+      return;
+    }
     if (store.wsState === 'auth_required' || _nativeAuthRefreshPending || _webAuthRefreshPending) return;
     store.wsState = 'disconnected';
     _reconnectTimer = setTimeout(() => {
@@ -1393,13 +1547,13 @@ if (typeof window !== 'undefined') {
 // 手机锁屏/切后台恢复后自动增量补齐进度
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
-    if (store.wsState !== 'connected' && (store.token || canUseWebRefresh())) {
+    if (store.wsState !== 'connected' && (store.token || canUseWebRefresh() || isPasskeySessionActive())) {
       connectWs();
     } else {
-      fetchBots().catch(() => {});
-      fetchPendingApprovals().catch(() => {});
+      fetchBots({ background: true }).catch(() => {});
+      fetchPendingApprovals(null, { background: true }).catch(() => {});
       if (store.activeBotId) {
-        fetchEventsIncremental(store.activeBotId).catch(() => {});
+        fetchEventsIncremental(store.activeBotId, { background: true }).catch(() => {});
       }
     }
   }
@@ -1409,13 +1563,13 @@ document.addEventListener('visibilitychange', () => {
 // REST is also the recovery path when the WebSocket is unavailable or a
 // foreground client missed events while its socket was suspended.
 window.addEventListener('online', () => {
-  if (store.activeBotId && store.wsState !== 'auth_required' && (store.token || canUseWebRefresh())) {
-    fetchEventsIncremental(store.activeBotId).catch(() => {});
+  if (store.activeBotId && store.wsState !== 'auth_required' && (store.token || canUseWebRefresh() || isPasskeySessionActive())) {
+    fetchEventsIncremental(store.activeBotId, { background: true }).catch(() => {});
   }
 });
 setInterval(() => {
   if (document.visibilityState === 'visible' && store.activeBotId &&
-      store.wsState !== 'auth_required' && (store.token || canUseWebRefresh())) {
-    fetchEventsIncremental(store.activeBotId).catch(() => {});
+      store.wsState !== 'auth_required' && (store.token || canUseWebRefresh() || isPasskeySessionActive())) {
+    fetchEventsIncremental(store.activeBotId, { background: true }).catch(() => {});
   }
 }, 20000);

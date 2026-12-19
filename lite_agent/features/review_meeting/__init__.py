@@ -76,7 +76,8 @@ def register(context: Any) -> None:
     )
 
     # 3. 注册路由
-    from lite_agent.features.review_meeting import http_adapter
+    from lite_agent.features.review_meeting import http_adapter, mail_oidc
+    mail_oidc.register(context)
 
     def _handle_meeting_route(http_handler: Any, parsed_url: Any):
         method = http_handler.command

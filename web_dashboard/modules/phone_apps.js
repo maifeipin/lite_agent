@@ -756,7 +756,9 @@ window.PhoneAppUI = {
                 return;
             }
             try {
-                const r = await fetch(`/agent/api/v1/phone-app/batches/${batchId}`);
+                const r = await fetch(`/agent/api/v1/phone-app/batches/${batchId}`, {
+                    headers: { 'X-Idle-Poll': '1' },
+                });
                 if (r.ok) {
                     const d = await r.json();
                     if (d.batch?.status in { succeeded: 1, failed: 1, partial_failed: 1, cancelled: 1 }) {

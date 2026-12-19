@@ -16,8 +16,10 @@ import json
 import logging
 import struct
 import threading
+import time
 import uuid
-from typing import Any, Callable, Dict, Optional, Tuple
+from http.cookies import SimpleCookie
+from typing import Any, Callable, Dict, Iterable, Optional, Set, Tuple
 
 from lite_agent.features.pc_cli.hub import PcCliHub
 
@@ -211,11 +213,37 @@ def _parse_http_request(raw_header: bytes) -> Tuple[str, str, Dict[str, str]]:
     return method, path, headers
 
 
+def _extract_query_param(raw_header: bytes, name: str) -> str:
+    from urllib.parse import parse_qs
+
+    lines = raw_header.decode("iso-8859-1", errors="replace").split("\r\n")
+    if not lines or not lines[0]:
+        return ""
+    parts = lines[0].split(" ")
+    if len(parts) < 2 or "?" not in parts[1]:
+        return ""
+    qs = parse_qs(parts[1].split("?", 1)[1], max_num_fields=16)
+    vals = qs.get(name) or []
+    return str(vals[0]) if vals else ""
+
+
 def _extract_bearer(headers: Dict[str, str]) -> str:
     auth = headers.get("authorization", "")
     if auth.lower().startswith("bearer "):
         return auth[7:].strip()
     return ""
+
+
+def _extract_cookie(headers: Dict[str, str], name: str = "__Host-mail-session") -> str:
+    raw = headers.get("cookie", "")
+    if not raw:
+        return ""
+    jar = SimpleCookie()
+    try:
+        jar.load(raw)
+    except Exception:
+        return ""
+    return jar[name].value if name in jar else ""
 
 
 class PcCliWsServer:
@@ -230,6 +258,10 @@ class PcCliWsServer:
         daemon_token: str = "",
         client_token: str = "",
         client_token_verifier: Optional[Callable[[str], bool]] = None,
+        session_info_resolver: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+        allowed_origins: Optional[Iterable[str]] = None,
+        recheck_interval: float = 15.0,
+        outage_grace_sec: float = 60.0,
     ):
         self.hub = hub
         self.host = host
@@ -237,7 +269,16 @@ class PcCliWsServer:
         self.daemon_token = daemon_token
         self.client_token = client_token
         self.client_token_verifier = client_token_verifier
+        self.session_info_resolver = session_info_resolver
+        self.allowed_origins: Set[str] = {
+            str(o).strip().rstrip("/") for o in (allowed_origins or ("https://mail.maifeipin.com",)) if str(o).strip()
+        }
+        self.recheck_interval = max(1.0, float(recheck_interval))
+        self.outage_grace_sec = max(5.0, float(outage_grace_sec))
         self.bound_port: int = port
+
+        self._clients_lock = threading.Lock()
+        self._active_clients: Dict[str, Dict[str, Any]] = {}
 
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._server: Optional[asyncio.base_events.Server] = None
@@ -341,6 +382,8 @@ class PcCliWsServer:
         if norm_path.startswith("/agent/"):
             norm_path = norm_path[6:]
 
+        explicit_token_mode = _extract_query_param(raw_hdr, "auth") == "token"
+
         if norm_path == "/ws/pc-cli/daemon":
             if not self.daemon_token:
                 await self._reject_http(writer, 503, "Daemon Token Not Configured")
@@ -351,9 +394,15 @@ class PcCliWsServer:
                 return
             role = "daemon"
         elif norm_path == "/ws/pc-cli/client":
-            if not self.client_token and self.client_token_verifier is None:
+            if not self.client_token and self.client_token_verifier is None and self.session_info_resolver is None:
                 await self._reject_http(writer, 503, "Client Token Not Configured")
                 return
+            cookie_tok = "" if explicit_token_mode else _extract_cookie(headers)
+            if cookie_tok:
+                origin = headers.get("origin", "").strip().rstrip("/")
+                if not origin or origin not in self.allowed_origins:
+                    await self._reject_http(writer, 403, "Forbidden Origin")
+                    return
             role = "client"
         else:
             await self._reject_http(writer, 404, "Not Found")
@@ -375,20 +424,79 @@ class PcCliWsServer:
         if role == "daemon":
             await self._serve_daemon(conn)
         else:
-            pre_authed = self._verify_client_token(_extract_bearer(headers))
-            await self._serve_client(conn, pre_authed=pre_authed)
+            bearer_tok = _extract_bearer(headers)
+            cookie_tok = "" if explicit_token_mode else _extract_cookie(headers)
+            pre_auth_token = bearer_tok or cookie_tok
+            pre_session = self._resolve_client_auth(pre_auth_token) if pre_auth_token else None
+            await self._serve_client(
+                conn,
+                pre_authed=(pre_session is not None),
+                auth_token=pre_auth_token if pre_session is not None else "",
+                session_meta=pre_session,
+                cookie_authed=bool(not bearer_tok and cookie_tok and pre_session is not None),
+            )
 
-    def _verify_client_token(self, token: str) -> bool:
+    def _resolve_client_auth(self, token: str) -> Optional[Dict[str, Any]]:
         if not token:
-            return False
+            return None
         if self.client_token and hmac.compare_digest(token, self.client_token):
-            return True
+            return {"static": True}
+        if self.session_info_resolver is not None:
+            try:
+                info = self.session_info_resolver(token)
+                if isinstance(info, dict):
+                    return info
+            except Exception:
+                return None
         if self.client_token_verifier is not None:
             try:
-                return bool(self.client_token_verifier(token))
+                if bool(self.client_token_verifier(token)):
+                    return {"static": False}
             except Exception:
-                return False
-        return False
+                return None
+        return None
+
+    def _verify_client_token(self, token: str) -> bool:
+        return self._resolve_client_auth(token) is not None
+
+    def kick_sessions(
+        self,
+        *,
+        session_ids: Optional[Iterable[str]] = None,
+        idp_sids: Optional[Iterable[str]] = None,
+        usernames: Optional[Iterable[str]] = None,
+        auth_method: Optional[str] = None,
+        code: int = 4001,
+        reason: str = "session_revoked",
+    ) -> int:
+        """立即断开匹配的浏览器客户端 WebSocket（不影响 /ws/pc-cli/daemon 与静态机器连接）。"""
+        sid_set = {str(s) for s in (session_ids or ()) if s}
+        idp_set = {str(s) for s in (idp_sids or ()) if s}
+        user_set = {str(u) for u in (usernames or ()) if u}
+        if not (sid_set or idp_set or user_set):
+            return 0
+        to_close: list[_WsConnection] = []
+        with self._clients_lock:
+            for meta in self._active_clients.values():
+                if meta.get("static"):
+                    continue
+                if auth_method and meta.get("auth_method") != auth_method:
+                    continue
+                matched = (
+                    (sid_set and meta.get("session_id") in sid_set)
+                    or (idp_set and meta.get("idp_sid") in idp_set)
+                    or (user_set and meta.get("username") in user_set)
+                )
+                if matched:
+                    to_close.append(meta["conn"])
+        loop = self._loop
+        if loop and not loop.is_closed():
+            for conn in to_close:
+                try:
+                    asyncio.run_coroutine_threadsafe(conn.close(code, reason), loop)
+                except Exception:
+                    pass
+        return len(to_close)
 
     async def _serve_daemon(self, conn: _WsConnection) -> None:
         conn_id = f"dconn_{uuid.uuid4().hex[:10]}"
@@ -457,21 +565,71 @@ class PcCliWsServer:
                 self.hub.handle_daemon_disconnect(node_id, conn_id)
             await conn.close()
 
-    async def _serve_client(self, conn: _WsConnection, pre_authed: bool) -> None:
+    async def _serve_client(
+        self,
+        conn: _WsConnection,
+        pre_authed: bool,
+        auth_token: str = "",
+        session_meta: Optional[Dict[str, Any]] = None,
+        cookie_authed: bool = False,
+    ) -> None:
         client_id = f"cli_{uuid.uuid4().hex[:10]}"
         authed = pre_authed
+        meta = session_meta or {}
+        token_in_use = auth_token
+        recheck_task: Optional[asyncio.Task[Any]] = None
+
+        async def _recheck_loop() -> None:
+            first_failure: Optional[float] = None
+            while not conn._closed:
+                await asyncio.sleep(self.recheck_interval)
+                if conn._closed:
+                    return
+                if self.session_info_resolver is None:
+                    return
+                try:
+                    still_valid = self.session_info_resolver(token_in_use)
+                except Exception:
+                    if first_failure is None:
+                        first_failure = time.monotonic()
+                    if time.monotonic() - first_failure >= self.outage_grace_sec:
+                        await conn.close(4001, "session_check_timeout")
+                        return
+                    continue
+                if still_valid is None:
+                    await conn.close(4001, "session_revoked")
+                    return
+                first_failure = None
+
         try:
             if not authed:
                 raw = await asyncio.wait_for(conn.recv_text(), timeout=10.0)
                 if raw is None:
                     return
                 msg = json.loads(raw)
-                token = str(msg.get("token") or "")
-                if msg.get("type") != "auth" or not self._verify_client_token(token):
+                token_in_use = str(msg.get("token") or "")
+                resolved = self._resolve_client_auth(token_in_use) if msg.get("type") == "auth" else None
+                if resolved is None:
                     await conn.send_json({"type": "auth.error", "error": "Unauthorized"})
                     return
+                meta = resolved
                 authed = True
                 await conn.send_json({"type": "auth.ok"})
+
+            if cookie_authed:
+                await conn.send_json({"type": "auth.ok"})
+
+            with self._clients_lock:
+                self._active_clients[client_id] = {
+                    "conn": conn,
+                    "static": bool(meta.get("static")),
+                    "session_id": meta.get("session_id"),
+                    "idp_sid": meta.get("idp_sid"),
+                    "username": meta.get("username"),
+                    "auth_method": meta.get("auth_method"),
+                }
+            if not meta.get("static") and self.session_info_resolver is not None and token_in_use:
+                recheck_task = asyncio.create_task(_recheck_loop())
 
             self.hub.register_client(client_id, conn.send_json_threadsafe, bot_id=None)
             while True:
@@ -482,7 +640,15 @@ class PcCliWsServer:
                     msg = json.loads(raw)
                 except Exception:
                     continue
-                if msg.get("type") == "subscribe":
+                if msg.get("type") == "auth":
+                    # Prevent silent identity mismatch if a token client hit a cookie-authenticated socket.
+                    supplied_tok = str(msg.get("token") or "")
+                    if cookie_authed and (not supplied_tok or not hmac.compare_digest(supplied_tok, token_in_use)):
+                        await conn.send_json({"type": "auth.error", "error": "Credential mismatch"})
+                        await conn.close(4001, "credential_mismatch")
+                        break
+                    await conn.send_json({"type": "auth.ok"})
+                elif msg.get("type") == "subscribe":
                     bot_id = msg.get("bot_id")
                     self.hub.update_client_subscription(client_id, str(bot_id) if bot_id else None)
                     await conn.send_json({"type": "subscribe.ok", "bot_id": bot_id})
@@ -491,6 +657,14 @@ class PcCliWsServer:
         except asyncio.TimeoutError:
             pass
         finally:
+            if recheck_task is not None:
+                recheck_task.cancel()
+                try:
+                    await recheck_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+            with self._clients_lock:
+                self._active_clients.pop(client_id, None)
             if authed:
                 self.hub.unregister_client(client_id)
             await conn.close()

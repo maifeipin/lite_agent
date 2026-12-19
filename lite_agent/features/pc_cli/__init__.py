@@ -80,6 +80,7 @@ def register(context: Any) -> None:
 
     if pc_cfg.get("start_ws_server", True):
         session_verifier = None
+        session_resolver = None
         try:
             from lite_agent.services.user_session import UserSessionService
 
@@ -93,11 +94,17 @@ def register(context: Any) -> None:
                     except Exception:
                         pass
             if session_service.is_available():
-                session_verifier = lambda tok: bool(
-                    session_service.verify_access_token(tok, required_scope="user:general")[0]
-                )
+                session_resolver = lambda tok: session_service.verify_access_token(
+                    tok, required_scope="user:general", touch=False
+                )[0]
+                session_verifier = lambda tok: bool(session_resolver(tok))
         except Exception as e:
             logger.warning(f"PC CLI WebSocket 会话鉴权初始化失败，将回退静态 Token 鉴权: {e}")
+
+        allowed_origins = {str(cfg.get("review_dashboard_origin") or "https://mail.maifeipin.com").strip()}
+        extra_origins = cfg.get("cors_origins") or []
+        if isinstance(extra_origins, list):
+            allowed_origins.update(str(o).strip() for o in extra_origins if str(o).strip())
 
         ws_server = PcCliWsServer(
             hub=hub,
@@ -106,6 +113,8 @@ def register(context: Any) -> None:
             daemon_token=daemon_token,
             client_token=client_token,
             client_token_verifier=session_verifier,
+            session_info_resolver=session_resolver,
+            allowed_origins=allowed_origins,
         )
         ws_server.start()
         if agent is not None:

@@ -792,7 +792,8 @@ registerTabModule({
                 await new Promise(resolve => setTimeout(resolve, 5000));
                 try {
                     const item = await fetch(`/agent/api/v1/task-specs/${id}`, {
-                        cache: 'no-store'
+                        cache: 'no-store',
+                        headers: { 'X-Idle-Poll': '1' },
                     }).then(r => r.json());
                     if (item.last_run_status && item.last_run_status !== 'running') {
                         try { await performSearch(false); } catch {}
@@ -835,7 +836,8 @@ registerTabModule({
                     if (stopPolling) break;
                     try {
                         const item = await fetch(`/agent/api/v1/task-specs/${id}`, {
-                            cache: 'no-store'
+                            cache: 'no-store',
+                            headers: { 'X-Idle-Poll': '1' },
                         }).then(r => r.json());
                         const revision = Number(item.spec?.contract?.revision || 0);
                         const generated = item.spec?.contract?.generated_digest;

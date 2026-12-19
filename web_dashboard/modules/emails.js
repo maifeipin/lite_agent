@@ -9,7 +9,7 @@ registerTabModule({
 
     async fetchCount() {
         try {
-            const r = await fetch('/agent/meili/indexes/emails/stats');
+            const r = await fetch('/agent/api/v1/search/emails/stats');
             const d = await r.json();
             return d.numberOfDocuments || 0;
         } catch { return 0; }
@@ -27,7 +27,7 @@ registerTabModule({
         };
         if (!payload.filter) delete payload.filter;
         if (!payload.facets) delete payload.facets;
-        const r = await fetch('/agent/meili/indexes/emails/search', {
+        const r = await fetch('/agent/api/v1/search/emails/search', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload),
         });

@@ -1,0 +1,945 @@
+"""No live credentials, network endpoints or user data are used."""
+import base64
+import hashlib
+import io
+import json
+import os
+import sqlite3
+import tempfile
+import time
+import unittest
+from http.client import HTTPResponse
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit, urlencode
+
+import jwt
+from cryptography.hazmat.primitives.asymmetric import ec
+from lite_agent.channels.api import ApiHandler
+from lite_agent.features.review_meeting import mail_oidc as oidc
+from lite_agent.services.routes import RouteRegistry
+
+
+class Socket:
+    def __init__(self, data):
+        self.data = data
+        self.out = bytearray()
+
+    def settimeout(self, _value):
+        pass
+
+    def makefile(self, *_args):
+        return io.BytesIO(self.data)
+
+    def sendall(self, data):
+        self.out.extend(data)
+
+
+class MailPilotTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / 'messages.db'
+        db = sqlite3.connect(path)
+        db.execute("CREATE TABLE email_summaries(id,account_name,sender,subject,email_date,summary)")
+        db.executemany("INSERT INTO email_summaries VALUES(1,?,'sender',?,123,'body')",
+                       [('one', 'visible'), ('two', 'private')])
+        db.commit()
+        db.close()
+        env = patch.dict(os.environ, MAIL_PASSKEY_PILOT='1', MAIL_OIDC_OWNER_SUB='owner',
+                         MAIL_OIDC_CLIENT_ID='pilot', MAIL_OIDC_CLIENT_SECRET='fixture',
+                         MAIL_OIDC_ACCOUNT='one', MAIL_STATEMENT_DB_PATH=str(path),
+                         MAIL_OIDC_SESSION_DB=str(Path(tmp.name) / 'user_sessions.db'))
+        env.start()
+        self.addCleanup(env.stop)
+        self.routes = RouteRegistry()
+        self.ctx = SimpleNamespace(register_route=self.routes.register)
+        self.server = SimpleNamespace(api_server=SimpleNamespace(route_registry=self.routes, config={}))
+        self.key = ec.generate_private_key(ec.SECP256R1())
+        self.overrides = {}
+        self.now = 0
+        self.wall = int(time.time())
+        clock = patch.object(
+            oidc,
+            "time",
+            SimpleNamespace(time=lambda: self.wall, monotonic=lambda: self.now),
+        )
+        clock.start()
+        self.addCleanup(clock.stop)
+        us_clock = patch("lite_agent.services.user_session.time.time", side_effect=lambda: self.wall)
+        us_clock.start()
+        self.addCleanup(us_clock.stop)
+        provider = patch.object(oidc.Pilot, 'request', self.provider)
+        provider.start()
+        self.addCleanup(provider.stop)
+        oidc.register(self.ctx)
+
+    def sign(self, **claims):
+        now = int(self.wall)
+        body = dict(iss=oidc.ISSUER, iat=now, exp=now+120, aud=['pilot'], sid='abc', sub='owner')
+        body.update(claims)
+        return jwt.encode(body, self.key, algorithm='ES256', headers={'kid': 'test'})
+
+    def provider(self, url, data=None):
+        if url.endswith('/openid-configuration'):
+            return dict(issuer=oidc.ISSUER, authorization_endpoint=oidc.ISSUER+'/authorize',
+                        token_endpoint=oidc.ISSUER+'/token', jwks_uri=oidc.ISSUER+'/keys',
+                        end_session_endpoint=oidc.ISSUER+'/logout')
+        if url.endswith('/keys'):
+            key = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(self.key.public_key()))
+            return {'keys': [dict(key, kid='test', alg='ES256')]}
+        self.assertEqual(url, oidc.ISSUER+'/token')
+        self.assertEqual(data['redirect_uri'], oidc.CALLBACK)
+        digest = hashlib.sha256(data['code_verifier'].encode()).digest()
+        self.assertEqual(base64.urlsafe_b64encode(digest).decode().rstrip('='), self.params['code_challenge'][0])
+        claims = dict(nonce=self.params['nonce'][0], auth_time=int(self.wall), amr=['phr'])
+        claims.update(self.overrides)
+        return {'id_token': self.sign(**claims)}
+
+    def call(self, path, cookie='', method='GET', origin=oidc.ORIGIN, csrf='', form=None):
+        target = path if path.startswith('/') else '/agent'+oidc.ROOT+'/'+path
+        body = urlencode(form or {})
+        raw = (f'{method} {target} HTTP/1.0\r\nHost: mail.maifeipin.com\r\n'
+               f'X-Forwarded-Proto: https\r\nCookie: {cookie}\r\nOrigin: {origin}\r\n'
+               f'X-Mail-CSRF: {csrf}\r\nX-Mail-View: 1\r\n'
+               f'Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {len(body)}\r\n\r\n{body}')
+        sock = Socket(raw.encode())
+        ApiHandler(sock, ('127.0.0.1', 1), self.server)
+        response = HTTPResponse(Socket(bytes(sock.out)))
+        response.begin()
+        return response
+
+    def start(self):
+        r = self.call('start', method='POST')
+        self.assertEqual(r.status, 303)
+        self.params = parse_qs(urlsplit(r.getheader('Location')).query)
+        for k, v in [('prompt', 'login'), ('max_age', '0'), ('code_challenge_method', 'S256')]:
+            self.assertEqual(self.params[k], [v])
+        return 'callback?code=test&state='+self.params['state'][0], r.getheader('Set-Cookie').split(';')[0]
+
+    def login(self):
+        path, flow = self.start()
+        r = self.call(path, flow)
+        self.assertEqual(r.getheader('Location'), '/passkey.html')
+        self.assertEqual(self.call(path, flow).getheader('Location'), '/login.html?passkey=failed')
+        c = r.headers.get_all('Set-Cookie')[-1]
+        for part in ('__Host-mail-session=', 'Secure', 'HttpOnly', 'SameSite=Lax', 'Path=/'):
+            self.assertIn(part, c)
+        return c.split(';')[0]
+
+    def test_disabled_and_unmapped(self):
+        with patch.dict(os.environ, MAIL_PASSKEY_PILOT='0'):
+            oidc.register(self.ctx)  # duplicate registrations would raise
+        with patch.dict(os.environ, MAIL_OIDC_OWNER_SUB=''):
+            with self.assertRaises(ValueError):
+                oidc.register(self.ctx)
+
+    def test_login_read_and_logout(self):
+        self.assertEqual(self.call('start', method='POST', origin='https://elsewhere.invalid').status, 403)
+        self.assertEqual(self.call('inbox').status, 401)
+        sid = self.login()
+        response = self.call('inbox', sid)
+        self.assertEqual(response.getheader('Cache-Control'), 'no-store')
+        data = json.loads(response.read())
+        self.assertEqual([m['subject'] for m in data['emails']], ['visible'])
+        self.assertEqual(self.call('logout', sid, 'POST').status, 403)
+        self.assertEqual(self.call('logout', sid, 'POST', csrf=data['csrf']).status, 200)
+        self.assertEqual(self.call('inbox', sid).status, 401)
+
+    def test_callback_binding_and_ttl(self):
+        path, flow = self.start()
+        self.assertEqual(self.call(path).getheader('Location'), '/login.html?passkey=failed')
+        self.now = 301
+        self.assertEqual(self.call(path, flow).getheader('Location'), '/login.html?passkey=failed')
+
+    def test_identity_constraints(self):
+        for bad in [dict(sub='stranger'), dict(aud=['other']), dict(iss='https://other.invalid'),
+                    dict(auth_time=1), dict(nonce='old'), dict(amr=['pwd']), dict(exp=1)]:
+            with self.subTest(bad=bad):
+                self.overrides = bad
+                r = self.call(*self.start())
+                self.assertEqual(r.getheader('Location'), '/login.html?passkey=failed')
+
+    def test_timeouts(self):
+        # Mint both sessions at real wall clock so PyJWT iat/exp stay valid
+        base_wall = self.wall
+        sid = self.login()
+        sid2 = self.login()
+        self.now = 899
+        self.wall = base_wall + 899
+        self.assertEqual(self.call('session', sid).status, 200)
+        self.now = 900
+        self.wall = base_wall + 900
+        self.assertEqual(self.call('inbox', sid).status, 401)
+        # Rewind clock to sid2 mint time and confirm 2h absolute cap even when actively used
+        self.now = 0
+        self.wall = base_wall
+        for _ in range(8):
+            self.now += 800
+            self.wall += 800
+            self.assertEqual(self.call('inbox', sid2).status, 200)
+        self.now += 800
+        self.wall += 800
+        self.assertEqual(self.call('inbox', sid2).status, 401)
+
+    def test_backchannel(self):
+        sid = self.login()
+        logout = self.sign(events={oidc.EVENT: {}}, jti='unique')
+        def post(token):
+            return self.call('/backchannel-logout', method='POST', form={'logout_token': token}).status
+        self.assertEqual(post(logout[:-12]+'XXXXXXXXXXXX'), 403)
+        self.assertEqual(self.call('session', sid).status, 200)
+        self.assertEqual(post(logout), 200)
+        self.assertEqual(post(logout), 403)
+        self.assertEqual(self.call('inbox', sid).status, 401)
+
+
+class FullDashboardUnifiedAuthTest(unittest.TestCase):
+    """End-to-end tests for unified Passkey cookie SSO across Dashboard modules."""
+
+    def setUp(self):
+        from lite_agent.services.user_session import UserSessionService
+        from lite_agent.features.pc_cli.hub import PcCliHub
+        from lite_agent.features.pc_cli.repository import PcCliRepository
+        from lite_agent.features.pc_cli.ws_server import PcCliWsServer
+        from lite_agent.features.review_meeting import http_adapter
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp_dir = Path(tmp.name)
+        self.session_db = self.tmp_dir / "user_sessions.db"
+        self.review_db = self.tmp_dir / "review_meetings.db"
+        self.user_sessions = UserSessionService(db_path=str(self.session_db))
+
+        self.wall = int(time.time())
+        self.now = 0
+        p1 = patch.object(oidc, "time", SimpleNamespace(time=lambda: self.wall, monotonic=lambda: self.now))
+        p2 = patch("lite_agent.services.user_session.time.time", side_effect=lambda: self.wall)
+        p3 = patch.dict(
+            os.environ,
+            MAIL_PASSKEY_PILOT="0",
+            MAIL_PASSKEY_FULL="1",
+            MAIL_OIDC_CLIENT_ID="mail-full",
+            MAIL_OIDC_CLIENT_SECRET="fixture-secret",
+            MAIL_OIDC_OWNER_SUB="owner-sub-1",
+            MAIL_OIDC_OWNER_USERNAME="owner_user",
+            EDGE_TOKEN="edge-machine-secret-123456",
+            REVIEW_MEETING_DB=str(self.review_db),
+        )
+        for p in (p1, p2, p3):
+            p.start()
+            self.addCleanup(p.stop)
+
+        self.hub = PcCliHub(PcCliRepository(db_path=str(self.tmp_dir / "pc_cli.db")))
+        self.ws_server = PcCliWsServer(
+            hub=self.hub,
+            host="127.0.0.1",
+            port=0,
+            daemon_token="daemon-secret-123456",
+            session_info_resolver=lambda tok: self.user_sessions.verify_access_token(
+                tok, required_scope="user:general", touch=False
+            )[0],
+            allowed_origins=("https://mail.maifeipin.com",),
+            recheck_interval=30.0,
+        )
+        self.ws_server.start()
+        self.addCleanup(self.ws_server.stop)
+
+        self.routes = RouteRegistry()
+        self.agent = SimpleNamespace(
+            user_session_service=self.user_sessions,
+            pc_cli_ws_server=self.ws_server,
+        )
+        self.ctx = SimpleNamespace(
+            register_route=self.routes.register,
+            config={"review_dashboard_origin": "https://mail.maifeipin.com", "owner_username": "owner_user"},
+            agent=self.agent,
+        )
+        self.api_server = SimpleNamespace(
+            route_registry=self.routes,
+            config=self.ctx.config,
+            auth_token="static-admin-secret-123456",
+            user_session_service=self.user_sessions,
+            pc_cli_ws_server=self.ws_server,
+            port=8887,
+        )
+        self.server = SimpleNamespace(api_server=self.api_server)
+
+        self.key = ec.generate_private_key(ec.SECP256R1())
+        self.overrides = {}
+        prov = patch.object(oidc.Pilot, "request", self.provider)
+        prov.start()
+        self.addCleanup(prov.stop)
+
+        self.routes.register(
+            "POST",
+            "/api/report",
+            lambda h, _p: h._send_json({"ok": True, "edge": bool(getattr(h, "is_edge", False))}),
+            auth_required=True,
+        )
+
+        # Real SQLite-backed statements/email_summaries for _handle_mail_recent & _handle_billing_summary
+        self.statement_db = self.tmp_dir / "statements.db"
+        sdb = sqlite3.connect(self.statement_db)
+        sdb.executescript(
+            """
+            CREATE TABLE email_summaries(
+                id INTEGER PRIMARY KEY,
+                account_name TEXT,
+                uid TEXT,
+                sender TEXT,
+                subject TEXT,
+                email_date INTEGER,
+                importance TEXT,
+                category TEXT,
+                summary TEXT,
+                processed INTEGER
+            );
+            INSERT INTO email_summaries VALUES(1, 'one', 'u1', 'boss@example.invalid', 'RealMail', 1700000000, 'high', 'work', 'sum', 1);
+            CREATE TABLE statements(
+                id INTEGER PRIMARY KEY,
+                bank_code TEXT,
+                card_number TEXT,
+                due_date TEXT,
+                total_due REAL,
+                currency TEXT,
+                is_paid INTEGER,
+                statement_date TEXT,
+                statement_month TEXT
+            );
+            INSERT INTO statements VALUES(1, 'CMB', '1234', '2026-12-30', 123.45, 'CNY', 0, '2026-12-10', '2026-12');
+            """
+        )
+        sdb.commit()
+        sdb.close()
+
+        # Real loopback mock Meilisearch to prove master_key stays strictly server-side
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        self.meili_requests = []
+        meili_log = self.meili_requests
+
+        class _MeiliHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt, *_args):
+                pass
+
+            def do_GET(self):
+                meili_log.append(("GET", self.path, self.headers.get("Authorization"), b""))
+                body = json.dumps({"numberOfDocuments": 42}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length else b""
+                meili_log.append(("POST", self.path, self.headers.get("Authorization"), raw))
+                body = json.dumps({"hits": [{"id": "rss-1", "title": "fixture"}], "estimatedTotalHits": 1}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.meili_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MeiliHandler)
+        meili_port = self.meili_srv.server_address[1]
+        self.meili_thread = threading.Thread(target=self.meili_srv.serve_forever, daemon=True)
+        self.meili_thread.start()
+        self.addCleanup(self.meili_srv.server_close)
+        self.addCleanup(self.meili_srv.shutdown)
+
+        self.extra_env = patch.dict(
+            os.environ,
+            MAIL_STATEMENT_DB_PATH=str(self.statement_db),
+            MEILI_URL=f"http://127.0.0.1:{meili_port}",
+            MEILI_MASTER_KEY="meili-master-fixture-key",
+        )
+        self.extra_env.start()
+        self.addCleanup(self.extra_env.stop)
+
+        # Real PcCliFavoritesService + routes
+        from lite_agent.features.pc_cli.favorites import PcCliFavoritesService
+        from lite_agent.features.pc_cli import routes as pc_cli_routes
+
+        self.archive_db = self.tmp_dir / "output_archive.db"
+        self.favorites = PcCliFavoritesService(
+            config={
+                "owner_username": "owner_user",
+                "output_delivery": {"sqlite": {"path": str(self.archive_db)}},
+                "meilisearch": {"url": "http://127.0.0.1:1"},
+            }
+        )
+        self.routes.register(
+            "GET",
+            "/api/v1/pc-cli/favorites",
+            lambda h, u: pc_cli_routes.handle_get_favorites(h, u, self.favorites),
+            auth_required=True,
+        )
+        self.routes.register(
+            "POST",
+            "/api/v1/pc-cli/favorites",
+            lambda h, u: pc_cli_routes.handle_post_favorites(h, u, self.hub, self.favorites),
+            auth_required=True,
+        )
+
+        # Real HedgeDocNotesService + kb_routes
+        from lite_agent.features.content_ops import kb_routes
+        from lite_agent.features.content_ops.hedgedoc_notes import HedgeDocNotesService
+
+        class _FakeSource:
+            def fetch_live_statuses(self, ids):
+                return {int(i): {"exists": True, "is_locked": False, "tags": []} for i in ids}
+
+        class _FakeNotesMeili:
+            def search(self, query="", limit=20, folder_path=None):
+                return True, [{"note_id": 7, "title": "FixtureNote", "folder_path": "inbox"}], ""
+
+        self.notes_svc = HedgeDocNotesService(
+            db_path=str(self.tmp_dir / "notes_archive.db"),
+            config={"owner_username": "owner_user"},
+            source=_FakeSource(),
+            meili=_FakeNotesMeili(),
+        )
+        self.routes.register(
+            "GET",
+            "/api/v1/kb/notes",
+            lambda h, u: kb_routes.handle_get_notes(h, u, self.notes_svc),
+            auth_required=True,
+        )
+
+        # Real review_meeting API mounted exactly as in production
+        def _meeting_dispatch(h, parsed):
+            req_path = parsed.path[6:] if parsed.path.startswith("/agent/") else parsed.path
+            http_adapter.handle_review_meeting_api(h, h.command.upper(), req_path, parsed.query)
+
+        self.routes.register("ALL", "/api/v1/review-meetings", _meeting_dispatch, is_prefix=True, auth_required=False)
+
+        self.http_adapter = http_adapter
+        oidc.register(self.ctx)
+
+    def sign(self, **claims):
+        now = int(self.wall)
+        body = dict(iss=oidc.ISSUER, iat=now, exp=now + 120, aud=["mail-full"], sid="sid-1", sub="owner-sub-1")
+        body.update(claims)
+        return jwt.encode(body, self.key, algorithm="ES256", headers={"kid": "test"})
+
+    def provider(self, url, data=None):
+        if url.endswith("/openid-configuration"):
+            return dict(
+                issuer=oidc.ISSUER,
+                authorization_endpoint=oidc.ISSUER + "/authorize",
+                token_endpoint=oidc.ISSUER + "/token",
+                jwks_uri=oidc.ISSUER + "/keys",
+                end_session_endpoint=oidc.ISSUER + "/logout",
+            )
+        if url.endswith("/keys"):
+            key = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(self.key.public_key()))
+            return {"keys": [dict(key, kid="test", alg="ES256")]}
+        claims = dict(nonce=self.params["nonce"][0], auth_time=int(self.wall), amr=["phr"])
+        claims.update(self.overrides)
+        return {"id_token": self.sign(**claims)}
+
+    def call(self, path, *, cookie="", bearer="", method="GET", origin=oidc.ORIGIN, csrf="", sec_fetch="", extra_headers=None, body_obj=None, form=None):
+        if form is not None:
+            body = urlencode(form)
+            ctype = "application/x-www-form-urlencoded"
+        elif body_obj is not None:
+            body = json.dumps(body_obj)
+            ctype = "application/json"
+        elif method == "POST":
+            body = "{}"
+            ctype = "application/json"
+        else:
+            body = ""
+            ctype = "application/json"
+        lines = [
+            f"{method} {path} HTTP/1.0",
+            "Host: mail.maifeipin.com",
+            "X-Forwarded-Proto: https",
+        ]
+        if cookie:
+            lines.append(f"Cookie: {cookie}")
+        if bearer:
+            lines.append(f"Authorization: Bearer {bearer}")
+        if origin is not None:
+            lines.append(f"Origin: {origin}")
+        if csrf:
+            lines.append(f"X-Mail-CSRF: {csrf}")
+        if sec_fetch:
+            lines.append(f"Sec-Fetch-Site: {sec_fetch}")
+        for k, v in (extra_headers or {}).items():
+            lines.append(f"{k}: {v}")
+        lines.append("X-Mail-View: 1")
+        lines.append(f"Content-Type: {ctype}")
+        lines.append(f"Content-Length: {len(body.encode('utf-8'))}")
+        raw = ("\r\n".join(lines) + "\r\n\r\n" + body).encode("utf-8")
+        sock = Socket(raw)
+        ApiHandler(sock, ("127.0.0.1", 1), self.server)
+        response = HTTPResponse(Socket(bytes(sock.out)))
+        response.begin()
+        return response
+
+    def start_flow(self):
+        r = self.call("/agent/api/v1/auth/passkey/start", method="POST")
+        self.assertEqual(r.status, 303)
+        self.params = parse_qs(urlsplit(r.getheader("Location")).query)
+        flow = r.getheader("Set-Cookie").split(";")[0]
+        return f"/agent/api/v1/auth/passkey/callback?code=c&state={self.params['state'][0]}", flow
+
+    def full_login(self, sid="sid-1"):
+        self.overrides = {"sid": sid}
+        cb, flow = self.start_flow()
+        r = self.call(cb, cookie=flow)
+        self.assertEqual(r.status, 303)
+        self.assertEqual(r.getheader("Location"), "/")
+        sess_cookie = r.headers.get_all("Set-Cookie")[-1].split(";")[0]
+        info = json.loads(self.call("/agent/api/v1/auth/passkey/session", cookie=sess_cookie).read())
+        self.assertEqual(info["mode"], "full")
+        self.assertEqual(info["username"], "owner_user")
+        return sess_cookie, info["csrf"]
+
+    def test_requires_explicit_owner_username(self):
+        with patch.dict(os.environ, MAIL_OIDC_OWNER_USERNAME=""):
+            empty_ctx = SimpleNamespace(register_route=RouteRegistry().register, config={}, agent=self.agent)
+            with self.assertRaises(ValueError):
+                oidc.register(empty_ctx)
+
+    def test_shared_identity_csrf_edge_and_review_admin(self):
+        sess_cookie, csrf = self.full_login()
+        tok = sess_cookie.split("=", 1)[1]
+
+        # 1. Real module handlers all succeed under the same Passkey cookie identity
+        mail_resp = self.call("/agent/api/v1/mail/recent", cookie=sess_cookie)
+        self.assertEqual(mail_resp.status, 200)
+        self.assertEqual(json.loads(mail_resp.read())["emails"][0]["subject"], "RealMail")
+
+        bill_resp = self.call("/agent/api/v1/billing/summary", cookie=sess_cookie)
+        self.assertEqual(bill_resp.status, 200)
+        bill_data = json.loads(bill_resp.read())
+        self.assertEqual(bill_data["unpaid_count"], 1)
+        self.assertAlmostEqual(bill_data["total_unpaid_cny"], 123.45)
+
+        notes_resp = self.call("/agent/api/v1/kb/notes?q=test", cookie=sess_cookie)
+        self.assertEqual(notes_resp.status, 200)
+        self.assertEqual(json.loads(notes_resp.read())["items"][0]["note_id"], 7)
+
+        # Real favorites POST (with CSRF) -> GET returns persisted SQLite row
+        self.assertEqual(self.call("/agent/api/v1/mail/recent", cookie=sess_cookie, sec_fetch="cross-site").status, 403)
+        self.assertEqual(self.call("/agent/api/v1/pc-cli/favorites", cookie=sess_cookie, method="POST").status, 403)
+        self.assertEqual(
+            self.call("/agent/api/v1/pc-cli/favorites", cookie=sess_cookie, method="POST", csrf="wrong").status, 403
+        )
+        self.assertEqual(
+            self.call(
+                "/agent/api/v1/pc-cli/favorites",
+                cookie=sess_cookie,
+                method="POST",
+                origin="https://evil.invalid",
+                csrf=csrf,
+            ).status,
+            403,
+        )
+        fav_post = self.call(
+            "/agent/api/v1/pc-cli/favorites",
+            cookie=sess_cookie,
+            method="POST",
+            csrf=csrf,
+            body_obj={"title": "RealFav", "content": "Saved via unified SSO"},
+        )
+        self.assertIn(fav_post.status, (200, 201))
+        fav_get = self.call("/agent/api/v1/pc-cli/favorites", cookie=sess_cookie)
+        self.assertEqual(fav_get.status, 200)
+        fav_titles = [it.get("title") for it in json.loads(fav_get.read()).get("favorites", [])]
+        self.assertIn("RealFav", fav_titles)
+
+        # Real review_meeting API list under cookie session
+        mtg_resp = self.call("/agent/api/v1/review-meetings", cookie=sess_cookie)
+        self.assertEqual(mtg_resp.status, 200)
+        self.assertIn("meetings", json.loads(mtg_resp.read()))
+
+        # Real Meilisearch proxy: allowlisted indexes only, master key stays server-side
+        self.meili_requests.clear()
+        s_stats = self.call("/agent/api/v1/search/emails/stats", cookie=sess_cookie)
+        self.assertEqual(s_stats.status, 200)
+        self.assertEqual(s_stats.getheader("Cache-Control"), "no-store")
+        self.assertEqual(json.loads(s_stats.read())["numberOfDocuments"], 42)
+        s_search = self.call(
+            "/agent/api/v1/search/rss/search",
+            cookie=sess_cookie,
+            method="POST",
+            csrf=csrf,
+            body_obj={"q": "fixture", "limit": 5},
+        )
+        self.assertEqual(s_search.status, 200)
+        self.assertEqual(json.loads(s_search.read())["hits"][0]["id"], "rss-1")
+        self.assertEqual(self.meili_requests[0][:3], ("GET", "/indexes/emails/stats", "Bearer meili-master-fixture-key"))
+        self.assertEqual(self.meili_requests[1][:3], ("POST", "/indexes/rss/search", "Bearer meili-master-fixture-key"))
+        self.assertEqual(self.call("/agent/api/v1/search/other/stats", cookie=sess_cookie).status, 404)
+        self.assertEqual(self.call("/agent/api/v1/search/emails/stats").status, 401)
+        self.assertEqual(self.call("/agent/api/v1/search/emails/stats", bearer="edge-machine-secret-123456").status, 403)
+
+        # 3. review_admin accepts BOTH unified Bearer token AND cookie+CSRF (P1 bugfix)
+        def _fake_handler(method="GET", headers=None):
+            return SimpleNamespace(server=self.server, command=method, headers=headers or {})
+
+        self.assertTrue(self.http_adapter.review_admin(_fake_handler(headers={"Authorization": f"Bearer {tok}"})))
+        self.assertTrue(
+            self.http_adapter.review_admin(_fake_handler(headers={"Cookie": sess_cookie}))
+        )
+        self.assertFalse(
+            self.http_adapter.review_admin(
+                _fake_handler(method="POST", headers={"Cookie": sess_cookie, "Origin": oidc.ORIGIN})
+            )
+        )
+        self.assertTrue(
+            self.http_adapter.review_admin(
+                _fake_handler(
+                    method="POST",
+                    headers={"Cookie": sess_cookie, "Origin": oidc.ORIGIN, "X-Mail-CSRF": csrf},
+                )
+            )
+        )
+
+        # 4. Machine credentials stay independent and strictly scoped
+        self.assertEqual(self.call("/api/report", bearer="edge-machine-secret-123456", method="POST").status, 200)
+        self.assertEqual(self.call("/agent/api/v1/mail/recent", bearer="edge-machine-secret-123456").status, 403)
+        self.assertEqual(self.call("/agent/api/v1/pc-cli/favorites", bearer="edge-machine-secret-123456").status, 403)
+        self.assertEqual(self.call("/agent/api/v1/mail/recent", bearer="static-admin-secret-123456").status, 200)
+
+    def test_pilot_scope_cannot_access_full_dashboard_or_ws(self):
+        import socket as std_socket
+
+        # Mint a pilot read-only session (scope=mail:pilot_read)
+        created = self.user_sessions.create_session(
+            "owner_user",
+            device_id="oidc:pilot-dev",
+            device_name="passkey-qr-browser",
+            remember_me=False,
+            scopes=["mail:pilot_read"],
+            access_ttl=oidc.LIFETIME,
+            idle_ttl=oidc.IDLE,
+            auth_method="oidc_passkey",
+            idp_sid="sid-pilot-only",
+            csrf_token="pilot-csrf-1",
+            now=int(self.wall),
+        )
+        pilot_cookie = f"__Host-mail-session={created['session_token']}"
+
+        for path in (
+            "/agent/api/v1/mail/recent",
+            "/agent/api/v1/billing/summary",
+            "/agent/api/v1/pc-cli/favorites",
+            "/agent/api/v1/kb/notes",
+            "/agent/api/v1/search/emails/stats",
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.call(path, cookie=pilot_cookie).status, 403)
+
+        # review_meeting admin endpoint also rejects pilot-only cookie
+        self.assertEqual(self.call("/agent/api/v1/review-meetings", cookie=pilot_cookie).status, 403)
+
+        # WS server does NOT grant auth.ok to pilot-only cookie
+        s = std_socket.create_connection(("127.0.0.1", self.ws_server.bound_port), timeout=2)
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        s.sendall(
+            (
+                "GET /ws/pc-cli/client HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{self.ws_server.bound_port}\r\n"
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n"
+                f"Cookie: {pilot_cookie}\r\nOrigin: {oidc.ORIGIN}\r\n\r\n"
+            ).encode("ascii")
+        )
+        head = s.recv(4096)
+        self.assertIn(b"101", head)
+        s.settimeout(0.25)
+        with self.assertRaises(std_socket.timeout):
+            s.recv(256)
+        s.close()
+
+    def test_idle_poll_does_not_extend_timeout_and_active_request_does(self):
+        base_wall = self.wall
+        poll_cookie, _ = self.full_login(sid="sid-poll")
+        active_cookie, _ = self.full_login(sid="sid-active")
+
+        self.wall = base_wall + 800
+        self.assertEqual(
+            self.call("/agent/api/v1/review-meetings", cookie=poll_cookie, extra_headers={"X-Idle-Poll": "1"}).status,
+            200,
+        )
+        self.assertEqual(
+            self.call("/agent/api/v1/mail/recent", cookie=poll_cookie, extra_headers={"X-Idle-Poll": "1"}).status,
+            200,
+        )
+        # Active non-poll request extends sid-active past the original 900s deadline
+        self.assertEqual(self.call("/agent/api/v1/mail/recent", cookie=active_cookie).status, 200)
+
+        self.wall = base_wall + 901
+        self.assertEqual(self.call("/agent/api/v1/mail/recent", cookie=poll_cookie).status, 401)
+        self.assertEqual(self.call("/agent/api/v1/mail/recent", cookie=active_cookie).status, 200)
+
+    def test_atomic_bcl_rollback_and_sid_race_guard(self):
+        # 1. Mid-transaction failure rolls back jti so retry succeeds
+        from contextlib import closing
+        cookie_r, _ = self.full_login(sid="sid-atomic")
+        with closing(sqlite3.connect(self.session_db)) as conn:
+            conn.execute(
+                """
+                CREATE TRIGGER fail_session_revoke BEFORE UPDATE ON user_sessions
+                BEGIN
+                    SELECT RAISE(ABORT, 'simulated failure');
+                END
+                """
+            )
+            conn.commit()
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.user_sessions.apply_backchannel_logout(
+                "jti-rollback-1", int(self.wall) + 120, idp_sid="sid-atomic", now=int(self.wall)
+            )
+        with closing(sqlite3.connect(self.session_db)) as conn:
+            conn.execute("DROP TRIGGER fail_session_revoke")
+            conn.commit()
+        accepted, revoked = self.user_sessions.apply_backchannel_logout(
+            "jti-rollback-1", int(self.wall) + 120, idp_sid="sid-atomic", now=int(self.wall)
+        )
+        self.assertTrue(accepted)
+        self.assertEqual(len(revoked), 1)
+        self.assertEqual(self.call("/agent/api/v1/mail/recent", cookie=cookie_r).status, 401)
+        # Replay now rejected
+        self.assertEqual(
+            self.user_sessions.apply_backchannel_logout(
+                "jti-rollback-1", int(self.wall) + 120, idp_sid="sid-atomic", now=int(self.wall)
+            ),
+            (False, []),
+        )
+
+        # 2. In-flight login callback arriving AFTER sid-specific BCL is blocked by oidc_revoked_sids
+        self.overrides = {"sid": "sid-race"}
+        cb_race, flow_race = self.start_flow()
+        logout_race = self.sign(events={oidc.EVENT: {}}, sid="sid-race", jti="jti-race-1")
+        self.assertEqual(
+            self.call("/backchannel-logout", method="POST", form={"logout_token": logout_race}).status, 200
+        )
+        self.overrides = {"sid": "sid-race"}
+        self.assertEqual(self.call(cb_race, cookie=flow_race).getheader("Location"), "/login.html?passkey=failed")
+
+    def test_sid_logout_preserves_inflight_and_persists_jti_replay(self):
+        from lite_agent.services.user_session import UserSessionService
+
+        cookie_a, _ = self.full_login(sid="sid-a")
+        cookie_b, _ = self.full_login(sid="sid-b")
+        cb_inflight, flow_inflight = self.start_flow()
+
+        # sid-specific backchannel logout revokes ONLY sid-a; inflight login succeeds
+        logout_a = self.sign(events={oidc.EVENT: {}}, sid="sid-a", jti="jti-persisted-1")
+        self.assertEqual(
+            self.call("/backchannel-logout", method="POST", form={"logout_token": logout_a}).status, 200
+        )
+        self.assertEqual(self.call("/agent/api/v1/mail/recent", cookie=cookie_a).status, 401)
+        self.assertEqual(self.call("/agent/api/v1/mail/recent", cookie=cookie_b).status, 200)
+        self.assertEqual(self.call(cb_inflight, cookie=flow_inflight).getheader("Location"), "/")
+
+        # Simulate restart: fresh UserSessionService on same SQLite DB still rejects replayed jti
+        fresh_svc = UserSessionService(db_path=str(self.session_db))
+        self.assertFalse(fresh_svc.mark_logout_jti("jti-persisted-1", int(self.wall) + 60, now=int(self.wall)))
+
+        # sub-only global logout kills sid-b and invalidates inflight login
+        cb_inflight2, flow_inflight2 = self.start_flow()
+        logout_global = self.sign(events={oidc.EVENT: {}}, jti="jti-global-1")
+        payload_claims = dict(events={oidc.EVENT: {}}, jti="jti-global-1")
+        logout_global = jwt.encode(
+            dict(iss=oidc.ISSUER, iat=int(self.wall), exp=int(self.wall) + 120, aud=["mail-full"], sub="owner-sub-1", **payload_claims),
+            self.key,
+            algorithm="ES256",
+            headers={"kid": "test"},
+        )
+        self.assertEqual(
+            self.call("/backchannel-logout", method="POST", form={"logout_token": logout_global}).status, 200
+        )
+        self.assertEqual(self.call("/agent/api/v1/mail/recent", cookie=cookie_b).status, 401)
+        self.assertEqual(self.call(cb_inflight2, cookie=flow_inflight2).getheader("Location"), "/login.html?passkey=failed")
+
+    def test_ws_cookie_origin_cswsh_and_kick_keeps_daemon(self):
+        import socket as std_socket
+
+        sess_cookie, csrf = self.full_login(sid="sid-ws")
+        port = self.ws_server.bound_port
+
+        def _ws_upgrade(path, headers):
+            s = std_socket.create_connection(("127.0.0.1", port), timeout=3)
+            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            req = [
+                f"GET {path} HTTP/1.1",
+                f"Host: 127.0.0.1:{port}",
+                "Upgrade: websocket",
+                "Connection: Upgrade",
+                f"Sec-WebSocket-Key: {ws_key}",
+                "Sec-WebSocket-Version: 13",
+            ]
+            for k, v in headers.items():
+                req.append(f"{k}: {v}")
+            s.sendall(("\r\n".join(req) + "\r\n\r\n").encode("ascii"))
+            head = s.recv(4096)
+            return s, head
+
+        # Bad origin with cookie -> CSWSH 403
+        s_bad, head_bad = _ws_upgrade("/ws/pc-cli/client", {"Cookie": sess_cookie, "Origin": "https://evil.invalid"})
+        self.assertIn(b"403", head_bad)
+        s_bad.close()
+
+        # Valid origin with cookie -> 101 and immediate server auth.ok; daemon with DAEMON_TOKEN -> 101
+        s_cli, head_cli = _ws_upgrade("/ws/pc-cli/client", {"Cookie": sess_cookie, "Origin": oidc.ORIGIN})
+        self.assertIn(b"101", head_cli)
+        # Note: WS auth.ok text frame may arrive in same packet after \r\n\r\n or in next recv
+        rest = head_cli.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in head_cli else b""
+        auth_frame = rest if rest else s_cli.recv(256)
+        self.assertTrue(len(auth_frame) >= 2 and auth_frame[0] == 0x81)
+        plen = auth_frame[1] & 0x7F
+        self.assertEqual(json.loads(auth_frame[2 : 2 + plen].decode("utf-8")), {"type": "auth.ok"})
+
+        s_dae, head_dae = _ws_upgrade("/ws/pc-cli/daemon", {"Authorization": "Bearer daemon-secret-123456"})
+        self.assertIn(b"101", head_dae)
+        time.sleep(0.1)
+
+        # Unified logout kicks browser WS (close code 4001) without closing daemon WS
+        self.assertEqual(
+            self.call("/agent/api/v1/auth/passkey/logout", cookie=sess_cookie, method="POST", csrf=csrf).status, 200
+        )
+        frame = s_cli.recv(64)
+        self.assertTrue(len(frame) >= 4 and frame[0] == 0x88)
+        close_code = int.from_bytes(frame[2:4], "big")
+        self.assertEqual(close_code, 4001)
+        s_cli.close()
+
+        # Daemon connection remains alive (no close frame received)
+        s_dae.settimeout(0.2)
+        with self.assertRaises(std_socket.timeout):
+            s_dae.recv(64)
+        s_dae.close()
+
+    def test_start_rate_limit(self):
+        for _ in range(oidc.START_RATE_LIMIT):
+            r = self.call("/agent/api/v1/auth/passkey/start", method="POST")
+            self.assertEqual(r.status, 303)
+        r_lim = self.call("/agent/api/v1/auth/passkey/start", method="POST")
+        self.assertEqual(r_lim.status, 429)
+
+    def test_ws_token_mode_and_auth_frame_mismatch(self):
+        import socket as std_socket
+
+        sess_cookie, _ = self.full_login(sid="sid-ws-mix")
+        port = self.ws_server.bound_port
+
+        def _ws_upgrade(path, headers):
+            s = std_socket.create_connection(("127.0.0.1", port), timeout=3)
+            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            req = [
+                f"GET {path} HTTP/1.1",
+                f"Host: 127.0.0.1:{port}",
+                "Upgrade: websocket",
+                "Connection: Upgrade",
+                f"Sec-WebSocket-Key: {ws_key}",
+                "Sec-WebSocket-Version: 13",
+            ]
+            for k, v in headers.items():
+                req.append(f"{k}: {v}")
+            s.sendall(("\r\n".join(req) + "\r\n\r\n").encode("ascii"))
+            return s, s.recv(4096)
+
+        def _send_client_text(sock, text):
+            raw = text.encode("utf-8")
+            mask = b"\x01\x02\x03\x04"
+            header = bytearray([0x81, 0x80 | len(raw)]) + mask
+            masked = bytes(b ^ mask[i % 4] for i, b in enumerate(raw))
+            sock.sendall(bytes(header) + masked)
+
+        # 1. Explicit ?auth=token ignores Cookie completely (no Origin check failure, no auto auth.ok)
+        s_tok, head_tok = _ws_upgrade(
+            "/ws/pc-cli/client?auth=token",
+            {"Cookie": sess_cookie, "Origin": "https://evil.invalid"},
+        )
+        self.assertIn(b"101", head_tok)
+        s_tok.settimeout(0.25)
+        with self.assertRaises(std_socket.timeout):
+            s_tok.recv(256)
+        s_tok.close()
+
+        # 2. Cookie-authenticated socket rejects mismatched {type: 'auth', token: ...} with auth.error + 4001
+        s_mis, head_mis = _ws_upgrade("/ws/pc-cli/client", {"Cookie": sess_cookie, "Origin": oidc.ORIGIN})
+        self.assertIn(b"101", head_mis)
+        rest = head_mis.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in head_mis else b""
+        if not rest:
+            _ = s_mis.recv(256)  # consume initial auth.ok
+        _send_client_text(s_mis, json.dumps({"type": "auth", "token": "different-legacy-token"}))
+        s_mis.settimeout(2.0)
+        buf = b""
+        for _ in range(3):
+            chunk = s_mis.recv(512)
+            if not chunk:
+                break
+            buf += chunk
+            if b"Credential mismatch" in buf:
+                break
+        self.assertIn(b"Credential mismatch", buf)
+        s_mis.close()
+
+    def test_global_logout_concurrent_with_callback_leaves_no_live_session(self):
+        import threading
+
+        cb_conc, flow_conc = self.start_flow()
+        self.overrides = {"sid": "sid-conc-race"}
+        entered = threading.Event()
+        orig_create = self.user_sessions.create_session
+
+        def _slow_create(*args, **kwargs):
+            entered.set()
+            time.sleep(0.08)
+            return orig_create(*args, **kwargs)
+
+        logout_tok = jwt.encode(
+            dict(
+                iss=oidc.ISSUER,
+                iat=int(self.wall),
+                exp=int(self.wall) + 120,
+                aud=["mail-full"],
+                sub="owner-sub-1",
+                events={oidc.EVENT: {}},
+                jti="jti-conc-global-1",
+            ),
+            self.key,
+            algorithm="ES256",
+            headers={"kid": "test"},
+        )
+        results = {}
+
+        def _run_cb():
+            results["cb"] = self.call(cb_conc, cookie=flow_conc)
+
+        def _run_bcl():
+            entered.wait(timeout=2.0)
+            results["bcl"] = self.call("/backchannel-logout", method="POST", form={"logout_token": logout_tok})
+
+        with patch.object(self.user_sessions, "create_session", side_effect=_slow_create):
+            t_cb = threading.Thread(target=_run_cb)
+            t_bcl = threading.Thread(target=_run_bcl)
+            t_cb.start()
+            t_bcl.start()
+            t_cb.join(timeout=5.0)
+            t_bcl.join(timeout=5.0)
+
+        self.assertEqual(results["bcl"].status, 200)
+        cb_resp = results["cb"]
+        if cb_resp.getheader("Location") == "/":
+            new_cookie = [
+                c.split(";")[0]
+                for c in (cb_resp.headers.get_all("Set-Cookie") or [])
+                if c.startswith("__Host-mail-session=")
+            ][0]
+            # Even if callback finished first while holding lock, global logout immediately followed and revoked it.
+            self.assertEqual(self.call("/agent/api/v1/mail/recent", cookie=new_cookie).status, 401)
+        else:
+            self.assertEqual(cb_resp.getheader("Location"), "/login.html?passkey=failed")

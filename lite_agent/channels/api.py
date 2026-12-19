@@ -88,7 +88,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         else:
             self.send_header('Access-Control-Allow-Origin', '*')
         self.send_header('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS')
-        self.send_header('Access-Control-Allow-Headers', 'Authorization, Content-Type')
+        self.send_header('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Mail-CSRF, X-Mail-View, X-Idle-Poll')
 
     def do_OPTIONS(self):
         self.send_response(200, "ok")
@@ -96,7 +96,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _auth(self) -> bool:
+        import hmac
         import os
+        from http.cookies import SimpleCookie
         api_srv = getattr(self.server, "api_server", None)
         auth_token = getattr(api_srv, "auth_token", "") if api_srv else ""
         guest_token = api_srv.config.get("guest_token", "") if api_srv and hasattr(api_srv, "config") else ""
@@ -106,6 +108,7 @@ class ApiHandler(BaseHTTPRequestHandler):
 
         self.is_guest = False
         self.is_edge = False
+        self.is_cookie_auth = False
         self.user_session = None
 
         has_static = bool(auth_token or guest_token or edge_token)
@@ -116,37 +119,98 @@ class ApiHandler(BaseHTTPRequestHandler):
             return False
 
         auth_header = self.headers.get('Authorization')
-        if not auth_header or not auth_header.startswith('Bearer '):
-            self.send_error(401, "Unauthorized")
-            return False
-
-        parts = auth_header.split(' ')
-        if len(parts) != 2 or not parts[1]:
-            self.send_error(401, "Unauthorized")
-            return False
-        token = parts[1]
-
-        if auth_token and token == auth_token:
-            self.is_guest = False
-            return True
-        elif guest_token and token == guest_token:
-            self.is_guest = True
-            return True
-        elif edge_token and token == edge_token:
-            self.is_edge = True
-            return True
-        elif session_service:
-            verified, reason = session_service.verify_access_token(token, required_scope="user:general")
-            if verified:
-                self.is_guest = False
-                self.user_session = verified
-                return True
-            if reason in ("expired", "revoked"):
-                self.send_error(401, "Token expired or revoked")
+        if auth_header:
+            if not auth_header.startswith('Bearer '):
+                self.send_error(401, "Unauthorized")
                 return False
 
-        self.send_error(403, "Forbidden")
-        return False
+            parts = auth_header.split(' ')
+            if len(parts) != 2 or not parts[1]:
+                self.send_error(401, "Unauthorized")
+                return False
+            token = parts[1]
+
+            if auth_token and hmac.compare_digest(token, auth_token):
+                self.is_guest = False
+                return True
+            elif guest_token and hmac.compare_digest(token, guest_token):
+                self.is_guest = True
+                return True
+            elif edge_token and hmac.compare_digest(token, edge_token):
+                self.is_edge = True
+                return True
+            elif session_service:
+                verified, reason = session_service.verify_access_token(token, required_scope="user:general")
+                if verified:
+                    self.is_guest = False
+                    self.user_session = verified
+                    return True
+                if reason in ("expired", "revoked"):
+                    self.send_error(401, "Token expired or revoked")
+                    return False
+            self.send_error(403, "Forbidden")
+            return False
+
+        # Fallback: HttpOnly __Host-mail-session cookie (unified Passkey Dashboard login)
+        raw_cookie = self.headers.get("Cookie", "")
+        cookie_tok = ""
+        if raw_cookie and session_service:
+            jar = SimpleCookie()
+            try:
+                jar.load(raw_cookie)
+                if "__Host-mail-session" in jar:
+                    cookie_tok = jar["__Host-mail-session"].value
+            except Exception:
+                cookie_tok = ""
+        if not cookie_tok:
+            self.send_error(401, "Unauthorized")
+            return False
+
+        cfg = getattr(api_srv, "config", {}) if api_srv and hasattr(api_srv, "config") else {}
+        dashboard_origin = str((cfg or {}).get("review_dashboard_origin") or "https://mail.maifeipin.com").rstrip("/")
+        method = str(getattr(self, "command", "GET")).upper()
+        if method in ("POST", "PATCH", "PUT", "DELETE"):
+            if (self.headers.get("Origin") or "").rstrip("/") != dashboard_origin:
+                self.send_error(403, "Forbidden: invalid origin")
+                return False
+        else:
+            sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch == "cross-site":
+                self.send_error(403, "Forbidden: cross-site request blocked")
+                return False
+
+        raw_path = urlparse(getattr(self, "path", "") or "").path
+        raw_query = urlparse(getattr(self, "path", "") or "").query
+        is_idle_poll = (
+            (self.headers.get("X-Idle-Poll") or "").strip() == "1"
+            or (
+                method == "GET"
+                and "wait=" in raw_query
+                and "/api/v1/review-meetings/" in raw_path
+            )
+        )
+        verified, reason = session_service.verify_access_token(
+            cookie_tok, required_scope="user:general", touch=(not is_idle_poll)
+        )
+        if not verified:
+            if reason in ("expired", "revoked"):
+                self.send_error(401, "Token expired or revoked")
+            else:
+                self.send_error(403, "Forbidden")
+            return False
+
+        if method in ("POST", "PATCH", "PUT", "DELETE"):
+            expected_csrf = str(verified.get("csrf_token") or "")
+            supplied_csrf = str(self.headers.get("X-Mail-CSRF") or "")
+            if not expected_csrf or not supplied_csrf or not hmac.compare_digest(expected_csrf, supplied_csrf):
+                self.send_error(403, "Forbidden: invalid CSRF token")
+                return False
+
+        self.is_guest = False
+        self.is_edge = False
+        self.is_cookie_auth = True
+        self.user_session = verified
+        return True
 
     def do_GET(self):
         parsed_url = urlparse(self.path)
@@ -239,6 +303,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._handle_mail_recent(parsed_url.query)
         elif req_path == '/api/v1/billing/summary':
             self._handle_billing_summary()
+        elif req_path in ('/api/v1/search/emails/stats', '/api/v1/search/rss/stats'):
+            self._handle_meili_proxy(req_path.split('/')[4], 'stats')
         else:
             self.send_error(404, "Not Found")
 
@@ -349,6 +415,8 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._handle_task_spec_action(req_path)
         elif req_path == '/api/v1/session/title':
             self._handle_post_session_title()
+        elif req_path in ('/api/v1/search/emails/search', '/api/v1/search/rss/search'):
+            self._handle_meili_proxy(req_path.split('/')[4], 'search')
         else:
             self.send_error(404, "Not Found")
 
@@ -751,6 +819,74 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
 
         self._send_json({"success": True, "emails": emails})
+
+    def _handle_meili_proxy(self, index_name: str, action: str) -> None:
+        """Authenticated, allowlisted Meilisearch proxy (replaces unauthenticated Nginx /agent/meili/)."""
+        import urllib.error
+        import urllib.request
+
+        if getattr(self, "is_guest", False) or getattr(self, "is_edge", False):
+            self.send_error(403, "Forbidden")
+            return
+        if index_name not in ("emails", "rss") or action not in ("stats", "search"):
+            self.send_error(404, "Not Found")
+            return
+
+        api_srv = _extract_api_server(self)
+        cfg = getattr(api_srv, "config", {}) if api_srv and hasattr(api_srv, "config") else {}
+        meili_cfg = cfg.get("meilisearch", {}) if isinstance(cfg, dict) and isinstance(cfg.get("meilisearch"), dict) else {}
+        base_url = str(os.environ.get("MEILI_URL") or meili_cfg.get("url") or "http://127.0.0.1:7700").rstrip("/")
+        master_key = str(os.environ.get("MEILI_MASTER_KEY") or meili_cfg.get("master_key") or "")
+
+        payload_bytes = None
+        method = "GET"
+        if action == "search":
+            method = "POST"
+            try:
+                content_len = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self.send_error(400, "Invalid Content-Length")
+                return
+            if content_len < 0 or content_len > 65536:
+                self.send_error(413, "Search payload too large")
+                return
+            raw_body = self.rfile.read(content_len) if content_len > 0 else b"{}"
+            try:
+                parsed_body = json.loads(raw_body.decode("utf-8"))
+                if not isinstance(parsed_body, dict):
+                    raise ValueError("Search payload must be a JSON object")
+            except Exception:
+                self.send_error(400, "Invalid JSON search payload")
+                return
+            payload_bytes = json.dumps(parsed_body, ensure_ascii=False).encode("utf-8")
+
+        headers = {"Content-Type": "application/json"}
+        if master_key:
+            headers["Authorization"] = f"Bearer {master_key}"
+        req = urllib.request.Request(
+            f"{base_url}/indexes/{index_name}/{action}",
+            data=payload_bytes,
+            headers=headers,
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                body = resp.read()
+                status_code = resp.status
+        except urllib.error.HTTPError as exc:
+            body = json.dumps({"error": f"search upstream error ({exc.code})"}).encode("utf-8")
+            status_code = 502 if exc.code >= 500 else exc.code
+        except Exception:
+            body = json.dumps({"error": "search service unavailable"}).encode("utf-8")
+            status_code = 503
+
+        self.send_response(status_code)
+        self._send_cors_headers()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def _handle_billing_summary(self):
         """获取账单汇总统计与最近账单（兼容 total_due/is_paid/bank_code 与历史字段，异常可观测）。"""

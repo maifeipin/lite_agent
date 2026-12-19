@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<title>临时收件箱 · Lite Agent</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0a0b10;color:#f3f4f6;font:16px/1.65 system-ui,sans-serif}
+main{max-width:800px;padding:36px 20px;margin:auto}header{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+h1{font-size:24px;margin:0 auto 0 0}button{background:#292c43;border:1px solid #404565;color:inherit;border-radius:9px;padding:10px 16px;cursor:pointer}
+#exit{background:#5345ce}button:disabled{opacity:.5}p,small{color:#b6bad0}article{border-top:1px solid #292c43;padding:18px 0;overflow-wrap:anywhere}
+h2{font-size:17px;margin:4px 0}article p{margin:6px 0;white-space:pre-wrap}
+</style>
+<script src="/passkey.js" defer></script>
+</head>
+<body><main>
+<header><h1>临时收件箱</h1><button id="refresh" disabled>刷新</button><button id="exit" disabled>退出登录</button></header>
+<p>仅显示最近 20 封邮件摘要。15 分钟未刷新或登录满 2 小时会自动退出。离开电脑前请主动退出。</p>
+<div role="status" id="status">正在确认登录状态…</div>
+<section id="messages" aria-label="最近邮件"></section>
+</main></body></html>

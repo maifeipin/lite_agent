@@ -100,7 +100,12 @@ class UserSessionService:
                         scope TEXT NOT NULL,
                         expires_at INTEGER NOT NULL,
                         revoked_at INTEGER,
-                        created_at INTEGER NOT NULL
+                        created_at INTEGER NOT NULL,
+                        auth_method TEXT NOT NULL DEFAULT 'password',
+                        idp_sid TEXT,
+                        idle_ttl INTEGER,
+                        idle_expires_at INTEGER,
+                        csrf_token TEXT
                     );
                     CREATE INDEX IF NOT EXISTS idx_user_sessions_lookup
                         ON user_sessions(token_hash, expires_at);
@@ -122,7 +127,33 @@ class UserSessionService:
                         ON user_refresh_tokens(token_hash, expires_at);
                     CREATE INDEX IF NOT EXISTS idx_refresh_tokens_family
                         ON user_refresh_tokens(session_id);
+
+                    CREATE TABLE IF NOT EXISTS oidc_logout_jtis (
+                        jti TEXT PRIMARY KEY,
+                        expires_at INTEGER NOT NULL
+                    );
+
+                    CREATE TABLE IF NOT EXISTS oidc_revoked_sids (
+                        idp_sid TEXT PRIMARY KEY,
+                        expires_at INTEGER NOT NULL
+                    );
                 """)
+                # Backward-compatible migration for existing user_sessions tables
+                existing_cols = {
+                    row["name"] for row in conn.execute("PRAGMA table_info(user_sessions)").fetchall()
+                }
+                for col, ddl in (
+                    ("auth_method", "TEXT NOT NULL DEFAULT 'password'"),
+                    ("idp_sid", "TEXT"),
+                    ("idle_ttl", "INTEGER"),
+                    ("idle_expires_at", "INTEGER"),
+                    ("csrf_token", "TEXT"),
+                ):
+                    if col not in existing_cols:
+                        conn.execute(f"ALTER TABLE user_sessions ADD COLUMN {col} {ddl}")
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_user_sessions_idp_sid ON user_sessions(idp_sid)"
+                )
 
     def is_available(self) -> bool:
         """检查会话服务是否就绪。"""
@@ -143,7 +174,11 @@ class UserSessionService:
         access_ttl: int = DEFAULT_ACCESS_TTL,
         refresh_ttl: int = DEFAULT_REFRESH_TTL,
         *,
-        now: Optional[int] = None
+        now: Optional[int] = None,
+        auth_method: str = "password",
+        idp_sid: Optional[str] = None,
+        idle_ttl: Optional[int] = None,
+        csrf_token: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         为用户签发会话。每个会话具备独立 session_id (会话族)。
@@ -153,6 +188,7 @@ class UserSessionService:
         session_id = uuid.uuid4().hex
         session_token = secrets.token_urlsafe(32)
         access_exp = current_time + access_ttl
+        idle_exp = min(current_time + idle_ttl, access_exp) if idle_ttl is not None else None
         user_scopes = scopes or [DEFAULT_USER_SCOPE]
         scope_str = ",".join(user_scopes)
 
@@ -161,14 +197,26 @@ class UserSessionService:
 
         with self._connection() as conn:
             with conn:
+                if idp_sid:
+                    conn.execute("DELETE FROM oidc_revoked_sids WHERE expires_at <= ?", (current_time,))
+                    if conn.execute(
+                        "SELECT 1 FROM oidc_revoked_sids WHERE idp_sid = ?",
+                        (idp_sid,),
+                    ).fetchone():
+                        raise ValueError("idp_sid_revoked")
                 conn.execute(
                     """
                     INSERT INTO user_sessions (
                         token_hash, session_id, username, device_id, device_name,
-                        scope, expires_at, revoked_at, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+                        scope, expires_at, revoked_at, created_at,
+                        auth_method, idp_sid, idle_ttl, idle_expires_at, csrf_token
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?)
                     """,
-                    (_sha256(session_token), session_id, username, device_id, device_name, scope_str, access_exp, current_time)
+                    (
+                        _sha256(session_token), session_id, username, device_id, device_name,
+                        scope_str, access_exp, current_time,
+                        auth_method, idp_sid, idle_ttl, idle_exp, csrf_token,
+                    )
                 )
 
                 if remember_me:
@@ -195,7 +243,14 @@ class UserSessionService:
             "device_id": device_id,
             "device_name": device_name,
             "remember_me": remember_me,
+            "auth_method": auth_method,
         }
+        if idp_sid:
+            result["idp_sid"] = idp_sid
+        if idle_exp is not None:
+            result["idle_expires_at"] = idle_exp
+        if csrf_token:
+            result["csrf_token"] = csrf_token
         if remember_me and refresh_token and refresh_exp:
             result["refresh_token"] = refresh_token
             result["refresh_expires_at"] = refresh_exp
@@ -207,6 +262,7 @@ class UserSessionService:
         token: str,
         required_scope: Optional[str] = DEFAULT_USER_SCOPE,
         *,
+        touch: bool = True,
         now: Optional[int] = None
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
         """
@@ -223,7 +279,8 @@ class UserSessionService:
             with self._connection() as conn:
                 row = conn.execute(
                     """
-                    SELECT session_id, username, device_id, device_name, scope, expires_at, revoked_at
+                    SELECT session_id, username, device_id, device_name, scope, expires_at, revoked_at,
+                           auth_method, idp_sid, idle_ttl, idle_expires_at, csrf_token
                     FROM user_sessions
                     WHERE token_hash = ?
                     """,
@@ -239,10 +296,38 @@ class UserSessionService:
                 if row["expires_at"] <= current_time:
                     return None, "expired"
 
+                idle_expires_at = row["idle_expires_at"]
+                idle_ttl = row["idle_ttl"]
+                if idle_expires_at is not None and idle_expires_at <= current_time:
+                    return None, "expired"
+
                 scopes = [s.strip() for s in row["scope"].split(",") if s.strip()]
                 if required_scope and "*" not in scopes and required_scope not in scopes:
                     return None, "insufficient_scope"
 
+                if touch and idle_ttl is not None:
+                    next_idle = min(current_time + int(idle_ttl), int(row["expires_at"]))
+                    with conn:
+                        cur = conn.execute(
+                            """
+                            UPDATE user_sessions
+                            SET idle_expires_at = ?
+                            WHERE token_hash = ?
+                              AND revoked_at IS NULL
+                              AND expires_at > ?
+                              AND (idle_expires_at IS NULL OR idle_expires_at > ?)
+                            """,
+                            (next_idle, token_hash, current_time, current_time),
+                        )
+                        if cur.rowcount != 1:
+                            return None, "revoked"
+                    idle_expires_at = next_idle
+
+                effective_exp = (
+                    min(int(row["expires_at"]), int(idle_expires_at))
+                    if idle_expires_at is not None
+                    else int(row["expires_at"])
+                )
                 return {
                     "session_id": row["session_id"],
                     "username": row["username"],
@@ -250,6 +335,11 @@ class UserSessionService:
                     "device_name": row["device_name"],
                     "scopes": scopes,
                     "expires_at": row["expires_at"],
+                    "idle_expires_at": idle_expires_at,
+                    "ttl": max(0, effective_exp - current_time),
+                    "auth_method": row["auth_method"] or "password",
+                    "idp_sid": row["idp_sid"],
+                    "csrf_token": row["csrf_token"],
                 }, None
         except Exception:
             return None, "unknown"
@@ -429,3 +519,135 @@ class UserSessionService:
                     )
         except Exception:
             pass
+
+    def mark_logout_jti(self, jti: str, expires_at: int, *, now: Optional[int] = None) -> bool:
+        """原子记录 Back-Channel Logout Token jti，跨进程重启防重放。已存在则返回 False。"""
+        if not isinstance(jti, str) or not jti.strip():
+            return False
+        current_time = int(time.time()) if now is None else now
+        try:
+            with self._connection() as conn:
+                with conn:
+                    conn.execute("DELETE FROM oidc_logout_jtis WHERE expires_at <= ?", (current_time,))
+                    conn.execute(
+                        "INSERT INTO oidc_logout_jtis (jti, expires_at) VALUES (?, ?)",
+                        (jti, int(expires_at)),
+                    )
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+    def revoke_by_idp_sid(self, idp_sid: str, *, now: Optional[int] = None) -> List[str]:
+        """按 IdP sid 精确撤销关联会话族并返回受影响的 session_id 列表。"""
+        if not isinstance(idp_sid, str) or not idp_sid.strip():
+            return []
+        current_time = int(time.time()) if now is None else now
+        with self._connection() as conn:
+            with conn:
+                rows = conn.execute(
+                    "SELECT DISTINCT session_id FROM user_sessions WHERE idp_sid = ? AND revoked_at IS NULL",
+                    (idp_sid,),
+                ).fetchall()
+                sids = [str(r["session_id"]) for r in rows]
+                for sid in sids:
+                    conn.execute(
+                        "UPDATE user_sessions SET revoked_at = ? WHERE session_id = ? AND revoked_at IS NULL",
+                        (current_time, sid),
+                    )
+                    conn.execute(
+                        "UPDATE user_refresh_tokens SET revoked_at = ? WHERE session_id = ? AND revoked_at IS NULL",
+                        (current_time, sid),
+                    )
+                return sids
+
+    def revoke_by_username_method(
+        self,
+        username: str,
+        auth_method: str = "oidc_passkey",
+        *,
+        now: Optional[int] = None,
+    ) -> List[str]:
+        """撤销指定用户在某种认证方式下的全部会话族（用于无 sid 的 sub 级全局注销）。"""
+        if not isinstance(username, str) or not username.strip():
+            return []
+        current_time = int(time.time()) if now is None else now
+        with self._connection() as conn:
+            with conn:
+                rows = conn.execute(
+                    """
+                    SELECT DISTINCT session_id FROM user_sessions
+                    WHERE username = ? AND auth_method = ? AND revoked_at IS NULL
+                    """,
+                    (username, auth_method),
+                ).fetchall()
+                sids = [str(r["session_id"]) for r in rows]
+                for sid in sids:
+                    conn.execute(
+                        "UPDATE user_sessions SET revoked_at = ? WHERE session_id = ? AND revoked_at IS NULL",
+                        (current_time, sid),
+                    )
+                    conn.execute(
+                        "UPDATE user_refresh_tokens SET revoked_at = ? WHERE session_id = ? AND revoked_at IS NULL",
+                        (current_time, sid),
+                    )
+                return sids
+
+    def apply_backchannel_logout(
+        self,
+        jti: str,
+        jti_expires_at: int,
+        *,
+        idp_sid: Optional[str] = None,
+        sid_block_ttl: int = 7200,
+        username: Optional[str] = None,
+        auth_method: str = "oidc_passkey",
+        now: Optional[int] = None,
+    ) -> Tuple[bool, List[str]]:
+        """单个 SQLite 事务内原子完成 Logout Token jti 消费、idp_sid 阻断与会话撤销。
+
+        返回 (accepted, revoked_session_ids)；若 jti 已消费则返回 (False, [])。
+        """
+        if not isinstance(jti, str) or not jti.strip():
+            return False, []
+        current_time = int(time.time()) if now is None else now
+        with self._connection() as conn:
+            with conn:
+                conn.execute("DELETE FROM oidc_logout_jtis WHERE expires_at <= ?", (current_time,))
+                conn.execute("DELETE FROM oidc_revoked_sids WHERE expires_at <= ?", (current_time,))
+                try:
+                    conn.execute(
+                        "INSERT INTO oidc_logout_jtis (jti, expires_at) VALUES (?, ?)",
+                        (jti, int(jti_expires_at)),
+                    )
+                except sqlite3.IntegrityError:
+                    return False, []
+                if idp_sid:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO oidc_revoked_sids (idp_sid, expires_at) VALUES (?, ?)",
+                        (idp_sid, current_time + max(int(sid_block_ttl), 1)),
+                    )
+                    rows = conn.execute(
+                        "SELECT DISTINCT session_id FROM user_sessions WHERE idp_sid = ? AND revoked_at IS NULL",
+                        (idp_sid,),
+                    ).fetchall()
+                elif username:
+                    rows = conn.execute(
+                        """
+                        SELECT DISTINCT session_id FROM user_sessions
+                        WHERE username = ? AND auth_method = ? AND revoked_at IS NULL
+                        """,
+                        (username, auth_method),
+                    ).fetchall()
+                else:
+                    rows = []
+                sids = [str(r["session_id"]) for r in rows]
+                for sid in sids:
+                    conn.execute(
+                        "UPDATE user_sessions SET revoked_at = ? WHERE session_id = ? AND revoked_at IS NULL",
+                        (current_time, sid),
+                    )
+                    conn.execute(
+                        "UPDATE user_refresh_tokens SET revoked_at = ? WHERE session_id = ? AND revoked_at IS NULL",
+                        (current_time, sid),
+                    )
+                return True, sids

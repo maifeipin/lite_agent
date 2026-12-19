@@ -94,6 +94,12 @@
             <h1>Lite Agent</h1>
             <p>Dashboard · Meilisearch · AI</p>
         </div>
+        <form hidden id="passkey" action="/agent/api/v1/auth/passkey/start" method="post">
+            <button type="submit" class="btn-login">用手机扫码登录 · 只读邮件</button>
+            <p style="font-size:13px;color:var(--muted);line-height:1.65;margin:12px 0 24px">
+                选择「使用其他设备」，用附近的手机扫描浏览器显示的二维码。请开启两端蓝牙。临时会话闲置 15 分钟后失效。
+            </p>
+        </form>
         <form id="login-form" autocomplete="on">
             <div class="form-group">
                 <label for="username">账号</label>
@@ -114,6 +120,20 @@
         const form = document.getElementById('login-form');
         const errEl = document.getElementById('error-msg');
         const btn = document.getElementById('login-btn');
+
+        fetch('/agent/api/v1/auth/passkey/status', {cache: 'no-store'})
+            .then(r => r.ok ? r.json() : null)
+            .then(data => {
+                if (data?.enabled === true) {
+                    const wrap = document.getElementById('passkey');
+                    const btnEl = wrap.querySelector && wrap.querySelector('button');
+                    if (btnEl && data.mode === 'full') btnEl.textContent = '用手机扫码登录 Dashboard';
+                    wrap.hidden = false;
+                }
+            }).catch(() => {});
+        if (new URLSearchParams(location.search).get('passkey') === 'failed') {
+            errEl.textContent = '扫码登录未完成，请重新发起或联系管理员确认账户权限。';
+        }
 
         // 如果已有有效 session，直接跳转
         if (sessionStorage.getItem('dashboard_auth') === 'ok' && sessionStorage.getItem('review_token')
