@@ -119,7 +119,7 @@ def review_admin(http_handler: Any) -> bool:
                 if (http_handler.headers.get("Origin") or "").rstrip("/") != dashboard_origin:
                     return False
             else:
-                if (http_handler.headers.get("Sec-Fetch-Site") or "").strip().lower() == "cross-site":
+                if (http_handler.headers.get("Sec-Fetch-Site") or "").strip().lower() in ("cross-site", "same-site"):
                     return False
             raw_path = str(getattr(http_handler, "path", "") or "")
             is_idle_poll = (

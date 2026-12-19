@@ -260,6 +260,40 @@ async function test() {
     await pExpire();
     assert.equal(pNext, '', 'passkey.js must not redirect on 403 logout');
     assert.match(pDom['#status'].textContent, /无法确认退出/);
+
+    // Verify main.js fetch interceptor handles Request objects & full same-origin URLs without leaking cross-origin
+    const mainSrc = read('main.js');
+    const iifeEnd = mainSrc.indexOf('// Authenticated SSE stream helper');
+    assert.ok(iifeEnd > 0, 'expected passkey bootstrap IIFE in main.js');
+    const intercepted = [];
+    const mainWin = {
+        location: { origin: 'https://mail.maifeipin.com', pathname: '/', replace() {} },
+        addEventListener() {},
+        fetch: async (input, init) => {
+            const u = typeof input === 'string' ? input : input.url;
+            intercepted.push({ u, init });
+            if (u.endsWith('/agent/api/v1/auth/passkey/session')) {
+                return { ok: true, status: 200, json: async () => ({ csrf: 'csrf-main-1', ttl: 900 }) };
+            }
+            return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+    };
+    vm.runInNewContext(mainSrc.slice(0, iifeEnd), {
+        window: mainWin,
+        document: { readyState: 'complete', getElementById: () => null, querySelector: () => null, createElement: element, addEventListener() {} },
+        sessionStorage: { getItem: () => null, removeItem() {} },
+        Headers, Request, URL,
+        setTimeout: () => 1, setInterval: () => 1, clearTimeout() {}, clearInterval() {},
+    });
+    await mainWin.__passkeyReady;
+    await mainWin.fetch('https://mail.maifeipin.com/agent/api/v1/pc-cli/favorites', { method: 'POST', body: '{}' });
+    assert.equal(intercepted.at(-1).init.headers.get('X-Mail-CSRF'), 'csrf-main-1');
+    assert.equal(intercepted.at(-1).init.headers.get('X-Mail-View'), '1');
+    await mainWin.fetch(new Request('https://mail.maifeipin.com/agent/api/v1/pc-cli/favorites', { method: 'POST', body: '{}' }));
+    assert.equal(intercepted.at(-1).init.headers.get('X-Mail-CSRF'), 'csrf-main-1');
+    await mainWin.fetch('https://evil.example/agent/api/v1/pc-cli/favorites', { method: 'POST', body: '{}' });
+    assert.equal(intercepted.at(-1).init.headers, undefined, 'cross-origin request must never receive CSRF headers');
+
     console.log('Mail Passkey entry, text rendering, session poll and expiry passed');
 }
 test().catch(err => { console.error(err); process.exitCode = 1; });

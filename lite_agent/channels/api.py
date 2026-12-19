@@ -180,8 +180,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return False
         else:
             sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-            if sec_fetch == "cross-site":
-                self.send_error(403, "Forbidden: cross-site request blocked")
+            if sec_fetch in ("cross-site", "same-site"):
+                self.send_error(403, "Forbidden: cross-site or same-site request blocked")
                 return False
 
         raw_path = urlparse(getattr(self, "path", "") or "").path

@@ -20,6 +20,8 @@ from lite_agent.channels.api import ApiHandler
 from lite_agent.features.review_meeting import mail_oidc as oidc
 from lite_agent.services.routes import RouteRegistry
 
+_OMIT = object()
+
 
 class Socket:
     def __init__(self, data):
@@ -84,7 +86,11 @@ class MailPilotTest(unittest.TestCase):
     def sign(self, **claims):
         now = int(self.wall)
         body = dict(iss=oidc.ISSUER, iat=now, exp=now+120, aud=['pilot'], sid='abc', sub='owner')
-        body.update(claims)
+        for k, v in claims.items():
+            if v is _OMIT:
+                body.pop(k, None)
+            else:
+                body[k] = v
         return jwt.encode(body, self.key, algorithm='ES256', headers={'kid': 'test'})
 
     def provider(self, url, data=None):
@@ -104,12 +110,13 @@ class MailPilotTest(unittest.TestCase):
         claims.update(self.overrides)
         return {'id_token': self.sign(**claims), 'access_token': 'pilot-idp-at-fixture'}
 
-    def call(self, path, cookie='', method='GET', origin=oidc.ORIGIN, csrf='', form=None):
+    def call(self, path, cookie='', method='GET', origin=oidc.ORIGIN, csrf='', form=None, headers=None):
         target = path if path.startswith('/') else '/agent'+oidc.ROOT+'/'+path
         body = urlencode(form or {})
+        extra_hdrs = ''.join(f'{k}: {v}\r\n' for k, v in (headers or {}).items())
         raw = (f'{method} {target} HTTP/1.0\r\nHost: mail.maifeipin.com\r\n'
                f'X-Forwarded-Proto: https\r\nCookie: {cookie}\r\nOrigin: {origin}\r\n'
-               f'X-Mail-CSRF: {csrf}\r\nX-Mail-View: 1\r\n'
+               f'X-Mail-CSRF: {csrf}\r\nX-Mail-View: 1\r\n{extra_hdrs}'
                f'Content-Type: application/x-www-form-urlencoded\r\nContent-Length: {len(body)}\r\n\r\n{body}')
         sock = Socket(raw.encode())
         ApiHandler(sock, ('127.0.0.1', 1), self.server)
@@ -121,7 +128,8 @@ class MailPilotTest(unittest.TestCase):
         r = self.call('start', method='POST')
         self.assertEqual(r.status, 303)
         self.params = parse_qs(urlsplit(r.getheader('Location')).query)
-        for k, v in [('prompt', 'login'), ('max_age', '0'), ('code_challenge_method', 'S256')]:
+        self.assertNotIn('prompt', self.params)
+        for k, v in [('max_age', '300'), ('code_challenge_method', 'S256')]:
             self.assertEqual(self.params[k], [v])
         return 'callback?code=test&state='+self.params['state'][0], r.getheader('Set-Cookie').split(';')[0]
 
@@ -162,11 +170,117 @@ class MailPilotTest(unittest.TestCase):
 
     def test_identity_constraints(self):
         for bad in [dict(sub='stranger'), dict(aud=['other']), dict(iss='https://other.invalid'),
-                    dict(auth_time=1), dict(nonce='old'), dict(amr=['pwd']), dict(exp=1)]:
+                    dict(auth_time=1), dict(auth_time=int(self.wall) - oidc.AUTH_TIME_SKEW - 1),
+                    dict(auth_time=int(self.wall) + oidc.AUTH_TIME_SKEW + 10),
+                    dict(auth_time=True), dict(nonce='old'),
+                    dict(sid=''), dict(sid=None), dict(sid=123),
+                    dict(amr=['otp']), dict(amr=['pwd']), dict(amr=[]), dict(amr=['sms']), dict(exp=1)]:
             with self.subTest(bad=bad):
                 self.overrides = bad
                 r = self.call(*self.start())
                 self.assertEqual(r.getheader('Location'), '/login.html?passkey=failed')
+
+    def test_otp_remote_approval_opt_in_shorter_cap_and_fresh_auth_time(self):
+        base_wall = self.wall
+        route_handler = self.routes.match("GET", oidc.ROOT + "/session")["handler"]
+        pilot = next(
+            (cell.cell_contents if hasattr(cell.cell_contents, "idp_checks") else getattr(cell.cell_contents, "__self__", None))
+            for cell in (route_handler.__closure__ or ())
+            if hasattr(cell.cell_contents, "idp_checks") or hasattr(getattr(cell.cell_contents, "__self__", None), "idp_checks")
+        )
+        # 1. Default off: amr=['otp'] is rejected even with fresh auth_time
+        self.assertFalse(pilot.allow_remote_otp)
+        self.overrides = dict(amr=['otp'], auth_time=int(base_wall))
+        self.assertEqual(self.call(*self.start()).getheader('Location'), '/login.html?passkey=failed')
+
+        # 2. Explicit opt-in: stale auth_time before flow started is STILL rejected
+        pilot.allow_remote_otp = True
+        self.overrides = dict(amr=['otp'], auth_time=int(base_wall) - 30)
+        self.assertEqual(self.call(*self.start()).getheader('Location'), '/login.html?passkey=failed')
+
+        # 3. Explicit opt-in + fresh auth_time (approved after start): succeeds with 30m cap
+        self.overrides = dict(amr=['otp'], auth_time=int(base_wall))
+        path, flow = self.start()
+        r = self.call(path, flow)
+        self.assertEqual(r.getheader('Location'), '/passkey.html')
+        c = r.headers.get_all('Set-Cookie')[-1]
+        self.assertIn(f'Max-Age={oidc.OTP_LIFETIME}', c)
+        sid = c.split(';', 1)[0]
+        tok = sid.split('=', 1)[1]
+        sess, _ = pilot._sessions_svc(None).verify_access_token(
+            tok, required_scope=None, touch=False, now=int(base_wall)
+        )
+        self.assertEqual(sess['device_name'], 'remote-approved-browser')
+        self.assertEqual(sess['expires_at'] - int(base_wall), oidc.OTP_LIFETIME)
+        # Active keep-alive works up to 1780s, then expires at 1800s (shorter than 2h phr cap)
+        for _ in range(3):
+            for _ in range(29):
+                self.now += 20
+                self.wall = base_wall + self.now
+                pilot.sweep_idp_liveness(force=True)
+            self.assertEqual(self.call('inbox', sid).status, 200)
+        self.now = oidc.OTP_LIFETIME + 1
+        self.wall = base_wall + self.now
+        self.assertEqual(self.call('inbox', sid).status, 401)
+
+    def test_ephemeral_unremembered_session_without_sid_claim(self):
+        # When user selects "Don't stay signed in" in Pocket ID, id_token omits `sid`.
+        self.overrides = dict(sid=_OMIT, amr=['phr'])
+        path, flow = self.start()
+        r = self.call(path, flow)
+        self.assertEqual(r.getheader('Location'), '/passkey.html')
+        c = r.headers.get_all('Set-Cookie')[-1]
+        self.assertIn(f'Max-Age={oidc.OTP_LIFETIME}', c)
+        sid = c.split(';', 1)[0]
+        self.assertEqual(self.call('session', sid).status, 200)
+        # sub-only global backchannel logout must still revoke sid-less ephemeral sessions
+        logout = self.sign(sid=_OMIT, events={oidc.EVENT: {}}, jti='global-ephem-1')
+        self.assertEqual(
+            self.call('/backchannel-logout', method='POST', form={'logout_token': logout}).status,
+            200,
+        )
+        self.assertEqual(self.call('inbox', sid).status, 401)
+
+    def test_start_rate_limit_evicts_oldest_ip_instead_of_global_dos(self):
+        with patch.object(oidc, 'START_MAX_TRACKED_IPS', 3):
+            for idx in range(1, 6):
+                self.now += 1
+                r = self.call('start', method='POST', headers={'X-Real-IP': f'198.51.100.{idx}'})
+                self.assertEqual(r.status, 303, f"New legitimate IP #{idx} should not be DoS-blocked")
+
+    def test_discovery_and_jwks_caching_and_kid_rotation(self):
+        hits = {'disc': 0, 'jwks': 0}
+        active_kid = {'kid': 'test'}
+        active_key = {'key': self.key}
+        orig_provider = self.provider
+
+        def _counting_provider(url, data=None):
+            if url.endswith('/openid-configuration'):
+                hits['disc'] += 1
+                return orig_provider(url, data)
+            if url.endswith('/keys'):
+                hits['jwks'] += 1
+                jwk = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(active_key['key'].public_key()))
+                jwk.update(kid=active_kid['kid'], use='sig', alg='ES256')
+                return {'keys': [jwk]}
+            if url.endswith('/token'):
+                now = int(self.wall)
+                body = dict(iss=oidc.ISSUER, iat=now, exp=now + 120, aud=['pilot'], sid='abc',
+                            sub='owner', nonce=self.params['nonce'][0], auth_time=now, amr=['phr'])
+                tok = jwt.encode(body, active_key['key'], algorithm='ES256', headers={'kid': active_kid['kid']})
+                return {'id_token': tok, 'access_token': 'idp-at-cache-1'}
+            return orig_provider(url, data)
+
+        with patch.object(oidc.Pilot, 'request', side_effect=_counting_provider):
+            self.login()
+            self.login()
+            self.assertEqual(hits['disc'], 1)
+            self.assertEqual(hits['jwks'], 1)
+            # Rotate signing key to a new kid; verify triggers one forced JWKS refresh and succeeds
+            active_key['key'] = ec.generate_private_key(ec.SECP256R1())
+            active_kid['kid'] = 'test-v2'
+            self.login()
+            self.assertEqual(hits['jwks'], 2)
 
     def test_timeouts(self):
         # Mint both sessions at real wall clock so PyJWT iat/exp stay valid
@@ -562,6 +676,8 @@ class FullDashboardUnifiedAuthTest(unittest.TestCase):
 
         # Real favorites POST (with CSRF) -> GET returns persisted SQLite row
         self.assertEqual(self.call("/agent/api/v1/mail/recent", cookie=sess_cookie, sec_fetch="cross-site").status, 403)
+        self.assertEqual(self.call("/agent/api/v1/mail/recent", cookie=sess_cookie, sec_fetch="same-site").status, 403)
+        self.assertEqual(self.call("/agent/api/v1/review-meetings", cookie=sess_cookie, sec_fetch="same-site").status, 403)
         self.assertEqual(self.call("/agent/api/v1/pc-cli/favorites", cookie=sess_cookie, method="POST").status, 403)
         self.assertEqual(
             self.call("/agent/api/v1/pc-cli/favorites", cookie=sess_cookie, method="POST", csrf="wrong").status, 403

@@ -1,4 +1,7 @@
 config.json
+config.json.*
+config.*.json
+!config.example.json
 /conf.d/*.json
 data/sessions.db
 __pycache__/

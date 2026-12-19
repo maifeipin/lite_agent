@@ -33,10 +33,14 @@ POST_LOGOUT_REDIRECT = ORIGIN + "/login.html"
 FLOW = "__Host-mail-flow"
 SESSION = "__Host-mail-session"
 EVENT = "http://schemas.openid.net/event/backchannel-logout"
-IDLE, LIFETIME, WINDOW = 900, 7200, 300
+IDLE, LIFETIME, OTP_LIFETIME, WINDOW = 900, 7200, 1800, 300
 AUTH_TIME_SKEW = 5
 START_RATE_LIMIT = 20
 START_RATE_WINDOW = 60
+START_MAX_TRACKED_IPS = 2048
+DISCOVERY_CACHE_TTL = 300
+JWKS_CACHE_TTL = 300
+JWKS_MIN_REFRESH_GAP = 10
 IDP_CHECK_INTERVAL = 15
 IDP_OUTAGE_GRACE = 60
 
@@ -76,6 +80,7 @@ def register(context):
     owner_sub = os.environ.get("MAIL_OIDC_OWNER_SUB", "").strip()
     account = os.environ.get("MAIL_OIDC_ACCOUNT", "").strip()
     owner_username = os.environ.get("MAIL_OIDC_OWNER_USERNAME", "").strip()
+    allow_remote_otp = os.environ.get("MAIL_OIDC_ALLOW_REMOTE_OTP", "").strip() == "1"
     cfg = getattr(context, "config", None) or {}
     if not owner_username and isinstance(cfg, dict):
         owner_username = str(cfg.get("owner_username") or "").strip()
@@ -108,6 +113,7 @@ def register(context):
         account,
         mode=mode,
         owner_username=owner_username or account or "owner",
+        allow_remote_otp=allow_remote_otp,
         session_service=session_svc,
         context=context,
     )
@@ -186,6 +192,7 @@ class Pilot:
         *,
         mode="pilot",
         owner_username="owner",
+        allow_remote_otp=False,
         session_service=None,
         context=None,
     ):
@@ -197,6 +204,7 @@ class Pilot:
         self.owner, self.account = owner, account
         self.mode = mode
         self.owner_username = owner_username
+        self.allow_remote_otp = bool(allow_remote_otp)
         self.context = context
         if session_service is None:
             from lite_agent.services.user_session import UserSessionService
@@ -207,6 +215,9 @@ class Pilot:
         self.start_hits = {}
         self.end_urls = {}
         self.idp_checks = {}
+        self._discovery_cache = None
+        self._jwks_cache = {}
+        self._jwks_last_force_refresh = -JWKS_MIN_REFRESH_GAP
         self.idp_introspect_enabled = True
         self._monitor_started = False
         self._startup_cleanup_done = False
@@ -294,8 +305,9 @@ class Pilot:
                           cookies=[cookie(FLOW, "", 0)])
                 else:
                     reply(h, 403)
-            except (ValueError, KeyError, TypeError, self.jwt.PyJWTError):
+            except (ValueError, KeyError, TypeError, self.jwt.PyJWTError) as exc:
                 if action == self.callback:
+                    logger.warning("OIDC passkey callback rejected (%s)", type(exc).__name__)
                     reply(h, 303, location="/login.html?passkey=failed",
                           cookies=[cookie(FLOW, "", 0)])
                 else:
@@ -321,8 +333,12 @@ class Pilot:
         with self.lock:
             self.prune()
             hits = self.start_hits.get(ip, [])
-            if len(hits) >= START_RATE_LIMIT or (ip not in self.start_hits and len(self.start_hits) >= 2048):
+            if len(hits) >= START_RATE_LIMIT:
                 return False
+            if ip not in self.start_hits and len(self.start_hits) >= START_MAX_TRACKED_IPS:
+                # Evict the stalest IP entry so spoofed/bursty sources cannot DoS new legitimate IPs.
+                oldest_ip = min(self.start_hits, key=lambda k: self.start_hits[k][-1])
+                self.start_hits.pop(oldest_ip, None)
             hits.append(now)
             self.start_hits[ip] = hits
         return True
@@ -538,18 +554,50 @@ class Pilot:
         t = threading.Thread(target=_loop, name="mail-oidc-idp-monitor", daemon=True)
         t.start()
 
-    def discover(self):
+    def discover(self, *, force=False):
+        now_mono = time.monotonic()
+        if not force:
+            with self.lock:
+                cached = self._discovery_cache
+                if cached is not None and now_mono < cached[0]:
+                    return cached[1]
         doc = self.request(ISSUER + "/.well-known/openid-configuration")
         require(doc["issuer"] == ISSUER)
+        # Only cache discovery docs that carry the required core endpoints so a transient
+        # partial response cannot poison the cache.
+        if all(doc.get(k) for k in ("authorization_endpoint", "token_endpoint", "jwks_uri", "introspection_endpoint")):
+            with self.lock:
+                self._discovery_cache = (time.monotonic() + DISCOVERY_CACHE_TTL, doc)
         return doc
+
+    def _get_jwks(self, jwks_uri, *, force=False):
+        now_mono = time.monotonic()
+        with self.lock:
+            cached = self._jwks_cache.get(jwks_uri)
+            if not force and cached is not None and now_mono < cached[0]:
+                return cached[1]
+            if force and cached is not None and (now_mono - self._jwks_last_force_refresh) < JWKS_MIN_REFRESH_GAP:
+                return cached[1]
+        keys = self.request(jwks_uri)["keys"]
+        refreshed_mono = time.monotonic()
+        with self.lock:
+            self._jwks_cache[jwks_uri] = (refreshed_mono + JWKS_CACHE_TTL, keys)
+            if force:
+                self._jwks_last_force_refresh = refreshed_mono
+        return keys
 
     def verify(self, doc, token):
         header = self.jwt.get_unverified_header(token)
         alg = header["alg"]
         require(alg in ("RS256", "ES256", "EdDSA") and header.get("kid"))
-        keys = self.request(endpoint(doc, "jwks_uri"))["keys"]
+        jwks_uri = endpoint(doc, "jwks_uri")
+        keys = self._get_jwks(jwks_uri, force=False)
         candidates = [k for k in keys if k.get("kid") == header["kid"]
                       and k.get("use", "sig") == "sig" and k.get("alg", alg) == alg]
+        if not candidates:
+            keys = self._get_jwks(jwks_uri, force=True)
+            candidates = [k for k in keys if k.get("kid") == header["kid"]
+                          and k.get("use", "sig") == "sig" and k.get("alg", alg) == alg]
         require(len(candidates) == 1)
         key = self.jwt.PyJWK.from_dict(candidates[0])
         require(key.algorithm_name == alg)
@@ -573,9 +621,14 @@ class Pilot:
             self.flows[browser] = dict(state=state, nonce=nonce, verifier=verifier,
                                        until=time.monotonic() + WINDOW, started=int(time.time()),
                                        generation=self.generation)
+        # Omit prompt=login and use max_age=WINDOW instead of max_age=0: Pocket ID v3.2.0
+        # treats any post-approval delay (>0s) after cross-device REMOTE_SIGN_IN as stale
+        # under max_age=0 and flips reauthentication_required=1, trapping PCs without local
+        # WebAuthn. Callback still strictly enforces auth_time >= flow["started"] - AUTH_TIME_SKEW
+        # so a pre-existing IdP session cannot silently bypass login.
         params = dict(client_id=self.client_id, redirect_uri=CALLBACK, response_type="code",
                       response_mode="query", scope="openid profile", state=state, nonce=nonce,
-                      code_challenge=challenge, code_challenge_method="S256", prompt="login", max_age=0)
+                      code_challenge=challenge, code_challenge_method="S256", max_age=WINDOW)
         reply(h, 303, location=url + "?" + urlencode(params), cookies=[cookie(FLOW, browser, WINDOW)])
 
     def callback(self, h, parsed):
@@ -593,12 +646,36 @@ class Pilot:
             client_id=self.client_id, client_secret=self.secret, code_verifier=flow["verifier"]))
         claims = self.verify(doc, token["id_token"])
         now_wall = time.time()
+        amr = claims.get("amr")
+        auth_time = claims.get("auth_time")
+        has_sid = "sid" in claims
+        idp_sid = claims.get("sid") if has_sid else None
         require(claims["sub"] == self.owner and claims["nonce"] == flow["nonce"]
-                and isinstance(claims["sid"], str) and claims["sid"]
+                and (not has_sid or (isinstance(idp_sid, str) and bool(idp_sid)))
                 and claims.get("azp", self.client_id) == self.client_id
-                and isinstance(claims["amr"], list) and "phr" in claims["amr"]
-                and (flow["started"] - AUTH_TIME_SKEW) <= claims["auth_time"] <= (now_wall + AUTH_TIME_SKEW)
+                and isinstance(amr, list)
+                and isinstance(auth_time, (int, float)) and not isinstance(auth_time, bool)
+                and (flow["started"] - AUTH_TIME_SKEW) <= auth_time <= (now_wall + AUTH_TIME_SKEW)
                 and "events" not in claims)
+        if "phr" in amr:
+            session_lifetime = LIFETIME
+            device_name = "passkey-qr-browser"
+        elif "otp" in amr and self.allow_remote_otp:
+            # Explicit opt-in (MAIL_OIDC_ALLOW_REMOTE_OTP=1) for Pocket ID v3.2.0 Bluetooth-free
+            # cross-device REMOTE_SIGN_IN. Only enable when Email/Admin one-time login codes are
+            # disabled and 403-blocked. Enforce a stricter 30-minute absolute lifetime cap.
+            session_lifetime = OTP_LIFETIME
+            device_name = "remote-approved-browser"
+        else:
+            raise ValueError("unsupported amr")
+        # Pocket ID omits the `sid` claim when the user selects "Don't stay signed in"
+        # (ephemeral unremembered browser session). Keep it capped at OTP_LIFETIME (30 min)
+        # while still enforcing 15s introspect, 15m idle timeout, and sub-only global BCL.
+        if idp_sid is None:
+            session_lifetime = min(session_lifetime, OTP_LIFETIME)
+            device_id = f"oidc:ephem:{secrets.token_hex(6)}"
+        else:
+            device_id = f"oidc:{idp_sid[:16]}"
         end = endpoint(doc, "end_session_endpoint")
         # Require introspection_endpoint and access_token unconditionally so no unmonitored OIDC session can be minted.
         introspect_url = endpoint(doc, "introspection_endpoint")
@@ -627,14 +704,14 @@ class Pilot:
                     self.end_urls.pop(prev_sess["session_id"], None)
             created = svc.create_session(
                 self.owner_username,
-                device_id=f"oidc:{claims['sid'][:16]}",
-                device_name="passkey-qr-browser",
+                device_id=device_id,
+                device_name=device_name,
                 remember_me=False,
                 scopes=[session_scope],
-                access_ttl=LIFETIME,
+                access_ttl=session_lifetime,
                 idle_ttl=IDLE,
                 auth_method="oidc_passkey",
-                idp_sid=claims["sid"],
+                idp_sid=idp_sid,
                 csrf_token=csrf_token,
                 now=int(now_wall),
             )
@@ -655,7 +732,7 @@ class Pilot:
         self._ensure_idp_monitor()
         dest = "/" if self.mode == "full" else "/passkey.html"
         reply(h, 303, location=dest, cookies=[
-            cookie(FLOW, "", 0), cookie(SESSION, created["session_token"], LIFETIME)])
+            cookie(FLOW, "", 0), cookie(SESSION, created["session_token"], session_lifetime)])
 
     def _current_session(self, h, *, touch=False):
         key = read_cookie(h, SESSION)

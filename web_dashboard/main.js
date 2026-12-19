@@ -99,9 +99,29 @@
 
     if (typeof window === 'undefined' || !origFetch) return;
     window.fetch = async function (input, init) {
-        const url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
-        const isPasskeyInternal = url.startsWith('/agent/api/v1/auth/passkey/');
-        const isAgentApi = url.startsWith('/agent/api/') && !url.startsWith('/agent/api/v1/auth');
+        const rawUrl = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+        let pathname = '';
+        let sameOrigin = false;
+        if (rawUrl) {
+            const baseOrigin = (window.location && window.location.origin && window.location.origin !== 'null')
+                ? window.location.origin
+                : '';
+            if (rawUrl.startsWith('/') && !rawUrl.startsWith('//')) {
+                sameOrigin = true;
+                pathname = rawUrl.split(/[?#]/, 1)[0];
+            } else if (typeof URL === 'function' && baseOrigin) {
+                try {
+                    const parsed = new URL(rawUrl, baseOrigin);
+                    sameOrigin = parsed.origin === baseOrigin;
+                    pathname = parsed.pathname;
+                } catch (_) {
+                    sameOrigin = false;
+                    pathname = '';
+                }
+            }
+        }
+        const isPasskeyInternal = sameOrigin && pathname.startsWith('/agent/api/v1/auth/passkey/');
+        const isAgentApi = sameOrigin && pathname.startsWith('/agent/api/') && !pathname.startsWith('/agent/api/v1/auth');
         let nextInit = init;
         if (isAgentApi) {
             if (!hasLegacy() && window.__passkeyReady) {
@@ -124,7 +144,7 @@
             }
         }
         const resp = await origFetch(input, nextInit);
-        if ((isAgentApi || (isPasskeyInternal && url.endsWith('/session'))) && resp.status === 401
+        if ((isAgentApi || (isPasskeyInternal && pathname.endsWith('/session'))) && resp.status === 401
                 && !window.location.pathname.endsWith('/login.html')) {
             window.__passkeyAuth.active = false;
             window.__passkeyAuth.csrf = '';
