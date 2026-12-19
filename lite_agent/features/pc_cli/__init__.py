@@ -94,9 +94,18 @@ def register(context: Any) -> None:
                     except Exception:
                         pass
             if session_service.is_available():
-                session_resolver = lambda tok: session_service.verify_access_token(
-                    tok, required_scope="user:general", touch=False
-                )[0]
+                def _resolve_ws_session(tok):
+                    sess = session_service.verify_access_token(
+                        tok, required_scope="user:general", touch=False
+                    )[0]
+                    if not sess:
+                        return None
+                    guard = getattr(agent, "mail_oidc_guard", None) if agent is not None else None
+                    if sess.get("auth_method") == "oidc_passkey":
+                        if guard is None or not guard(sess, token=tok, svc=session_service):
+                            return None
+                    return sess
+                session_resolver = _resolve_ws_session
                 session_verifier = lambda tok: bool(session_resolver(tok))
         except Exception as e:
             logger.warning(f"PC CLI WebSocket 会话鉴权初始化失败，将回退静态 Token 鉴权: {e}")

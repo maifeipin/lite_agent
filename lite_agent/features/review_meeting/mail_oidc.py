@@ -11,20 +11,25 @@ guest_token, meeting invite tokens) remain completely untouched.
 import base64
 import hashlib
 import json
+import logging
 import os
 import secrets
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+logger = logging.getLogger("features.review_meeting.mail_oidc")
+
 ISSUER = "https://auth.maifeipin.com"
 ORIGIN = "https://mail.maifeipin.com"
 ROOT = "/api/v1/auth/passkey"
 CALLBACK = ORIGIN + "/agent" + ROOT + "/callback"
+POST_LOGOUT_REDIRECT = ORIGIN + "/login.html"
 FLOW = "__Host-mail-flow"
 SESSION = "__Host-mail-session"
 EVENT = "http://schemas.openid.net/event/backchannel-logout"
@@ -32,6 +37,12 @@ IDLE, LIFETIME, WINDOW = 900, 7200, 300
 AUTH_TIME_SKEW = 5
 START_RATE_LIMIT = 20
 START_RATE_WINDOW = 60
+IDP_CHECK_INTERVAL = 15
+IDP_OUTAGE_GRACE = 60
+
+
+class FlowExpiredError(ValueError):
+    """Raised when the one-time OIDC authorization flow is missing or expired."""
 
 
 def _resolve_session_service(context, handler=None):
@@ -100,6 +111,12 @@ def register(context):
         session_service=session_svc,
         context=context,
     )
+    agent = getattr(context, "agent", None)
+    if agent is not None:
+        try:
+            agent.mail_oidc_guard = pilot.authorize_oidc_session
+        except Exception:
+            pass
     routes = [
         ("GET", ROOT + "/status", pilot.status),
         ("POST", ROOT + "/start", pilot.start),
@@ -189,7 +206,72 @@ class Pilot:
         self.flows = {}
         self.start_hits = {}
         self.end_urls = {}
+        self.idp_checks = {}
+        self.idp_introspect_enabled = True
+        self._monitor_started = False
+        self._startup_cleanup_done = False
         self.generation = 0
+        # Revoke any persisted oidc_passkey sessions from before process restart
+        # because their in-memory IdP introspection access tokens are gone.
+        self._revoke_stale_oidc_sessions_on_startup()
+
+    def _revoke_stale_oidc_sessions_on_startup(self):
+        svc = self._sessions_svc()
+        if svc is None or not hasattr(svc, "_connection"):
+            self._startup_cleanup_done = False
+            logger.error("Startup OIDC cleanup unavailable: session service missing _connection; blocking all OIDC sessions")
+            return False
+        current_time = int(time.time())
+        revoked_sids = []
+        try:
+            with svc._connection() as conn:
+                with conn:
+                    rows = conn.execute(
+                        "SELECT DISTINCT session_id FROM user_sessions "
+                        "WHERE auth_method = 'oidc_passkey' AND revoked_at IS NULL"
+                    ).fetchall()
+                    revoked_sids = [str(r["session_id"]) for r in rows]
+                    for sid in revoked_sids:
+                        conn.execute(
+                            "UPDATE user_sessions SET revoked_at = ? "
+                            "WHERE session_id = ? AND revoked_at IS NULL",
+                            (current_time, sid),
+                        )
+                        conn.execute(
+                            "UPDATE user_refresh_tokens SET revoked_at = ? "
+                            "WHERE session_id = ? AND revoked_at IS NULL",
+                            (current_time, sid),
+                        )
+        except Exception as exc:
+            self._startup_cleanup_done = False
+            logger.error(
+                "Startup revocation of stale oidc_passkey sessions failed; blocking all OIDC sessions until cleanup succeeds: %s",
+                exc,
+            )
+            return False
+        self._startup_cleanup_done = True
+        ws = self._ws_server()
+        if revoked_sids and ws is not None and hasattr(ws, "kick_sessions"):
+            ws.kick_sessions(session_ids=revoked_sids, auth_method="oidc_passkey")
+        return True
+
+    def authorize_oidc_session(self, session, token=None, *, svc=None, ws=None):
+        """Shared runtime guard for API, review meetings, and WebSocket."""
+        if not isinstance(session, dict) or session.get("auth_method") != "oidc_passkey":
+            return True
+        if not self._startup_cleanup_done:
+            self._revoke_stale_oidc_sessions_on_startup()
+            # Fail closed on the request that observes an uncleaned startup state.
+            return False
+        sid = str(session.get("session_id") or "")
+        if not sid:
+            return False
+        ok = self._verify_idp_liveness(sid, svc=svc, ws=ws, force=False)
+        if not ok and token:
+            target_svc = svc or self._sessions_svc()
+            if target_svc is not None:
+                target_svc.revoke_session(token=token, now=int(time.time()))
+        return ok
 
     def _sessions_svc(self, h=None):
         return _resolve_session_service(self.context, h) or self.session_service
@@ -206,6 +288,12 @@ class Pilot:
                 if h.command == "POST" and action != self.backchannel:
                     require(h.headers.get("Origin") == ORIGIN)
                 action(h, parsed)
+            except FlowExpiredError:
+                if action == self.callback:
+                    reply(h, 303, location="/login.html?passkey=expired",
+                          cookies=[cookie(FLOW, "", 0)])
+                else:
+                    reply(h, 403)
             except (ValueError, KeyError, TypeError, self.jwt.PyJWTError):
                 if action == self.callback:
                     reply(h, 303, location="/login.html?passkey=failed",
@@ -244,6 +332,211 @@ class Pilot:
                                  timeout=5, follow_redirects=False, trust_env=False)
         resp.raise_for_status()
         return resp.json()
+
+    def request_introspect(self, url, access_token, timeout=5.0):
+        resp = self.http.request(
+            "POST",
+            url,
+            data={"token": access_token, "token_type_hint": "access_token"},
+            auth=(self.client_id, self.secret),
+            timeout=timeout,
+            follow_redirects=False,
+            trust_env=False,
+        )
+        data = resp.json() if resp.status_code == 200 else None
+        return resp.status_code, data
+
+    @staticmethod
+    def _cancel_timer(entry):
+        timer = entry.get("timer") if isinstance(entry, dict) else None
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+
+    def _hard_deadline(self, entry):
+        base = float(entry["last_ok_mono"]) + IDP_OUTAGE_GRACE
+        dl = entry.get("deadline_mono")
+        return min(base, float(dl)) if dl is not None else base
+
+    def _schedule_deadline_timer_locked(self, session_id, entry):
+        self._cancel_timer(entry)
+        hard_dl = self._hard_deadline(entry)
+        delay = max(0.0, hard_dl - time.monotonic())
+        expected_tok = entry.get("access_token")
+
+        def _fire():
+            should_revoke = False
+            entry_copy = None
+            with self.lock:
+                cur = self.idp_checks.get(session_id)
+                if cur is None or cur.get("access_token") != expected_tok:
+                    return
+                if time.monotonic() >= self._hard_deadline(cur):
+                    should_revoke = True
+                    entry_copy = dict(cur)
+                else:
+                    self._schedule_deadline_timer_locked(session_id, cur)
+            if should_revoke and entry_copy is not None:
+                self._revoke_idp_session(session_id, entry_copy)
+
+        t = threading.Timer(delay, _fire)
+        t.daemon = True
+        entry["timer"] = t
+        t.start()
+
+    def _revoke_idp_session(self, session_id, entry, svc=None, ws=None):
+        svc = svc or self._sessions_svc()
+        ws = ws or self._ws_server()
+        tok = entry.get("session_token") if isinstance(entry, dict) else None
+        if tok and svc is not None:
+            svc.revoke_session(token=tok, now=int(time.time()))
+        with self.lock:
+            old = self.idp_checks.pop(session_id, None)
+            self.end_urls.pop(session_id, None)
+        self._cancel_timer(old)
+        self._cancel_timer(entry)
+        if ws is not None and hasattr(ws, "kick_sessions"):
+            ws.kick_sessions(session_ids=[session_id], auth_method="oidc_passkey")
+
+    def _drop_in_memory_session(self, session_id):
+        with self.lock:
+            old = self.idp_checks.pop(session_id, None)
+            self.end_urls.pop(session_id, None)
+        self._cancel_timer(old)
+
+    def _verify_idp_liveness(self, session_id, *, svc=None, ws=None, force=False):
+        if not self._startup_cleanup_done:
+            return False
+        svc = svc or self._sessions_svc()
+        now_mono = time.monotonic()
+        now_wall = int(time.time())
+        with self.lock:
+            entry = self.idp_checks.get(session_id)
+            if entry is None:
+                # Fail closed if in-memory introspection state is missing.
+                return False
+            entry_copy = dict(entry)
+            hard_dl = self._hard_deadline(entry)
+            deadline = entry.get("deadline_mono")
+            last_check = entry.get("last_check_mono", 0)
+
+        # Promptly drop locally expired/revoked sessions without calling the IdP.
+        expires_at_wall = entry_copy.get("expires_at_wall")
+        if expires_at_wall is not None and now_wall >= int(expires_at_wall):
+            self._drop_in_memory_session(session_id)
+            return False
+        local_tok = entry_copy.get("session_token")
+        if local_tok and svc is not None:
+            local_sess, _ = svc.verify_access_token(
+                local_tok, required_scope=None, touch=False, now=now_wall
+            )
+            if not local_sess:
+                self._drop_in_memory_session(session_id)
+                return False
+
+        # Enforce unconditional hard deadline before any I/O (covers first slow call & sweep gaps).
+        if now_mono >= hard_dl:
+            self._revoke_idp_session(session_id, entry_copy, svc=svc, ws=ws)
+            return False
+        if not force and deadline is None and (now_mono - last_check) < IDP_CHECK_INTERVAL:
+            return True
+
+        timeout = max(0.1, min(5.0, hard_dl - now_mono))
+        attempt_started = now_mono
+        try:
+            status_code, data = self.request_introspect(
+                entry_copy["introspect_url"],
+                entry_copy["access_token"],
+                timeout=timeout,
+            )
+        except Exception:
+            now_after = time.monotonic()
+            should_revoke = False
+            with self.lock:
+                cur = self.idp_checks.get(session_id)
+                if cur is None or cur.get("access_token") != entry_copy["access_token"]:
+                    return False
+                if cur.get("deadline_mono") is None:
+                    cur["deadline_mono"] = min(attempt_started + IDP_OUTAGE_GRACE, float(cur["last_ok_mono"]) + IDP_OUTAGE_GRACE)
+                cur["last_check_mono"] = now_after
+                should_revoke = now_after >= self._hard_deadline(cur)
+                if not should_revoke:
+                    self._schedule_deadline_timer_locked(session_id, cur)
+            if should_revoke:
+                self._revoke_idp_session(session_id, entry_copy, svc=svc, ws=ws)
+                return False
+            return True
+
+        now_after = time.monotonic()
+        if status_code == 200 and isinstance(data, dict) and data.get("active") is True:
+            late_expired = False
+            with self.lock:
+                cur = self.idp_checks.get(session_id)
+                if cur is None or cur.get("access_token") != entry_copy["access_token"]:
+                    return False
+                # Never allow a late response returning at/after hard deadline to resurrect the session.
+                if now_after >= self._hard_deadline(cur):
+                    late_expired = True
+                else:
+                    cur["deadline_mono"] = None
+                    cur["last_ok_mono"] = now_after
+                    cur["last_check_mono"] = now_after
+                    self._schedule_deadline_timer_locked(session_id, cur)
+            if late_expired:
+                self._revoke_idp_session(session_id, entry_copy, svc=svc, ws=ws)
+                return False
+            return True
+
+        if status_code in (401, 403) or status_code == 200:
+            self._revoke_idp_session(session_id, entry_copy, svc=svc, ws=ws)
+            return False
+
+        # Transient 5xx / unexpected status shares the same absolute monotonic deadline.
+        should_revoke = False
+        with self.lock:
+            cur = self.idp_checks.get(session_id)
+            if cur is None or cur.get("access_token") != entry_copy["access_token"]:
+                return False
+            if cur.get("deadline_mono") is None:
+                cur["deadline_mono"] = min(attempt_started + IDP_OUTAGE_GRACE, float(cur["last_ok_mono"]) + IDP_OUTAGE_GRACE)
+            cur["last_check_mono"] = now_after
+            should_revoke = now_after >= self._hard_deadline(cur)
+            if not should_revoke:
+                self._schedule_deadline_timer_locked(session_id, cur)
+        if should_revoke:
+            self._revoke_idp_session(session_id, entry_copy, svc=svc, ws=ws)
+            return False
+        return True
+
+    def sweep_idp_liveness(self, *, force=False):
+        with self.lock:
+            sids = list(self.idp_checks.keys())
+        if not sids:
+            return
+        if len(sids) == 1:
+            self._verify_idp_liveness(sids[0], force=force)
+            return
+        with ThreadPoolExecutor(max_workers=min(8, len(sids))) as pool:
+            list(pool.map(lambda sid: self._verify_idp_liveness(sid, force=force), sids))
+
+    def _ensure_idp_monitor(self):
+        with self.lock:
+            if self._monitor_started:
+                return
+            self._monitor_started = True
+
+        def _loop():
+            while True:
+                time.sleep(IDP_CHECK_INTERVAL)
+                try:
+                    self.sweep_idp_liveness(force=True)
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=_loop, name="mail-oidc-idp-monitor", daemon=True)
+        t.start()
 
     def discover(self):
         doc = self.request(ISSUER + "/.well-known/openid-configuration")
@@ -291,7 +584,9 @@ class Pilot:
         with self.lock:
             self.prune()
             flow = self.flows.pop(browser, None)
-        require(flow and "error" not in query and secrets.compare_digest(flow["state"], one(query, "state")))
+        if not flow:
+            raise FlowExpiredError("authorization flow missing or expired")
+        require("error" not in query and secrets.compare_digest(flow["state"], one(query, "state")))
         doc = self.discover()
         token = self.request(endpoint(doc, "token_endpoint"), dict(
             grant_type="authorization_code", code=one(query, "code"), redirect_uri=CALLBACK,
@@ -305,6 +600,12 @@ class Pilot:
                 and (flow["started"] - AUTH_TIME_SKEW) <= claims["auth_time"] <= (now_wall + AUTH_TIME_SKEW)
                 and "events" not in claims)
         end = endpoint(doc, "end_session_endpoint")
+        # Require introspection_endpoint and access_token unconditionally so no unmonitored OIDC session can be minted.
+        introspect_url = endpoint(doc, "introspection_endpoint")
+        idp_access_token = token.get("access_token") if isinstance(token, dict) else None
+        require(isinstance(idp_access_token, str) and bool(idp_access_token.strip()))
+        if not self._startup_cleanup_done and not self._revoke_stale_oidc_sessions_on_startup():
+            raise sqlite3.OperationalError("OIDC startup cleanup incomplete")
         svc = self._sessions_svc(h)
         prev_tok = read_cookie(h, SESSION)
         csrf_token = secrets.token_urlsafe(32)
@@ -313,9 +614,17 @@ class Pilot:
         # Hold self.lock across generation check, session creation, and end_url registration
         # so a concurrent sub-only global backchannel logout cannot race between check and insert.
         with self.lock:
-            require(time.monotonic() < flow["until"] and flow["generation"] == self.generation)
+            if time.monotonic() >= flow["until"]:
+                raise FlowExpiredError("authorization flow expired")
+            require(flow["generation"] == self.generation)
             if prev_tok:
+                prev_sess, _ = svc.verify_access_token(
+                    prev_tok, required_scope=None, touch=False, now=int(now_wall)
+                )
                 svc.revoke_session(token=prev_tok, now=int(now_wall))
+                if prev_sess and prev_sess.get("session_id"):
+                    self._cancel_timer(self.idp_checks.pop(prev_sess["session_id"], None))
+                    self.end_urls.pop(prev_sess["session_id"], None)
             created = svc.create_session(
                 self.owner_username,
                 device_id=f"oidc:{claims['sid'][:16]}",
@@ -329,7 +638,21 @@ class Pilot:
                 csrf_token=csrf_token,
                 now=int(now_wall),
             )
+            now_mono = time.monotonic()
+            entry = {
+                "access_token": idp_access_token,
+                "introspect_url": introspect_url,
+                "session_token": created["session_token"],
+                "expires_at_wall": created["expires_at"],
+                "last_ok_mono": now_mono,
+                "last_check_mono": now_mono,
+                "deadline_mono": None,
+                "timer": None,
+            }
             self.end_urls[created["session_id"]] = end
+            self.idp_checks[created["session_id"]] = entry
+            self._schedule_deadline_timer_locked(created["session_id"], entry)
+        self._ensure_idp_monitor()
         dest = "/" if self.mode == "full" else "/passkey.html"
         reply(h, 303, location=dest, cookies=[
             cookie(FLOW, "", 0), cookie(SESSION, created["session_token"], LIFETIME)])
@@ -344,6 +667,8 @@ class Pilot:
             key, required_scope=required_scope, touch=touch, now=int(time.time())
         )
         if not session or session.get("auth_method") != "oidc_passkey":
+            return None, None
+        if not self.authorize_oidc_session(session, token=key, svc=svc, ws=self._ws_server(h)):
             return None, None
         return key, session
 
@@ -390,15 +715,21 @@ class Pilot:
             svc.revoke_session(token=key, now=int(time.time()))
             with self.lock:
                 end = self.end_urls.pop(session["session_id"], None)
+                old_chk = self.idp_checks.pop(session["session_id"], None)
+            self._cancel_timer(old_chk)
             ws = self._ws_server(h)
             if ws is not None and hasattr(ws, "kick_sessions"):
                 ws.kick_sessions(session_ids=[session["session_id"]], auth_method="oidc_passkey")
+        logout_params = urlencode({
+            "client_id": self.client_id,
+            "post_logout_redirect_uri": POST_LOGOUT_REDIRECT,
+        })
         if end:
-            location = end + "?" + urlencode({"client_id": self.client_id})
+            location = end + "?" + logout_params
         elif session:
             try:
                 end = endpoint(self.discover(), "end_session_endpoint")
-                location = end + "?" + urlencode({"client_id": self.client_id})
+                location = end + "?" + logout_params
             except Exception:
                 location = "/login.html"
         else:
@@ -432,6 +763,7 @@ class Pilot:
             with self.lock:
                 for rs in revoked_sids:
                     self.end_urls.pop(rs, None)
+                    self._cancel_timer(self.idp_checks.pop(rs, None))
             if ws is not None and hasattr(ws, "kick_sessions"):
                 ws.kick_sessions(session_ids=revoked_sids, idp_sids=[sid], auth_method="oidc_passkey")
         else:
@@ -447,6 +779,10 @@ class Pilot:
                 require(accepted)
                 self.generation += 1
                 self.end_urls.clear()
+                old_checks = list(self.idp_checks.values())
+                self.idp_checks.clear()
+            for chk in old_checks:
+                self._cancel_timer(chk)
             if ws is not None and hasattr(ws, "kick_sessions"):
                 ws.kick_sessions(
                     session_ids=revoked_sids,

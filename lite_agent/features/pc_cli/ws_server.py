@@ -427,7 +427,11 @@ class PcCliWsServer:
             bearer_tok = _extract_bearer(headers)
             cookie_tok = "" if explicit_token_mode else _extract_cookie(headers)
             pre_auth_token = bearer_tok or cookie_tok
-            pre_session = self._resolve_client_auth(pre_auth_token) if pre_auth_token else None
+            pre_session = (
+                await asyncio.to_thread(self._resolve_client_auth, pre_auth_token)
+                if pre_auth_token
+                else None
+            )
             await self._serve_client(
                 conn,
                 pre_authed=(pre_session is not None),
@@ -587,11 +591,12 @@ class PcCliWsServer:
                     return
                 if self.session_info_resolver is None:
                     return
+                attempt_started = time.monotonic()
                 try:
-                    still_valid = self.session_info_resolver(token_in_use)
+                    still_valid = await asyncio.to_thread(self.session_info_resolver, token_in_use)
                 except Exception:
                     if first_failure is None:
-                        first_failure = time.monotonic()
+                        first_failure = attempt_started
                     if time.monotonic() - first_failure >= self.outage_grace_sec:
                         await conn.close(4001, "session_check_timeout")
                         return
@@ -608,7 +613,11 @@ class PcCliWsServer:
                     return
                 msg = json.loads(raw)
                 token_in_use = str(msg.get("token") or "")
-                resolved = self._resolve_client_auth(token_in_use) if msg.get("type") == "auth" else None
+                resolved = (
+                    await asyncio.to_thread(self._resolve_client_auth, token_in_use)
+                    if msg.get("type") == "auth"
+                    else None
+                )
                 if resolved is None:
                     await conn.send_json({"type": "auth.error", "error": "Unauthorized"})
                     return

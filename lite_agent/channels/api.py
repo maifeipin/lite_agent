@@ -142,6 +142,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             elif session_service:
                 verified, reason = session_service.verify_access_token(token, required_scope="user:general")
                 if verified:
+                    oidc_guard = getattr(api_srv, "mail_oidc_guard", None) or getattr(getattr(api_srv, "agent", None), "mail_oidc_guard", None)
+                    if verified.get("auth_method") == "oidc_passkey":
+                        if oidc_guard is None or not oidc_guard(verified, token=token, svc=session_service):
+                            self.send_error(401, "Token expired or revoked")
+                            return False
                     self.is_guest = False
                     self.user_session = verified
                     return True
@@ -198,6 +203,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             else:
                 self.send_error(403, "Forbidden")
             return False
+        oidc_guard = getattr(api_srv, "mail_oidc_guard", None) or getattr(getattr(api_srv, "agent", None), "mail_oidc_guard", None)
+        if verified.get("auth_method") == "oidc_passkey":
+            if oidc_guard is None or not oidc_guard(verified, token=cookie_tok, svc=session_service):
+                self.send_error(401, "Token expired or revoked")
+                return False
 
         if method in ("POST", "PATCH", "PUT", "DELETE"):
             expected_csrf = str(verified.get("csrf_token") or "")

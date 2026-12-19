@@ -24,6 +24,16 @@ async function test() {
         assert.equal(button.hidden, !enabled);
         if (enabled && mode === 'full') assert.match(label.textContent, /Dashboard/);
     }
+    // Verify expired authorization flow renders clear re-scan message
+    const errNode = {textContent: ''};
+    const passkeyWrap = Object.assign(element(), {querySelector: () => ({textContent: ''})});
+    vm.runInNewContext(login.match(/<script>([\s\S]*?)<\/script>/)[1], {
+        fetch: async () => ({ok: false, json: async () => ({})}),
+        document: {getElementById: id => id === 'passkey' ? passkeyWrap : (id === 'error-msg' ? errNode : {addEventListener() {}})},
+        URLSearchParams, location: {search: '?passkey=expired'}, sessionStorage: {getItem: () => null}
+    });
+    await tick();
+    assert.equal(errNode.textContent, '登录授权已过期，请重新发起手机扫码登录。');
     // Verify meeting_api.js uses same-origin cookie + CSRF in passkey mode (never edge.maifeipin.com)
     const meetingCalls = [];
     let meetingRedirect = '';

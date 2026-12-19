@@ -131,8 +131,11 @@
                     wrap.hidden = false;
                 }
             }).catch(() => {});
-        if (new URLSearchParams(location.search).get('passkey') === 'failed') {
-            errEl.textContent = '扫码登录未完成，请重新发起或联系管理员确认账户权限。';
+        const passkeyErr = new URLSearchParams(location.search).get('passkey');
+        if (passkeyErr === 'expired') {
+            errEl.textContent = '登录授权已过期，请重新发起手机扫码登录。';
+        } else if (passkeyErr === 'failed') {
+            errEl.textContent = '扫码登录未完成或授权已失效，请重新点击下方按钮发起手机扫码登录。';
         }
 
         // 如果已有有效 session，直接跳转

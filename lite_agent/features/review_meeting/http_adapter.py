@@ -85,6 +85,10 @@ def review_admin(http_handler: Any) -> bool:
         if session_service:
             session, _ = session_service.verify_access_token(bearer, required_scope="user:general")
             if session:
+                oidc_guard = getattr(api, "mail_oidc_guard", None) or getattr(getattr(api, "agent", None), "mail_oidc_guard", None)
+                if session.get("auth_method") == "oidc_passkey":
+                    if oidc_guard is None or not oidc_guard(session, token=bearer, svc=session_service):
+                        return False
                 return True
         db_path = Path(os.environ.get('REVIEW_MEETING_DB', room.DEFAULT_DB))
         try:
@@ -127,6 +131,10 @@ def review_admin(http_handler: Any) -> bool:
             )
             if not session:
                 return False
+            oidc_guard = getattr(api, "mail_oidc_guard", None) or getattr(getattr(api, "agent", None), "mail_oidc_guard", None)
+            if session.get("auth_method") == "oidc_passkey":
+                if oidc_guard is None or not oidc_guard(session, token=cookie_tok, svc=session_service):
+                    return False
             if method in ("POST", "PATCH", "PUT", "DELETE"):
                 expected_csrf = str(session.get("csrf_token") or "")
                 supplied_csrf = str(http_handler.headers.get("X-Mail-CSRF") or "")

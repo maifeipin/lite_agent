@@ -73,6 +73,12 @@ class MailPilotTest(unittest.TestCase):
         provider = patch.object(oidc.Pilot, 'request', self.provider)
         provider.start()
         self.addCleanup(provider.stop)
+        intro = patch.object(oidc.Pilot, 'request_introspect', lambda *_a, **_kw: (200, {'active': True}))
+        intro.start()
+        self.addCleanup(intro.stop)
+        mon = patch.object(oidc.Pilot, '_ensure_idp_monitor', lambda _self: None)
+        mon.start()
+        self.addCleanup(mon.stop)
         oidc.register(self.ctx)
 
     def sign(self, **claims):
@@ -85,7 +91,8 @@ class MailPilotTest(unittest.TestCase):
         if url.endswith('/openid-configuration'):
             return dict(issuer=oidc.ISSUER, authorization_endpoint=oidc.ISSUER+'/authorize',
                         token_endpoint=oidc.ISSUER+'/token', jwks_uri=oidc.ISSUER+'/keys',
-                        end_session_endpoint=oidc.ISSUER+'/logout')
+                        end_session_endpoint=oidc.ISSUER+'/logout',
+                        introspection_endpoint=oidc.ISSUER+'/introspect')
         if url.endswith('/keys'):
             key = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(self.key.public_key()))
             return {'keys': [dict(key, kid='test', alg='ES256')]}
@@ -95,7 +102,7 @@ class MailPilotTest(unittest.TestCase):
         self.assertEqual(base64.urlsafe_b64encode(digest).decode().rstrip('='), self.params['code_challenge'][0])
         claims = dict(nonce=self.params['nonce'][0], auth_time=int(self.wall), amr=['phr'])
         claims.update(self.overrides)
-        return {'id_token': self.sign(**claims)}
+        return {'id_token': self.sign(**claims), 'access_token': 'pilot-idp-at-fixture'}
 
     def call(self, path, cookie='', method='GET', origin=oidc.ORIGIN, csrf='', form=None):
         target = path if path.startswith('/') else '/agent'+oidc.ROOT+'/'+path
@@ -122,7 +129,7 @@ class MailPilotTest(unittest.TestCase):
         path, flow = self.start()
         r = self.call(path, flow)
         self.assertEqual(r.getheader('Location'), '/passkey.html')
-        self.assertEqual(self.call(path, flow).getheader('Location'), '/login.html?passkey=failed')
+        self.assertEqual(self.call(path, flow).getheader('Location'), '/login.html?passkey=expired')
         c = r.headers.get_all('Set-Cookie')[-1]
         for part in ('__Host-mail-session=', 'Secure', 'HttpOnly', 'SameSite=Lax', 'Path=/'):
             self.assertIn(part, c)
@@ -149,9 +156,9 @@ class MailPilotTest(unittest.TestCase):
 
     def test_callback_binding_and_ttl(self):
         path, flow = self.start()
-        self.assertEqual(self.call(path).getheader('Location'), '/login.html?passkey=failed')
+        self.assertEqual(self.call(path).getheader('Location'), '/login.html?passkey=expired')
         self.now = 301
-        self.assertEqual(self.call(path, flow).getheader('Location'), '/login.html?passkey=failed')
+        self.assertEqual(self.call(path, flow).getheader('Location'), '/login.html?passkey=expired')
 
     def test_identity_constraints(self):
         for bad in [dict(sub='stranger'), dict(aud=['other']), dict(iss='https://other.invalid'),
@@ -166,6 +173,11 @@ class MailPilotTest(unittest.TestCase):
         base_wall = self.wall
         sid = self.login()
         sid2 = self.login()
+        # Simulate periodic 15s background introspect keep-alives so healthy sessions reach 15m idle / 2h caps
+        for _ in range(59):
+            self.now += 15
+            self.wall = base_wall + self.now
+            self.assertEqual(self.call('session', sid).status, 200)
         self.now = 899
         self.wall = base_wall + 899
         self.assertEqual(self.call('session', sid).status, 200)
@@ -175,9 +187,22 @@ class MailPilotTest(unittest.TestCase):
         # Rewind clock to sid2 mint time and confirm 2h absolute cap even when actively used
         self.now = 0
         self.wall = base_wall
-        for _ in range(8):
-            self.now += 800
-            self.wall += 800
+        route_handler = self.routes.match("GET", oidc.ROOT + "/session")["handler"]
+        pilot = next(
+            (c.cell_contents if hasattr(c.cell_contents, "idp_checks") else getattr(c.cell_contents, "__self__", None))
+            for c in (route_handler.__closure__ or ())
+            if hasattr(c.cell_contents, "idp_checks") or hasattr(getattr(c.cell_contents, "__self__", None), "idp_checks")
+        )
+        with pilot.lock:
+            for chk in pilot.idp_checks.values():
+                chk["last_ok_mono"] = 0
+                chk["last_check_mono"] = 0
+                chk["deadline_mono"] = None
+        for step in range(1, 9):
+            for _ in range(40):
+                self.now += 20
+                self.wall += 20
+                pilot.sweep_idp_liveness(force=True)
             self.assertEqual(self.call('inbox', sid2).status, 200)
         self.now += 800
         self.wall += 800
@@ -262,6 +287,7 @@ class FullDashboardUnifiedAuthTest(unittest.TestCase):
             auth_token="static-admin-secret-123456",
             user_session_service=self.user_sessions,
             pc_cli_ws_server=self.ws_server,
+            agent=self.agent,
             port=8887,
         )
         self.server = SimpleNamespace(api_server=self.api_server)
@@ -271,6 +297,12 @@ class FullDashboardUnifiedAuthTest(unittest.TestCase):
         prov = patch.object(oidc.Pilot, "request", self.provider)
         prov.start()
         self.addCleanup(prov.stop)
+        intro = patch.object(oidc.Pilot, "request_introspect", lambda *_a, **_kw: (200, {"active": True}))
+        intro.start()
+        self.addCleanup(intro.stop)
+        mon = patch.object(oidc.Pilot, "_ensure_idp_monitor", lambda _self: None)
+        mon.start()
+        self.addCleanup(mon.stop)
 
         self.routes.register(
             "POST",
@@ -435,13 +467,14 @@ class FullDashboardUnifiedAuthTest(unittest.TestCase):
                 token_endpoint=oidc.ISSUER + "/token",
                 jwks_uri=oidc.ISSUER + "/keys",
                 end_session_endpoint=oidc.ISSUER + "/logout",
+                introspection_endpoint=oidc.ISSUER + "/introspect",
             )
         if url.endswith("/keys"):
             key = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(self.key.public_key()))
             return {"keys": [dict(key, kid="test", alg="ES256")]}
         claims = dict(nonce=self.params["nonce"][0], auth_time=int(self.wall), amr=["phr"])
         claims.update(self.overrides)
-        return {"id_token": self.sign(**claims)}
+        return {"id_token": self.sign(**claims), "access_token": "full-idp-at-fixture"}
 
     def call(self, path, *, cookie="", bearer="", method="GET", origin=oidc.ORIGIN, csrf="", sec_fetch="", extra_headers=None, body_obj=None, form=None):
         if form is not None:
@@ -943,3 +976,355 @@ class FullDashboardUnifiedAuthTest(unittest.TestCase):
             self.assertEqual(self.call("/agent/api/v1/mail/recent", cookie=new_cookie).status, 401)
         else:
             self.assertEqual(cb_resp.getheader("Location"), "/login.html?passkey=failed")
+
+    def test_logout_includes_post_logout_redirect_uri(self):
+        sess_cookie, csrf = self.full_login(sid="sid-rp-logout")
+        resp = self.call("/agent/api/v1/auth/passkey/logout", cookie=sess_cookie, method="POST", csrf=csrf)
+        self.assertEqual(resp.status, 200)
+        next_url = json.loads(resp.read())["next"]
+        qs = parse_qs(urlsplit(next_url).query)
+        self.assertEqual(qs["client_id"], ["mail-full"])
+        self.assertEqual(qs["post_logout_redirect_uri"], [oidc.POST_LOGOUT_REDIRECT])
+
+    def test_idp_introspect_revocation_outage_and_restart_fail_closed(self):
+        # Enable introspection_endpoint + access_token on local mock provider
+        def _prov_with_introspect(url, data=None):
+            if url.endswith("/openid-configuration"):
+                return dict(
+                    issuer=oidc.ISSUER,
+                    authorization_endpoint=oidc.ISSUER + "/authorize",
+                    token_endpoint=oidc.ISSUER + "/token",
+                    jwks_uri=oidc.ISSUER + "/keys",
+                    end_session_endpoint=oidc.ISSUER + "/logout",
+                    introspection_endpoint=oidc.ISSUER + "/introspect",
+                )
+            if url.endswith("/keys"):
+                key = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(self.key.public_key()))
+                return {"keys": [dict(key, kid="test", alg="ES256")]}
+            return {"id_token": self.sign(nonce=self.params["nonce"][0], auth_time=int(self.wall), amr=["phr"], sid=self.overrides.get("sid", "sid-i1")), "access_token": "idp-at-fixture-1"}
+
+        state = {"mode": "active"}
+
+        def _introspect(url, access_token, timeout=5.0):
+            if state["mode"] == "error":
+                raise OSError("idp unreachable")
+            if state["mode"] == "inactive":
+                return 200, {"active": False}
+            return 200, {"active": True}
+
+        base_wall = self.wall
+        with patch.object(oidc.Pilot, "request", side_effect=_prov_with_introspect), \
+             patch.object(oidc.Pilot, "request_introspect", side_effect=_introspect), \
+             patch.object(oidc.Pilot, "_ensure_idp_monitor", lambda _self: None):
+            # 1. Immediate {"active": false} revokes session even without Back-Channel Logout
+            c1, _ = self.full_login(sid="sid-intro-inactive")
+            state["mode"] = "active"
+            self.now += 16
+            self.assertEqual(self.call("/agent/api/v1/auth/passkey/session", cookie=c1).status, 200)
+            state["mode"] = "inactive"
+            self.now += 16
+            self.assertEqual(self.call("/agent/api/v1/auth/passkey/session", cookie=c1).status, 401)
+            self.assertEqual(self.call("/agent/api/v1/mail/recent", cookie=c1).status, 401)
+
+            # 2. Monotonic 60s outage deadline revokes session fail-closed
+            c2, _ = self.full_login(sid="sid-intro-outage")
+            c2_start = self.now
+            state["mode"] = "error"
+            self.now = c2_start + 16
+            self.assertEqual(self.call("/agent/api/v1/auth/passkey/session", cookie=c2).status, 200)
+            self.now = c2_start + 59
+            self.assertEqual(self.call("/agent/api/v1/auth/passkey/session", cookie=c2).status, 200)
+            self.now = c2_start + 60
+            self.assertEqual(self.call("/agent/api/v1/auth/passkey/session", cookie=c2).status, 401)
+            self.assertEqual(self.call("/agent/api/v1/mail/recent", cookie=c2).status, 401)
+
+            # 3. Late {"active": true} arriving AFTER 60s outage deadline (60.8s) MUST NOT resurrect session
+            c_late, _ = self.full_login(sid="sid-intro-late")
+            late_start = self.now
+            state["mode"] = "error"
+            self.now = late_start + 16
+            self.assertEqual(self.call("/agent/api/v1/auth/passkey/session", cookie=c_late).status, 200)
+            self.now = late_start + 59  # deadline is now 1s away
+
+            def _late_active(url, access_token, timeout=5.0):
+                self.now += 1.8  # returns at 60.8s since last_ok_mono
+                return 200, {"active": True}
+
+            with patch.object(oidc.Pilot, "request_introspect", side_effect=_late_active):
+                self.assertEqual(self.call("/agent/api/v1/auth/passkey/session", cookie=c_late).status, 401)
+            self.assertEqual(self.call("/agent/api/v1/mail/recent", cookie=c_late).status, 401)
+
+            # 4. Replacing cookie cleans old in-memory idp_checks; local idle expiry prunes without IdP call
+            route_handler = self.routes.match("GET", "/api/v1/auth/passkey/session")["handler"]
+            pilot = None
+            for cell in (route_handler.__closure__ or ()):
+                val = cell.cell_contents
+                if hasattr(val, "idp_checks"):
+                    pilot = val
+                elif hasattr(val, "__self__") and hasattr(val.__self__, "idp_checks"):
+                    pilot = val.__self__
+            self.assertIsNotNone(pilot)
+            state["mode"] = "active"
+            c_rep1, _ = self.full_login(sid="sid-replace-1")
+            cb2, flow2 = self.start_flow()
+            self.overrides = {"sid": "sid-replace-2"}
+            self.assertEqual(self.call(cb2, cookie=f"{flow2}; {c_rep1}").getheader("Location"), "/")
+            self.assertEqual(len(pilot.idp_checks), 1)
+            calls_before = []
+            def _count_introspect(url, access_token, timeout=5.0):
+                calls_before.append(access_token)
+                return 200, {"active": True}
+            # Advance wall past 15m idle TTL -> sweep prunes idp_checks without calling IdP
+            self.wall += oidc.IDLE + 1
+            with patch.object(oidc.Pilot, "request_introspect", side_effect=_count_introspect):
+                pilot.sweep_idp_liveness(force=True)
+            self.assertEqual(len(pilot.idp_checks), 0)
+            self.assertEqual(calls_before, [])
+
+            # 5. Concurrent sweep checks multiple sessions in parallel (not serially)
+            import threading
+            self.wall = base_wall
+            self.full_login(sid="sid-par-1")
+            self.full_login(sid="sid-par-2")
+            barrier = threading.Barrier(2, timeout=2.0)
+
+            def _barrier_introspect(url, access_token, timeout=5.0):
+                barrier.wait()
+                return 200, {"active": True}
+
+            with patch.object(oidc.Pilot, "request_introspect", side_effect=_barrier_introspect):
+                pilot.sweep_idp_liveness(force=True)
+
+            # 6. Real service restart (fresh register() on SAME SQLite DB) revokes old OIDC sessions
+            #    while preserving password sessions and EDGE_TOKEN machine credentials
+            import socket as std_socket
+            c_old, _ = self.full_login(sid="sid-pre-restart")
+            pw_sess = self.user_sessions.create_session(
+                "owner_user", scopes=["user:general"], auth_method="password", now=int(self.wall)
+            )
+            s_old = std_socket.create_connection(("127.0.0.1", self.ws_server.bound_port), timeout=2)
+            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            s_old.sendall(
+                (
+                    "GET /ws/pc-cli/client HTTP/1.1\r\n"
+                    f"Host: 127.0.0.1:{self.ws_server.bound_port}\r\n"
+                    "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                    f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n"
+                    f"Cookie: {c_old}\r\nOrigin: {oidc.ORIGIN}\r\n\r\n"
+                ).encode("ascii")
+            )
+            _ = s_old.recv(4096)
+            fresh_routes = RouteRegistry()
+            fresh_ctx = SimpleNamespace(
+                register_route=fresh_routes.register,
+                config=self.ctx.config,
+                agent=self.agent,
+            )
+            oidc.register(fresh_ctx)
+            # Re-point server routes temporarily to fresh restarted registration
+            self.api_server.route_registry = fresh_routes
+            try:
+                self.assertEqual(self.call("/agent/api/v1/auth/passkey/session", cookie=c_old).status, 401)
+            finally:
+                self.api_server.route_registry = self.routes
+            self.assertEqual(self.call("/agent/api/v1/mail/recent", cookie=c_old).status, 401)
+            self.assertEqual(self.call("/agent/api/v1/review-meetings", cookie=c_old).status, 403)
+            self.assertEqual(self.call("/agent/api/v1/mail/recent", bearer=pw_sess["session_token"]).status, 200)
+            self.assertEqual(self.call("/api/report", bearer="edge-machine-secret-123456", method="POST").status, 200)
+            s_old.settimeout(1.0)
+            frames = b""
+            for _ in range(3):
+                chunk = s_old.recv(256)
+                if not chunk:
+                    break
+                frames += chunk
+                if b"\x88" in frames:
+                    break
+            idx = frames.find(b"\x88")
+            self.assertTrue(idx >= 0 and len(frames) >= idx + 4 and int.from_bytes(frames[idx + 2 : idx + 4], "big") == 4001)
+            s_old.close()
+
+    def test_startup_cleanup_failure_blocks_all_oidc_keeps_password_and_edge(self):
+        from contextlib import closing
+        c_old, _ = self.full_login(sid="sid-cleanup-fail")
+        pw_sess = self.user_sessions.create_session(
+            "owner_user", scopes=["user:general"], auth_method="password", now=int(self.wall)
+        )
+        with closing(sqlite3.connect(self.session_db)) as conn:
+            conn.execute(
+                "CREATE TRIGGER fail_startup_revoke BEFORE UPDATE ON user_sessions "
+                "BEGIN SELECT RAISE(ABORT, 'db locked'); END"
+            )
+            conn.commit()
+        fresh_routes = RouteRegistry()
+        fresh_agent = SimpleNamespace(
+            user_session_service=self.user_sessions,
+            pc_cli_ws_server=self.ws_server,
+        )
+        fresh_ctx = SimpleNamespace(
+            register_route=fresh_routes.register,
+            config=self.ctx.config,
+            agent=fresh_agent,
+        )
+        try:
+            with self.assertLogs("features.review_meeting.mail_oidc", level="ERROR"):
+                oidc.register(fresh_ctx)
+            prev_reg, prev_agent = self.api_server.route_registry, self.api_server.agent
+            self.api_server.route_registry = fresh_routes
+            self.api_server.agent = fresh_agent
+            try:
+                self.assertEqual(self.call("/agent/api/v1/auth/passkey/session", cookie=c_old).status, 401)
+                self.assertEqual(
+                    self.call("/agent/api/v1/mail/recent", cookie=c_old, extra_headers={"X-Idle-Poll": "1"}).status,
+                    401,
+                )
+                self.assertEqual(self.call("/agent/api/v1/review-meetings", cookie=c_old).status, 403)
+                # Password & machine tokens stay completely unaffected (use X-Idle-Poll to avoid test trigger on touch)
+                self.assertEqual(
+                    self.call("/agent/api/v1/mail/recent", bearer=pw_sess["session_token"], extra_headers={"X-Idle-Poll": "1"}).status,
+                    200,
+                )
+                self.api_server.route_registry = prev_reg
+                self.assertEqual(self.call("/api/report", bearer="edge-machine-secret-123456", method="POST").status, 200)
+            finally:
+                self.api_server.route_registry = prev_reg
+                self.api_server.agent = prev_agent
+        finally:
+            with closing(sqlite3.connect(self.session_db)) as conn:
+                conn.execute("DROP TRIGGER IF EXISTS fail_startup_revoke")
+                conn.commit()
+
+    def test_slow_2s_checks_cut_off_at_60s_across_all_routes(self):
+        c_slow, _ = self.full_login(sid="sid-slow-60s")
+        calls = []
+
+        def _slow_fail(url, access_token, timeout=5.0):
+            calls.append(self.now)
+            self.now += 2.0
+            raise OSError("slow network outage")
+
+        with patch.object(oidc.Pilot, "request_introspect", side_effect=_slow_fail):
+            self.now += 16
+            self.assertEqual(self.call("/agent/api/v1/mail/recent", cookie=c_slow).status, 200)
+            # At t=57 (57+2s=59s < 60s), still allowed
+            self.now = 57.0
+            self.assertEqual(self.call("/agent/api/v1/mail/recent", cookie=c_slow).status, 200)
+            # At exact 60.0s (even with zero extra slow calls), ALL routes reject immediately
+            self.now = 60.0
+            self.assertEqual(self.call("/agent/api/v1/auth/passkey/session", cookie=c_slow).status, 401)
+            self.assertEqual(self.call("/agent/api/v1/mail/recent", cookie=c_slow).status, 401)
+            self.assertEqual(self.call("/agent/api/v1/review-meetings", cookie=c_slow).status, 403)
+
+    def test_missing_introspection_endpoint_or_access_token_rejects_login(self):
+        def _no_introspect_ep(url, data=None):
+            if url.endswith("/openid-configuration"):
+                return dict(
+                    issuer=oidc.ISSUER,
+                    authorization_endpoint=oidc.ISSUER + "/authorize",
+                    token_endpoint=oidc.ISSUER + "/token",
+                    jwks_uri=oidc.ISSUER + "/keys",
+                    end_session_endpoint=oidc.ISSUER + "/logout",
+                )
+            return self.provider(url, data)
+
+        def _no_access_token(url, data=None):
+            res = self.provider(url, data)
+            if url.endswith("/token"):
+                res.pop("access_token", None)
+            return res
+
+        for label, fn in (("missing_endpoint", _no_introspect_ep), ("missing_token", _no_access_token)):
+            with self.subTest(case=label):
+                with patch.object(oidc.Pilot, "request", side_effect=fn):
+                    cb, flow = self.start_flow()
+                    resp = self.call(cb, cookie=flow)
+                    self.assertEqual(resp.getheader("Location"), "/login.html?passkey=failed")
+        from contextlib import closing
+        with closing(sqlite3.connect(self.session_db)) as conn:
+            cnt = conn.execute("SELECT COUNT(*) FROM user_sessions WHERE auth_method = 'oidc_passkey'").fetchone()[0]
+        self.assertEqual(cnt, 0)
+
+    def test_missing_guard_denies_oidc_keeps_password_and_edge(self):
+        c_old, _ = self.full_login(sid="sid-guard-off")
+        tok_old = c_old.split("=", 1)[1]
+        pw_sess = self.user_sessions.create_session(
+            "owner_user", scopes=["user:general"], auth_method="password", now=int(self.wall)
+        )
+        # Simulate disabling Passkey (no mail_oidc_guard registered on agent/api_server)
+        prev_guard = getattr(self.agent, "mail_oidc_guard", None)
+        delattr(self.agent, "mail_oidc_guard")
+        try:
+            self.assertEqual(self.call("/agent/api/v1/mail/recent", cookie=c_old).status, 401)
+            self.assertEqual(self.call("/agent/api/v1/mail/recent", bearer=tok_old).status, 401)
+            self.assertEqual(self.call("/agent/api/v1/review-meetings", cookie=c_old).status, 403)
+            self.assertFalse(
+                self.http_adapter.review_admin(
+                    SimpleNamespace(server=self.server, command="GET", headers={"Authorization": f"Bearer {tok_old}"})
+                )
+            )
+            self.assertEqual(self.call("/agent/api/v1/mail/recent", bearer=pw_sess["session_token"]).status, 200)
+            self.assertEqual(self.call("/api/report", bearer="edge-machine-secret-123456", method="POST").status, 200)
+        finally:
+            if prev_guard is not None:
+                self.agent.mail_oidc_guard = prev_guard
+
+    def test_ws_slow_resolver_does_not_block_daemon_event_loop(self):
+        import socket as std_socket
+        import threading
+        from lite_agent.features.pc_cli.ws_server import PcCliWsServer
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _slow_resolver(tok):
+            entered.set()
+            release.wait(timeout=2.0)
+            return {"static": False, "session_id": "slow-s1", "username": "owner_user", "auth_method": "oidc_passkey"}
+
+        srv = PcCliWsServer(
+            hub=self.hub,
+            host="127.0.0.1",
+            port=0,
+            daemon_token="daemon-slow-test-123",
+            session_info_resolver=_slow_resolver,
+            allowed_origins=(oidc.ORIGIN,),
+            recheck_interval=1.0,
+        )
+        srv.start()
+        self.addCleanup(srv.stop)
+
+        def _upgrade(path, headers):
+            s = std_socket.create_connection(("127.0.0.1", srv.bound_port), timeout=2.0)
+            ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+            req = [
+                f"GET {path} HTTP/1.1",
+                f"Host: 127.0.0.1:{srv.bound_port}",
+                "Upgrade: websocket",
+                "Connection: Upgrade",
+                f"Sec-WebSocket-Key: {ws_key}",
+                "Sec-WebSocket-Version: 13",
+            ]
+            req.extend(f"{k}: {v}" for k, v in headers.items())
+            s.sendall(("\r\n".join(req) + "\r\n\r\n").encode("ascii"))
+            return s, s.recv(4096)
+
+        s_dae, head_dae = _upgrade("/ws/pc-cli/daemon", {"Authorization": "Bearer daemon-slow-test-123"})
+        self.assertIn(b"101", head_dae)
+        s_cli, head_cli = _upgrade(
+            "/ws/pc-cli/client",
+            {"Cookie": "__Host-mail-session=slow-cookie-token", "Origin": oidc.ORIGIN},
+        )
+        self.assertIn(b"101", head_cli)
+        self.assertTrue(entered.wait(timeout=1.5), "slow resolver did not start")
+
+        # While slow resolver is blocked, Daemon Ping must receive Pong promptly (< 0.4s)
+        t0 = time.monotonic()
+        s_dae.sendall(b"\x89\x80\x01\x02\x03\x04")  # masked empty Ping
+        s_dae.settimeout(0.5)
+        pong = s_dae.recv(16)
+        elapsed = time.monotonic() - t0
+        release.set()
+        s_dae.close()
+        s_cli.close()
+        self.assertTrue(len(pong) >= 2 and pong[0] == 0x8A, f"expected Pong frame, got {pong!r}")
+        self.assertLess(elapsed, 0.4, f"WS event loop blocked by slow resolver ({elapsed:.3f}s)")
