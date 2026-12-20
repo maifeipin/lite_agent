@@ -608,8 +608,7 @@ class PocketIdAuthTest {
             refreshedOk = false,
             outcome = "snapshot_empty"
         )
-        assertTrue(emptyScript.contains("applyNativeToken"))
-        assertTrue(emptyScript.contains("snapshot_empty"))
-        assertTrue(emptyScript.contains("false"))
+        assertTrue(emptyScript.contains("__onPcCliNativeToken"))
+        assertTrue(emptyScript.contains("\"\", false, \"\", \"snapshot_empty\""))
     }
 }
