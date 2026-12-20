@@ -80,13 +80,17 @@ open class SecureTokenStorage(
 
     val activeServerUrlFlow: Flow<String> by lazy {
         requireDataStore.data.map { prefs ->
-            prefs[KEY_ACTIVE_SERVER_URL]?.takeIf { it.isNotBlank() } ?: DEFAULT_SERVER_URL
+            ServerUrlNormalizer.normalize(
+                prefs[KEY_ACTIVE_SERVER_URL]?.takeIf { it.isNotBlank() } ?: DEFAULT_SERVER_URL
+            )
         }
     }
 
     val generalTokenFlow: Flow<String> by lazy {
         requireDataStore.data.map { prefs ->
-            val activeServer = prefs[KEY_ACTIVE_SERVER_URL]?.takeIf { it.isNotBlank() } ?: DEFAULT_SERVER_URL
+            val activeServer = ServerUrlNormalizer.normalize(
+                prefs[KEY_ACTIVE_SERVER_URL]?.takeIf { it.isNotBlank() } ?: DEFAULT_SERVER_URL
+            )
             val mem = inMemorySessions[activeServer]
             if (mem != null && !mem.rememberMe && mem.sessionToken.isNotBlank()) {
                 return@map mem.sessionToken
@@ -106,7 +110,9 @@ open class SecureTokenStorage(
 
     val sessionFlow: Flow<UserSession?> by lazy {
         requireDataStore.data.map { prefs ->
-            val activeServer = prefs[KEY_ACTIVE_SERVER_URL]?.takeIf { it.isNotBlank() } ?: DEFAULT_SERVER_URL
+            val activeServer = ServerUrlNormalizer.normalize(
+                prefs[KEY_ACTIVE_SERVER_URL]?.takeIf { it.isNotBlank() } ?: DEFAULT_SERVER_URL
+            )
             val mem = inMemorySessions[activeServer]
             if (mem != null && !mem.rememberMe) {
                 return@map mem
@@ -158,7 +164,7 @@ open class SecureTokenStorage(
     open suspend fun getActiveSession(): UserSession? = getSession()
 
     open suspend fun getSession(serverUrl: String? = null): UserSession? {
-        val targetUrl = serverUrl ?: getActiveServerUrl()
+        val targetUrl = ServerUrlNormalizer.normalize(serverUrl ?: getActiveServerUrl())
         val mem = inMemorySessions[targetUrl]
         if (mem != null && !mem.rememberMe) {
             return mem
@@ -208,7 +214,7 @@ open class SecureTokenStorage(
     }
 
     open suspend fun getGeneralToken(serverUrl: String? = null): String {
-        val targetUrl = serverUrl ?: getActiveServerUrl()
+        val targetUrl = ServerUrlNormalizer.normalize(serverUrl ?: getActiveServerUrl())
         val mem = inMemorySessions[targetUrl]
         if (mem != null && !mem.rememberMe && mem.sessionToken.isNotBlank()) {
             return mem.sessionToken
@@ -219,7 +225,7 @@ open class SecureTokenStorage(
     }
 
     open suspend fun getReviewToken(serverUrl: String? = null): String {
-        val targetUrl = serverUrl ?: getActiveServerUrl()
+        val targetUrl = ServerUrlNormalizer.normalize(serverUrl ?: getActiveServerUrl())
         val mem = inMemorySessions[targetUrl]
         val now = System.currentTimeMillis() / 1000
         if (mem != null && !mem.rememberMe && !mem.reviewToken.isNullOrBlank() && mem.reviewExpiresAt > now) {

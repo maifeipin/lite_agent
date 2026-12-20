@@ -11,8 +11,8 @@ android {
         applicationId = "com.liteagent.mobile"
         minSdk = 26
         targetSdk = 34
-        versionCode = providers.gradleProperty("appVersionCode").orElse("15").get().toInt()
-        versionName = providers.gradleProperty("appVersionName").orElse("1.5.6").get()
+        versionCode = providers.gradleProperty("appVersionCode").orElse("16").get().toInt()
+        versionName = providers.gradleProperty("appVersionName").orElse("1.5.7").get()
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         manifestPlaceholders["appAuthRedirectScheme"] = "com.liteagent.mobile.unused"

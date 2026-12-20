@@ -130,6 +130,7 @@ export const store = reactive({
 });
 
 let _ws = null;
+let _wsMeta = null; // { ws, epoch, token, isCookie }
 let _reconnectTimer = null;
 let _reconnectDelay = 1000;
 let _toastTimer = null;
@@ -156,6 +157,60 @@ const MAX_WS_WEB_REFRESH_ATTEMPTS = 1;
 let _passkeySession = { active: false, csrf: '', checked: false };
 let _passkeyProbePromise = null;
 let _passkeyProbePending = false;
+let _nativeInitWaiters = [];
+const _credentialReadyListeners = new Set();
+
+export function onCredentialApplied(listener) {
+  if (typeof listener !== 'function') return () => {};
+  _credentialReadyListeners.add(listener);
+  return () => {
+    _credentialReadyListeners.delete(listener);
+  };
+}
+
+function notifyCredentialApplied(token, source = 'native') {
+  if (!token || !_credentialReadyListeners.size) return;
+  for (const fn of Array.from(_credentialReadyListeners)) {
+    try { fn(token, source); } catch (_) {}
+  }
+}
+
+function resolveNativeInitWaiters(token = '') {
+  if (!_nativeInitWaiters.length) return;
+  const waiters = _nativeInitWaiters.splice(0, _nativeInitWaiters.length);
+  for (const fn of waiters) {
+    try { fn(String(token || '')); } catch (_) {}
+  }
+}
+
+export function awaitNativeInitialToken(timeoutMs = 2000) {
+  if (store.token || !hasNativeBridge() || _userExplicitOverride) {
+    return Promise.resolve(store.token || '');
+  }
+  try {
+    if (localStorage.getItem(MANUAL_TOKEN_PERSIST_KEY) === '1') {
+      return Promise.resolve(store.token || '');
+    }
+  } catch (_) {}
+  try {
+    window.AndroidPcCliVoiceChannel.postMessage(
+      JSON.stringify({ action: 'requestAuthSnapshot' })
+    );
+  } catch (_) {}
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (tok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      const idx = _nativeInitWaiters.indexOf(finish);
+      if (idx >= 0) _nativeInitWaiters.splice(idx, 1);
+      resolve(String(tok || store.token || ''));
+    };
+    const timer = setTimeout(() => finish(store.token || ''), timeoutMs);
+    _nativeInitWaiters.push(finish);
+  });
+}
 
 export function showToast(msg, durationMs = 2600) {
   store.toastMsg = msg;
@@ -177,6 +232,7 @@ function resetCredentialBoundState() {
   if (_ws) {
     const oldWs = _ws;
     _ws = null;
+    _wsMeta = null;
     try { oldWs.close(); } catch (_) {}
   }
   if (_subscribeWaiter) {
@@ -318,8 +374,15 @@ export function isPasskeySessionActive() {
   return Boolean(!store.token && _passkeySession.active && _passkeySession.csrf);
 }
 
+export function canStartInitialRequests() {
+  if (store.token) return true;
+  if (canUseWebRefresh() || isPasskeySessionActive()) return true;
+  return !hasNativeBridge();
+}
+
 function canProbePasskey() {
   if (store.token) return false;
+  if (hasNativeBridge()) return false;
   try {
     if (sessionStorage.getItem(TOKEN_SOURCE_KEY) === 'manual') return false;
     if (sessionStorage.getItem(USER_REFRESH_TOKEN_KEY)) return false;
@@ -1390,6 +1453,32 @@ export function subscribeBotOnWs(botId, timeoutMs = 1500) {
 }
 
 export function connectWs() {
+  const targetIsCookie = Boolean(!store.token && !canUseWebRefresh() && isPasskeySessionActive());
+  const canReuseExistingWs = Boolean(
+    _ws &&
+    !_ws.closed &&
+    (_ws.readyState === undefined || (_ws.readyState !== 2 && _ws.readyState !== 3)) &&
+    (store.wsState === 'connecting' || store.wsState === 'connected') &&
+    _wsMeta &&
+    _wsMeta.ws === _ws &&
+    _wsMeta.epoch === _credentialEpoch &&
+    _wsMeta.isCookie === targetIsCookie &&
+    (targetIsCookie || _wsMeta.token === store.token) &&
+    !(canUseWebRefresh() && isSessionNearExpiry())
+  );
+  if (canReuseExistingWs) {
+    if (_reconnectTimer) {
+      clearTimeout(_reconnectTimer);
+      _reconnectTimer = null;
+    }
+    return;
+  }
+  if (!store.token && (_webAuthRefreshPending || _passkeyProbePending)) {
+    return;
+  }
+  if (store.token && _webAuthRefreshPending) {
+    return;
+  }
   if (_reconnectTimer) {
     clearTimeout(_reconnectTimer);
     _reconnectTimer = null;
@@ -1397,6 +1486,7 @@ export function connectWs() {
   if (_ws) {
     const oldWs = _ws;
     _ws = null;
+    _wsMeta = null;
     try { oldWs.close(); } catch (_) {}
   }
   let isCookieWs = false;
@@ -1434,7 +1524,9 @@ export function connectWs() {
       });
       return;
     } else {
-      store.wsState = 'auth_required';
+      store.wsState = (hasNativeBridge() && !_userExplicitOverride && !store.nativeAuthInvalid)
+        ? 'disconnected'
+        : 'auth_required';
       return;
     }
   }
@@ -1463,6 +1555,7 @@ export function connectWs() {
   let sentToken = '';
   let receivedAuthOk = false;
   _ws = ws;
+  _wsMeta = { ws, epoch: sockEpoch, token: store.token, isCookie: isCookieWs };
 
   ws.onopen = () => {
     if (_ws !== ws || _credentialEpoch !== sockEpoch) return;
@@ -1567,6 +1660,7 @@ export function connectWs() {
           }
           if (_ws === ws) {
             _ws = null;
+            _wsMeta = null;
           }
           ws.close();
           return;
@@ -1659,6 +1753,7 @@ export function connectWs() {
   ws.onclose = (evt) => {
     if (_ws !== ws) return;
     _ws = null;
+    _wsMeta = null;
     if (isCookieWs && evt && evt.code === 4001) {
       _passkeySession = { active: false, csrf: '', checked: true };
       store.wsState = 'auth_required';
@@ -1793,6 +1888,7 @@ export function applyNativeToken(newToken, refreshedOk = true, reqId = '', outco
     }
     settle(true, cleanOutcome || 'renewed');
     connectWs();
+    notifyCredentialApplied(cleaned, 'native');
     return;
   }
 
@@ -1805,14 +1901,22 @@ export function applyNativeToken(newToken, refreshedOk = true, reqId = '', outco
     _userExplicitOverride ||
     (cleaned && _rejectedNativeTokens.has(cleaned))
   ) {
+    if (!cleaned && cleanOutcome === 'snapshot_empty') {
+      resolveNativeInitWaiters('');
+    }
     return;
   }
 
   if (!cleaned) {
+    if (cleanOutcome === 'snapshot_empty') {
+      resolveNativeInitWaiters('');
+      return;
+    }
     if (_tokenSource === 'native' || !store.token) {
       saveToken('', { source: 'native' });
       store.wsState = 'auth_required';
     }
+    resolveNativeInitWaiters('');
     return;
   }
 
@@ -1820,10 +1924,12 @@ export function applyNativeToken(newToken, refreshedOk = true, reqId = '', outco
   if (changed) {
     saveToken(cleaned, { source: 'native', internalRefresh: Boolean(store.token && _tokenSource === 'native') });
   }
+  resolveNativeInitWaiters(cleaned);
 
   if (changed && store.wsState !== 'connected') {
     connectWs();
   }
+  notifyCredentialApplied(cleaned, 'native');
 }
 
 if (typeof window !== 'undefined') {
@@ -1835,7 +1941,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     if (store.wsState !== 'connected' && (store.token || canUseWebRefresh() || isPasskeySessionActive())) {
       connectWs();
-    } else {
+    } else if (store.token || canUseWebRefresh() || isPasskeySessionActive()) {
       fetchBots({ background: true }).catch(() => {});
       fetchPendingApprovals(null, { background: true }).catch(() => {});
       if (store.activeBotId) {

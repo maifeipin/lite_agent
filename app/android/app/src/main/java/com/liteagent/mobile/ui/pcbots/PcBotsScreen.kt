@@ -167,6 +167,15 @@ internal fun shouldInjectUnpairedSnapshot(
     return snapshot.source == PcBotsSnapshotSource.PROACTIVE
 }
 
+internal fun resolveUnpairedInjectionToken(
+    url: String?,
+    snapshot: PcBotsAuthSnapshot?,
+    activeRefreshCount: Int = 0
+): String? {
+    if (!shouldInjectUnpairedSnapshot(snapshot, activeRefreshCount)) return null
+    return resolveTokenForUrl(url, snapshot)?.takeIf { it.isNotBlank() }
+}
+
 internal fun shouldClearExpiredPcBotsSession(
     session: com.liteagent.mobile.core.security.UserSession?,
     nowEpochSec: Long = System.currentTimeMillis() / 1000L
@@ -262,7 +271,7 @@ internal fun buildTokenInjectionScript(
 ): String {
     val quoted = pcBotsGson.toJson(token)
     val okLiteral = if (refreshedOk) "true" else "false"
-    if (reqId.isNotBlank()) {
+    if (reqId.isNotBlank() || outcome.isNotBlank()) {
         val reqLiteral = pcBotsGson.toJson(reqId)
         val outcomeArg = if (outcome.isNotBlank()) ", ${pcBotsGson.toJson(outcome)}" else ""
         return """
@@ -335,9 +344,15 @@ fun PcBotsScreen(
     val clipboardManager = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
 
-    val activeServer by tokenStorage.activeServerUrlFlow.collectAsState(initial = SecureTokenStorage.DEFAULT_SERVER_URL)
+    val rawActiveServer by tokenStorage.activeServerUrlFlow.collectAsState(initial = "")
+    val activeServer = remember(rawActiveServer) {
+        ServerUrlNormalizer.normalize(rawActiveServer)
+    }
     val session by tokenStorage.sessionFlow.collectAsState(initial = null)
-    val displayTargetUrl = remember(activeServer) { buildMobilePwaUrl(activeServer) }
+    val displayTargetUrl = remember(activeServer) {
+        if (activeServer.isNotBlank()) buildMobilePwaUrl(activeServer)
+        else buildMobilePwaUrl(SecureTokenStorage.DEFAULT_SERVER_URL)
+    }
 
     // 离线语音模型管理器与 Sherpa-ONNX 引擎
     val modelManager = remember(context.applicationContext) { OfflineVoiceModelManager(context.applicationContext) }
@@ -428,11 +443,13 @@ fun PcBotsScreen(
     }
 
     LaunchedEffect(activeServer, session?.sessionId, session?.sessionToken) {
+        if (activeServer.isBlank()) return@LaunchedEffect
         syncAuthSnapshot(activeServer)
     }
 
     // 长时间停留在 PC Bots 页面（>1 小时）时，每 15 分钟静默预检续期并在页面内热更新 Token（不触发整页 reload）
     LaunchedEffect(activeServer) {
+        if (activeServer.isBlank()) return@LaunchedEffect
         while (true) {
             kotlinx.coroutines.delay(15 * 60_000L)
             syncAuthSnapshot(activeServer)
@@ -448,6 +465,7 @@ fun PcBotsScreen(
     var canGoBack by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var lastLoadedTargetUrl by remember { mutableStateOf("") }
+    var pendingPageCommitInjection by remember { mutableStateOf(false) }
 
     fun dispatchVoiceState(sess: ActiveVoiceSession, state: String, message: String = "") {
         if (sess.target == "offline") {
@@ -678,6 +696,35 @@ fun PcBotsScreen(
                             }
                         }
                     }
+                    "requestAuthSnapshot" -> {
+                        val targetSrv = currentServerState.value
+                        if (targetSrv.isBlank()) return@post
+                        val normTargetSrv = ServerUrlNormalizer.normalize(targetSrv)
+                        val canResetRefreshOrigin = (activeRefreshServers[normTargetSrv] ?: 0) == 0
+                        scope.launch {
+                            val snap = syncAuthSnapshot(
+                                serverUrl = targetSrv,
+                                forceRefresh = false,
+                                requestedSource = PcBotsSnapshotSource.PROACTIVE,
+                                resetRefreshOrigin = canResetRefreshOrigin
+                            )
+                            val sameActiveServer = normTargetSrv == ServerUrlNormalizer.normalize(currentServerState.value)
+                            if (!sameActiveServer) return@launch
+                            val tok = resolveUnpairedInjectionToken(view.url, snap, activeRefreshAuthCount)
+                            if (tok != null) {
+                                view.evaluateJavascript(buildTokenInjectionScript(tok), null)
+                            } else if (snap.token.isBlank() && isSameOrigin(view.url, buildMobilePwaUrl(targetSrv))) {
+                                view.evaluateJavascript(
+                                    buildTokenInjectionScript(
+                                        token = "",
+                                        refreshedOk = false,
+                                        outcome = "snapshot_empty"
+                                    ),
+                                    null
+                                )
+                            }
+                        }
+                    }
                     "refreshAuth" -> {
                         val refreshReqId = req.reqId?.trim().orEmpty()
                         if (refreshReqId.isEmpty()) return@post
@@ -786,8 +833,10 @@ fun PcBotsScreen(
                     asrEngine.releaseModel()
                 }
             } else if (event == Lifecycle.Event.ON_RESUME) {
-                scope.launch {
-                    syncAuthSnapshot(activeServer)
+                if (activeServer.isNotBlank()) {
+                    scope.launch {
+                        syncAuthSnapshot(activeServer)
+                    }
                 }
             }
         }
@@ -809,11 +858,16 @@ fun PcBotsScreen(
         if (lastLoadedTargetUrl != snap.targetUrl) {
             errorMessage = null
             lastLoadedTargetUrl = snap.targetUrl
+            pendingPageCommitInjection = snap.token.isNotBlank()
             wv.loadUrl(snap.targetUrl)
         } else if (shouldInjectUnpairedSnapshot(snap, activeRefreshAuthCount)) {
-            val tok = resolveTokenForUrl(wv.url, snap)
+            val tok = resolveUnpairedInjectionToken(wv.url, snap, activeRefreshAuthCount)
             if (tok != null) {
+                pendingPageCommitInjection = false
                 wv.evaluateJavascript(buildTokenInjectionScript(tok), null)
+            } else if (snap.token.isNotBlank()) {
+                // WebView 首次 loadUrl 尚未提交 wv.url 时，标记挂起，待 onPageCommitVisible/onPageFinished 补注
+                pendingPageCommitInjection = true
             }
         }
     }
@@ -1083,16 +1137,29 @@ fun PcBotsScreen(
                                     errorMessage = null
                                 }
 
+                                override fun onPageCommitVisible(view: WebView?, url: String?) {
+                                    val snap = currentSnapshotState.value
+                                    val tok = resolveUnpairedInjectionToken(url, snap, activeRefreshAuthCount)
+                                    if (view != null && tok != null) {
+                                        pendingPageCommitInjection = false
+                                        view.evaluateJavascript(buildTokenInjectionScript(tok), null)
+                                    }
+                                }
+
                                 override fun onPageFinished(view: WebView?, url: String?) {
                                     isLoading = false
                                     canGoBack = view?.canGoBack() == true
                                     val snap = currentSnapshotState.value
-                                    val tok = resolveTokenForUrl(url, snap)
-                                    if (view != null && tok != null && shouldInjectUnpairedSnapshot(snap, activeRefreshAuthCount)) {
-                                        view.evaluateJavascript(
-                                            buildTokenInjectionScript(tok),
-                                            null
-                                        )
+                                    val tok = resolveUnpairedInjectionToken(url, snap, activeRefreshAuthCount)
+                                    if (view != null && (tok != null || pendingPageCommitInjection)) {
+                                        val finalTok = tok ?: resolveUnpairedInjectionToken(url, snap, activeRefreshAuthCount)
+                                        if (finalTok != null) {
+                                            pendingPageCommitInjection = false
+                                            view.evaluateJavascript(
+                                                buildTokenInjectionScript(finalTok),
+                                                null
+                                            )
+                                        }
                                     }
                                 }
 

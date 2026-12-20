@@ -3,7 +3,9 @@
  */
 import { createApp, computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from './vendor/vue.esm-browser.prod.js';
 import {
+  awaitNativeInitialToken,
   cancelTurn,
+  canStartInitialRequests,
   connectWs,
   createBot,
   deleteBot,
@@ -29,6 +31,7 @@ import {
   getPersistedManualToken,
   getSessionCursor,
   getSessionEvents,
+  onCredentialApplied,
   requestBotFileDownload,
   saveFavorite,
   saveToken,
@@ -43,7 +46,7 @@ import {
   updateBot,
   updateNoteRules,
   uploadBotAttachment,
-} from './store.js?v=27';
+} from './store.js?v=28';
 
 function escapeHtml(raw) {
   return String(raw || '')
@@ -1882,6 +1885,7 @@ const app = createApp({
       loginAttemptSeq += 1;
       loggingIn.value = false;
       loginError.value = '';
+      awaitingInitialCredential = false;
       if (window.location.hash.startsWith('#bot/')) {
         window.location.hash = '';
       }
@@ -1922,6 +1926,7 @@ const app = createApp({
         if (window.location.hash.startsWith('#bot/')) {
           window.location.hash = '';
         }
+        awaitingInitialCredential = false;
         saveToken(tok, {
           source: 'session',
           refreshToken: data.refresh_token || '',
@@ -2308,6 +2313,36 @@ const app = createApp({
       }
     );
 
+    let awaitingInitialCredential = false;
+    let initialStartupInFlight = false;
+    let stopCredentialListener = null;
+
+    async function completeInitialStartup() {
+      if (initialStartupInFlight) return;
+      if (!canStartInitialRequests()) {
+        awaitingInitialCredential = true;
+        return;
+      }
+      awaitingInitialCredential = false;
+      initialStartupInFlight = true;
+      const startEpoch = getCredentialEpoch();
+      try {
+        connectWs();
+        await refreshAll();
+        if (getCredentialEpoch() !== startEpoch || !canStartInitialRequests()) {
+          return;
+        }
+        const m = window.location.hash.match(/^#bot\/([^/]+)$/);
+        if (m) {
+          await openBot(m[1]);
+        } else if (isDesktop.value && !store.activeBotId && filteredBots.value.length) {
+          await openBot(filteredBots.value[0].bot_id);
+        }
+      } finally {
+        initialStartupInFlight = false;
+      }
+    }
+
     onMounted(async () => {
       window.addEventListener('resize', handleResize);
       window.addEventListener('focus', handleVisibilityOrFocus);
@@ -2316,14 +2351,15 @@ const app = createApp({
       }
       refreshCurrentDayKey();
       scheduleNextDayRollover();
-      await refreshAll();
-      connectWs();
-      const m = window.location.hash.match(/^#bot\/([^/]+)$/);
-      if (m) {
-        await openBot(m[1]);
-      } else if (isDesktop.value && !store.activeBotId && filteredBots.value.length) {
-        await openBot(filteredBots.value[0].bot_id);
+      if (!stopCredentialListener) {
+        stopCredentialListener = onCredentialApplied(() => {
+          if (awaitingInitialCredential && canStartInitialRequests()) {
+            void completeInitialStartup();
+          }
+        });
       }
+      await awaitNativeInitialToken();
+      await completeInitialStartup();
     });
 
     const handleDocClickCloseMenu = () => {
@@ -2338,6 +2374,10 @@ const app = createApp({
     });
 
     onUnmounted(() => {
+      if (stopCredentialListener) {
+        stopCredentialListener();
+        stopCredentialListener = null;
+      }
       window.removeEventListener('resize', handleResize);
       window.removeEventListener('focus', handleVisibilityOrFocus);
       if (typeof document !== 'undefined' && document.removeEventListener) {

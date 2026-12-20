@@ -1,15 +1,19 @@
 package com.liteagent.mobile
 
 import android.app.Activity
+import com.liteagent.mobile.core.network.ServerUrlNormalizer
 import com.liteagent.mobile.core.network.models.PasskeyStatusResponse
 import com.liteagent.mobile.core.network.models.PocketIdStartResponse
+import com.liteagent.mobile.core.security.SecureTokenStorage
 import com.liteagent.mobile.core.security.UserSession
 import com.liteagent.mobile.core.update.AppUpdateManager
 import com.liteagent.mobile.core.update.AppVersionDto
 import com.liteagent.mobile.ui.pcbots.PcBotsAuthSnapshot
 import com.liteagent.mobile.ui.pcbots.PcBotsRefreshOutcome
 import com.liteagent.mobile.ui.pcbots.PcBotsSnapshotSource
+import com.liteagent.mobile.ui.pcbots.buildTokenInjectionScript
 import com.liteagent.mobile.ui.pcbots.handlePcBotsRefreshAuth
+import com.liteagent.mobile.ui.pcbots.resolveUnpairedInjectionToken
 import com.liteagent.mobile.ui.pcbots.shouldClearExpiredPcBotsSession
 import com.liteagent.mobile.ui.auth.POCKET_ID_ANDROID_REDIRECT_URI
 import com.liteagent.mobile.ui.auth.PendingPocketIdFlow
@@ -545,5 +549,67 @@ class PocketIdAuthTest {
         assertEquals(PcBotsRefreshOutcome.RENEWED, refreshedRes.outcome)
         assertEquals("refreshed_session_token", refreshedRes.tokenToInject)
         assertEquals("refreshed_session_token", storage.getSession(serverUrl)?.sessionToken)
+    }
+
+    @Test
+    fun secure_token_storage_in_memory_lookup_normalizes_trailing_slash_urls() = runTest {
+        val storage = object : SecureTokenStorage(context = null, cryptoEngine = FakeCryptoEngine()) {
+            fun putInMemorySession(session: UserSession) {
+                inMemorySessions[ServerUrlNormalizer.normalize(session.serverUrl)] = session
+            }
+        }
+        val futureEpoch = (System.currentTimeMillis() / 1000L) + 3600L
+        storage.putInMemorySession(
+            UserSession(
+                serverUrl = "https://mail.maifeipin.com",
+                username = "pocket_user",
+                sessionId = "mem_sess_norm_1",
+                sessionToken = "mem_tok_norm_1",
+                expiresAt = futureEpoch,
+                refreshToken = null,
+                refreshExpiresAt = 0L,
+                reviewToken = "mem_rev_norm_1",
+                reviewExpiresAt = futureEpoch,
+                rememberMe = false
+            )
+        )
+
+        // DEFAULT_SERVER_URL 末尾带 '/'，与规范化 key 查询必须全部命中仅内存 Pocket ID 会话
+        assertEquals("mem_sess_norm_1", storage.getSession(SecureTokenStorage.DEFAULT_SERVER_URL)?.sessionId)
+        assertEquals("mem_tok_norm_1", storage.getGeneralToken(SecureTokenStorage.DEFAULT_SERVER_URL))
+        assertEquals("mem_rev_norm_1", storage.getReviewToken(SecureTokenStorage.DEFAULT_SERVER_URL))
+
+        // 大写、默认 443 端口及多余空白也必须命中同一规范化条目
+        val noisyUrl = "  HTTPS://MAIL.MAIFEIPIN.COM:443/  "
+        assertEquals("mem_sess_norm_1", storage.getSession(noisyUrl)?.sessionId)
+        assertEquals("mem_tok_norm_1", storage.getGeneralToken(noisyUrl))
+        assertEquals("mem_rev_norm_1", storage.getReviewToken(noisyUrl))
+    }
+
+    @Test
+    fun pc_bots_unpaired_token_injection_and_snapshot_empty_script() {
+        val base = "https://mail.maifeipin.com"
+        val pageUrl = "https://mail.maifeipin.com/mobile/"
+        val activeSnap = PcBotsAuthSnapshot(base, pageUrl, "tok_initial_1")
+
+        assertEquals("tok_initial_1", resolveUnpairedInjectionToken(pageUrl, activeSnap, activeRefreshCount = 0))
+        // WebView loadUrl 尚未提交（url == null）时不直接注入，等待 onPageCommitVisible / onPageFinished
+        assertNull(resolveUnpairedInjectionToken(null, activeSnap, activeRefreshCount = 0))
+        // 跨源页面与 activeRefresh 进行中均拒绝未配对注入
+        assertNull(resolveUnpairedInjectionToken("https://other.example.com/mobile/", activeSnap, activeRefreshCount = 0))
+        assertNull(resolveUnpairedInjectionToken(pageUrl, activeSnap, activeRefreshCount = 1))
+
+        // 空令牌快照本身不作为 bearer token 注入，改由 snapshot_empty 脚本唤醒前端等待器
+        val emptySnap = PcBotsAuthSnapshot(base, pageUrl, "")
+        assertNull(resolveUnpairedInjectionToken(pageUrl, emptySnap, activeRefreshCount = 0))
+
+        val emptyScript = buildTokenInjectionScript(
+            token = "",
+            refreshedOk = false,
+            outcome = "snapshot_empty"
+        )
+        assertTrue(emptyScript.contains("applyNativeToken"))
+        assertTrue(emptyScript.contains("snapshot_empty"))
+        assertTrue(emptyScript.contains("false"))
     }
 }

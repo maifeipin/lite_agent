@@ -1035,5 +1035,353 @@ function login() {
         delete globalThis.window.__pcCliPendingNativeToken;
     }
 
-    console.log('Meeting & PC CLI session frontend: 21 scenarios passed');
+    // 22: 原生 WebView 启动时主动拉取首屏令牌（awaitNativeInitialToken）与跳过无意义 /passkey/session 探测
+    localStorage.clear();
+    sessionStorage.clear();
+    const initBridgePosts = [];
+    const initFetchCalls = [];
+    const origFetchBeforeInit = globalThis.fetch;
+    globalThis.window.AndroidPcCliVoiceChannel = {
+        postMessage: (raw) => initBridgePosts.push(JSON.parse(raw)),
+    };
+    try {
+        sockets.length = 0;
+        // (a) 首屏尚无 token 时，awaitNativeInitialToken 向原生发 requestAuthSnapshot，收到令牌后立即唤醒，且 ensurePasskeySession 不打 /passkey/session
+        const initMod = await import(`${storeAbsUrl}?pocket_iso=8`);
+        assert.equal(initMod.store.token, '');
+        globalThis.fetch = async (url, opts = {}) => {
+            initFetchCalls.push({ url: String(url), auth: (opts.headers || {}).Authorization || '' });
+            if (String(url).endsWith('/bots')) {
+                return { ok: true, status: 200, json: async () => ({ success: true, bots: [{ bot_id: 'b_init_ok', status: 'idle' }] }) };
+            }
+            return { ok: true, status: 200, json: async () => ({ success: true, nodes: [], approvals: [] }) };
+        };
+
+        const waitBoot = initMod.awaitNativeInitialToken(1000);
+        assert.equal(initBridgePosts.length, 1);
+        assert.equal(initBridgePosts[0].action, 'requestAuthSnapshot');
+        initMod.applyNativeToken('native-boot-tok-1', true);
+        const resolvedBootTok = await waitBoot;
+        assert.equal(resolvedBootTok, 'native-boot-tok-1');
+        assert.equal(initMod.store.token, 'native-boot-tok-1');
+        assert.equal(localStorage.getItem('pc_cli_client_token'), null);
+
+        await initMod.ensurePasskeySession({ force: true });
+        assert.equal(
+            initFetchCalls.filter((c) => c.url.includes('/passkey/session')).length,
+            0,
+            'native WebView must NOT probe /auth/passkey/session'
+        );
+        const firstBots = await initMod.fetchBots();
+        assert.equal(firstBots[0].bot_id, 'b_init_ok');
+        assert.equal(initFetchCalls.at(-1).auth, 'Bearer native-boot-tok-1');
+
+        // (b) 尚无登录会话时，原生返回 snapshot_empty：立即结束启动等待，且不误入 auth_required
+        localStorage.clear();
+        sessionStorage.clear();
+        initBridgePosts.length = 0;
+        initFetchCalls.length = 0;
+        sockets.length = 0;
+        const emptyMod = await import(`${storeAbsUrl}?pocket_iso=9`);
+        const waitEmpty = emptyMod.awaitNativeInitialToken(1000);
+        assert.equal(initBridgePosts.length, 1);
+        assert.equal(initBridgePosts[0].action, 'requestAuthSnapshot');
+        emptyMod.applyNativeToken('', false, '', 'snapshot_empty');
+        const resolvedEmpty = await waitEmpty;
+        assert.equal(resolvedEmpty, '');
+        assert.equal(emptyMod.store.token, '');
+        assert.notEqual(emptyMod.store.wsState, 'auth_required', 'snapshot_empty must NOT trigger premature auth_required modal');
+        await emptyMod.ensurePasskeySession({ force: true });
+        assert.equal(initFetchCalls.filter((c) => c.url.includes('/passkey/session')).length, 0);
+
+        // (c) 原生未在超时窗口内响应时，awaitNativeInitialToken 兜底超时安全返回空串，不阻塞首屏渲染
+        const timeoutRes = await emptyMod.awaitNativeInitialToken(15);
+        assert.equal(timeoutRes, '');
+
+        // (d) app.js 启动序列与 index.html 资源版本契约
+        const rawMobileApp = fs.readFileSync('web_dashboard/mobile/app.js', 'utf8');
+        const idxAwait = rawMobileApp.indexOf('await awaitNativeInitialToken();');
+        const idxComplete = rawMobileApp.indexOf('await completeInitialStartup();', idxAwait);
+        assert.ok(idxAwait > 0 && idxComplete > idxAwait, 'app.js must awaitNativeInitialToken before completeInitialStartup on startup');
+        assert.ok(rawMobileApp.includes("from './store.js?v=28'"), 'app.js must reference bumped store.js?v=28');
+        assert.ok(mobileHtml.includes('./app.js?v=38'), 'index.html must reference bumped app.js?v=38');
+    } finally {
+        globalThis.fetch = origFetchBeforeInit;
+        delete globalThis.window.AndroidPcCliVoiceChannel;
+        delete globalThis.window.__pcCliPendingNativeToken;
+    }
+
+    // 23: 完整 app.js 启动编排端到端回归（真实 Vue 3 reactive/watch + onMounted + store.js）
+    const realVueUrl = pathToFileURL(fs.realpathSync('web_dashboard/mobile/vendor/vue.esm-browser.prod.js')).href;
+    const vueMountedWrapperCode = `
+      import * as realVue from ${JSON.stringify(realVueUrl)};
+      export const { ref, reactive, computed, watch, nextTick, createApp } = realVue;
+      export const onMounted = (fn) => {
+        if (typeof globalThis.__testPushMountedHook === 'function') globalThis.__testPushMountedHook(fn);
+      };
+      export const onUnmounted = (fn) => {
+        if (typeof globalThis.__testPushUnmountedHook === 'function') globalThis.__testPushUnmountedHook(fn);
+      };
+    `;
+    const vueMountedWrapperUrl = 'data:text/javascript;base64,' + Buffer.from(vueMountedWrapperCode).toString('base64');
+    const rawMobileAppSource = fs.readFileSync('web_dashboard/mobile/app.js', 'utf8');
+
+    const origFetchStartup = globalThis.fetch;
+    const origSetTimeoutStartup = globalThis.setTimeout;
+    const origAddDocListenerStartup = globalThis.document.addEventListener;
+    const origRemoveDocListenerStartup = globalThis.document.removeEventListener;
+    const origAddWinListenerStartup = globalThis.window.addEventListener;
+    const origRemoveWinListenerStartup = globalThis.window.removeEventListener;
+    globalThis.window.innerWidth = 1280;
+    globalThis.window.location.search = '';
+    globalThis.window.location.hash = '';
+
+    const bootMobileApp = async (tag) => {
+        const mountedHooks = [];
+        const unmountedHooks = [];
+        const docListeners = {};
+        globalThis.document.addEventListener = (evt, fn) => {
+            (docListeners[evt] ||= []).push(fn);
+        };
+        globalThis.document.removeEventListener = () => {};
+        globalThis.window.addEventListener = () => {};
+        globalThis.window.removeEventListener = () => {};
+        globalThis.__testPushMountedHook = (fn) => mountedHooks.push(fn);
+        globalThis.__testPushUnmountedHook = (fn) => unmountedHooks.push(fn);
+        const modStoreUrl = `${storeAbsUrl}?app_boot=${tag}`;
+        const isolatedStore = await import(modStoreUrl);
+        const patchedApp = rawMobileAppSource
+            .replace("'./vendor/vue.esm-browser.prod.js'", JSON.stringify(vueMountedWrapperUrl))
+            .replace(/from '\.\/store\.js\?v=\d+'/, `from ${JSON.stringify(modStoreUrl)}`)
+            .replace("app.mount('#app');", 'globalThis.__TEST_BOOT_APP_SETUP__ = app._component.setup;');
+        await import('data:text/javascript;base64,' + Buffer.from(patchedApp).toString('base64'));
+        const vm = globalThis.__TEST_BOOT_APP_SETUP__();
+        return {
+            vm,
+            storeMod: isolatedStore,
+            docListeners,
+            runMounted: () => Promise.all(mountedHooks.map((fn) => fn())),
+            cleanup: () => { unmountedHooks.forEach((fn) => { try { fn(); } catch (_) {} }); },
+        };
+    };
+
+    const makeAuthMockFetch = (expectedToken, fetchLog) => async (url, opts = {}) => {
+        const urlStr = String(url);
+        const auth = (opts && opts.headers && opts.headers.Authorization) || '';
+        fetchLog.push({ url: urlStr, auth });
+        if (auth !== `Bearer ${expectedToken}`) {
+            return { ok: false, status: 401, json: async () => ({ error: 'unauthorized' }) };
+        }
+        if (urlStr.includes('/nodes')) return { ok: true, status: 200, json: async () => ({ success: true, nodes: [{ node_id: 'n1', status: 'online' }] }) };
+        if (urlStr.includes('/bots')) return { ok: true, status: 200, json: async () => ({ success: true, bots: [{ bot_id: 'b1', status: 'idle' }] }) };
+        if (urlStr.includes('/approvals')) return { ok: true, status: 200, json: async () => ({ success: true, approvals: [] }) };
+        if (urlStr.includes('/models')) return { ok: true, status: 200, json: async () => ({ success: true, models: ['gpt-5.4'], default_model: 'gpt-5.4' }) };
+        return { ok: true, status: 200, json: async () => ({ success: true, sessions: [], active_session_id: null, total: 0, has_more: false, events: [] }) };
+    };
+
+    try {
+        // 23(a): 原生正常启动（requestAuthSnapshot 及时注入令牌）-> 首屏全量鉴权加载，仅建立 1 次 WS，零关闭重连
+        {
+            localStorage.clear();
+            sessionStorage.clear();
+            sockets.length = 0;
+            const bridgePosts = [];
+            const fetchLog = [];
+            globalThis.window.AndroidPcCliVoiceChannel = { postMessage: (raw) => bridgePosts.push(JSON.parse(raw)) };
+            globalThis.fetch = makeAuthMockFetch('native-ok-23a', fetchLog);
+            const appCtx = await bootMobileApp('23a');
+            try {
+                const mountedP = appCtx.runMounted();
+                await Promise.resolve();
+                assert.equal(bridgePosts.length, 1);
+                assert.equal(bridgePosts[0].action, 'requestAuthSnapshot');
+                assert.equal(fetchLog.length, 0, 'no fetch before native initial token resolves');
+
+                appCtx.storeMod.applyNativeToken('native-ok-23a', true);
+                await mountedP;
+                await new Promise((r) => setTimeout(r, 15));
+
+                assert.equal(sockets.length, 1, 'normal native startup must create exactly 1 WebSocket');
+                assert.equal(sockets[0].closed, false, 'the single startup WebSocket must NOT be closed/replaced');
+                assert.equal(fetchLog.filter((c) => c.url.includes('/passkey/session')).length, 0);
+                for (const pathPart of ['/nodes', '/bots', '/approvals', '/models']) {
+                    const hit = fetchLog.find((c) => c.url.includes(pathPart));
+                    assert.ok(hit, `expected startup call to ${pathPart}`);
+                    assert.equal(hit.auth, 'Bearer native-ok-23a');
+                }
+                assert.deepEqual(appCtx.storeMod.store.models, ['gpt-5.4']);
+                assert.equal(appCtx.vm.showTokenModal.value, false);
+                assert.equal(localStorage.getItem('pc_cli_client_token'), null);
+            } finally {
+                appCtx.cleanup();
+                delete globalThis.window.AndroidPcCliVoiceChannel;
+            }
+        }
+
+        // 23(b): 原生返回 snapshot_empty -> 业务请求数为 0、WS 建连数为 0、保持非 auth_required 且不弹登录框；迟到凭据到达后完整初始化（含 models）且仅 1 次 WS
+        {
+            localStorage.clear();
+            sessionStorage.clear();
+            sockets.length = 0;
+            const bridgePosts = [];
+            const fetchLog = [];
+            globalThis.window.AndroidPcCliVoiceChannel = { postMessage: (raw) => bridgePosts.push(JSON.parse(raw)) };
+            globalThis.fetch = makeAuthMockFetch('late-empty-tok-23b', fetchLog);
+            const appCtx = await bootMobileApp('23b');
+            try {
+                const mountedP = appCtx.runMounted();
+                await Promise.resolve();
+                appCtx.storeMod.applyNativeToken('', false, '', 'snapshot_empty');
+                await mountedP;
+                await new Promise((r) => setTimeout(r, 15));
+
+                assert.equal(fetchLog.length, 0, 'snapshot_empty MUST NOT send /nodes, /bots, /approvals, /models, or /passkey/session');
+                assert.equal(sockets.length, 0, 'snapshot_empty MUST NOT open WebSocket');
+                assert.notEqual(appCtx.storeMod.store.wsState, 'auth_required');
+                assert.equal(appCtx.vm.showTokenModal.value, false, 'snapshot_empty must NOT open web login modal');
+
+                // 可见性事件同样不得触发未认证请求
+                for (const visHandler of (appCtx.docListeners.visibilitychange || [])) {
+                    visHandler();
+                }
+                await Promise.resolve();
+                assert.equal(fetchLog.length, 0, 'visibilitychange while waiting must NOT send unauthenticated requests');
+                assert.equal(sockets.length, 0);
+
+                // 迟到的有效原生凭据到达 -> 自动完成唯一一次完整初始化（含 models）与单次 WS 建连
+                appCtx.storeMod.applyNativeToken('late-empty-tok-23b', true);
+                await new Promise((r) => setTimeout(r, 25));
+
+                assert.equal(sockets.length, 1, 'late credential after snapshot_empty must open exactly 1 WebSocket');
+                assert.equal(sockets[0].closed, false);
+                assert.equal(fetchLog.length > 0, true);
+                assert.ok(fetchLog.every((c) => c.auth === 'Bearer late-empty-tok-23b'), 'all late-init requests must carry Bearer token');
+                for (const pathPart of ['/nodes', '/bots', '/approvals', '/models']) {
+                    assert.ok(fetchLog.some((c) => c.url.includes(pathPart)), `late init must fetch ${pathPart}`);
+                }
+                assert.deepEqual(appCtx.storeMod.store.models, ['gpt-5.4']);
+                assert.equal(appCtx.vm.showTokenModal.value, false);
+                assert.equal(localStorage.getItem('pc_cli_client_token'), null);
+            } finally {
+                appCtx.cleanup();
+                delete globalThis.window.AndroidPcCliVoiceChannel;
+            }
+        }
+
+        // 23(c): 原生请求超过 2 秒超时 -> 与 snapshot_empty 相同保护（0 请求、0 WS、不入 auth_required、不弹框）；迟到凭据到达后完整初始化
+        {
+            localStorage.clear();
+            sessionStorage.clear();
+            sockets.length = 0;
+            const bridgePosts = [];
+            const fetchLog = [];
+            let timeout2000Cb = null;
+            globalThis.window.AndroidPcCliVoiceChannel = { postMessage: (raw) => bridgePosts.push(JSON.parse(raw)) };
+            globalThis.fetch = makeAuthMockFetch('late-timeout-tok-23c', fetchLog);
+            globalThis.setTimeout = (fn, ms, ...rest) => {
+                if (ms === 2000) {
+                    timeout2000Cb = fn;
+                    return 998002;
+                }
+                return origSetTimeoutStartup(fn, ms, ...rest);
+            };
+            const appCtx = await bootMobileApp('23c');
+            try {
+                const mountedP = appCtx.runMounted();
+                await Promise.resolve();
+                assert.equal(typeof timeout2000Cb, 'function', 'awaitNativeInitialToken must arm 2000ms timer');
+                timeout2000Cb();
+                await mountedP;
+                await new Promise((r) => setTimeout(r, 15));
+
+                assert.equal(fetchLog.length, 0, 'timeout MUST NOT send unauthenticated business requests');
+                assert.equal(sockets.length, 0, 'timeout MUST NOT open WebSocket');
+                assert.notEqual(appCtx.storeMod.store.wsState, 'auth_required');
+                assert.equal(appCtx.vm.showTokenModal.value, false);
+
+                // 恢复定时器后交付迟到有效凭据
+                appCtx.storeMod.applyNativeToken('late-timeout-tok-23c', true);
+                await new Promise((r) => setTimeout(r, 25));
+
+                assert.equal(sockets.length, 1);
+                assert.equal(sockets[0].closed, false);
+                assert.ok(fetchLog.every((c) => c.auth === 'Bearer late-timeout-tok-23c'));
+                for (const pathPart of ['/nodes', '/bots', '/approvals', '/models']) {
+                    assert.ok(fetchLog.some((c) => c.url.includes(pathPart)), `late init after timeout must fetch ${pathPart}`);
+                }
+                assert.deepEqual(appCtx.storeMod.store.models, ['gpt-5.4']);
+                assert.equal(appCtx.vm.showTokenModal.value, false);
+            } finally {
+                appCtx.cleanup();
+                globalThis.setTimeout = origSetTimeoutStartup;
+                delete globalThis.window.AndroidPcCliVoiceChannel;
+            }
+        }
+
+        // 23(d): 原生环境但用户已明确选择手动持久化 Token -> 启动直接建连并加载（不触发 requestAuthSnapshot）
+        {
+            localStorage.clear();
+            sessionStorage.clear();
+            localStorage.setItem('pc_cli_client_token', 'manual-kept-23d');
+            localStorage.setItem('pc_cli_manual_token_persisted', '1');
+            sockets.length = 0;
+            const bridgePosts = [];
+            const fetchLog = [];
+            globalThis.window.AndroidPcCliVoiceChannel = { postMessage: (raw) => bridgePosts.push(JSON.parse(raw)) };
+            globalThis.fetch = makeAuthMockFetch('manual-kept-23d', fetchLog);
+            const appCtx = await bootMobileApp('23d');
+            try {
+                await appCtx.runMounted();
+                await new Promise((r) => setTimeout(r, 15));
+
+                assert.equal(bridgePosts.filter((p) => p.action === 'requestAuthSnapshot').length, 0);
+                assert.equal(sockets.length, 1);
+                assert.equal(sockets[0].closed, false);
+                for (const pathPart of ['/nodes', '/bots', '/approvals', '/models']) {
+                    assert.ok(fetchLog.some((c) => c.url.includes(pathPart) && c.auth === 'Bearer manual-kept-23d'));
+                }
+                assert.equal(appCtx.vm.showTokenModal.value, false);
+            } finally {
+                appCtx.cleanup();
+                delete globalThis.window.AndroidPcCliVoiceChannel;
+            }
+        }
+
+        // 23(e): 浏览器独立使用（无原生 Bridge 且未登录）-> 保留原有初始化与 auth_required 弹窗行为
+        {
+            localStorage.clear();
+            sessionStorage.clear();
+            delete globalThis.window.AndroidPcCliVoiceChannel;
+            sockets.length = 0;
+            const fetchLog = [];
+            globalThis.fetch = async (url) => {
+                fetchLog.push({ url: String(url) });
+                return { ok: false, status: 401, json: async () => ({ error: 'unauthorized' }) };
+            };
+            const appCtx = await bootMobileApp('23e');
+            try {
+                await appCtx.runMounted();
+                await new Promise((r) => setTimeout(r, 25));
+
+                assert.ok(fetchLog.some((c) => c.url.includes('/passkey/session')), 'standalone browser must still probe /passkey/session');
+                assert.ok(fetchLog.some((c) => c.url.includes('/bots')), 'standalone browser keeps existing startup flow');
+                assert.equal(appCtx.storeMod.store.wsState, 'auth_required');
+                assert.equal(appCtx.vm.showTokenModal.value, true, 'standalone browser preserves web login modal');
+            } finally {
+                appCtx.cleanup();
+            }
+        }
+    } finally {
+        globalThis.fetch = origFetchStartup;
+        globalThis.setTimeout = origSetTimeoutStartup;
+        globalThis.document.addEventListener = origAddDocListenerStartup;
+        globalThis.document.removeEventListener = origRemoveDocListenerStartup;
+        globalThis.window.addEventListener = origAddWinListenerStartup;
+        globalThis.window.removeEventListener = origRemoveWinListenerStartup;
+        delete globalThis.__testPushMountedHook;
+        delete globalThis.__testPushUnmountedHook;
+        delete globalThis.__TEST_BOOT_APP_SETUP__;
+    }
+
+    console.log('Meeting & PC CLI session frontend: 23 scenarios passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });
