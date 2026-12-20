@@ -3,8 +3,14 @@ package com.liteagent.mobile
 import android.app.Activity
 import com.liteagent.mobile.core.network.models.PasskeyStatusResponse
 import com.liteagent.mobile.core.network.models.PocketIdStartResponse
+import com.liteagent.mobile.core.security.UserSession
 import com.liteagent.mobile.core.update.AppUpdateManager
 import com.liteagent.mobile.core.update.AppVersionDto
+import com.liteagent.mobile.ui.pcbots.PcBotsAuthSnapshot
+import com.liteagent.mobile.ui.pcbots.PcBotsRefreshOutcome
+import com.liteagent.mobile.ui.pcbots.PcBotsSnapshotSource
+import com.liteagent.mobile.ui.pcbots.handlePcBotsRefreshAuth
+import com.liteagent.mobile.ui.pcbots.shouldClearExpiredPcBotsSession
 import com.liteagent.mobile.ui.auth.POCKET_ID_ANDROID_REDIRECT_URI
 import com.liteagent.mobile.ui.auth.PendingPocketIdFlow
 import com.liteagent.mobile.ui.auth.PocketIdCallbackResult
@@ -401,5 +407,143 @@ class PocketIdAuthTest {
         assertFalse(AppUpdateManager.isCompatibleUpdate(debugDto, "com.liteagent.mobile", "release"))
         assertTrue(AppUpdateManager.isCompatibleUpdate(debugDto, "com.liteagent.mobile.debug", "debug"))
         assertFalse(AppUpdateManager.isCompatibleUpdate(releaseDto, "com.liteagent.mobile.debug", "debug"))
+    }
+
+    @Test
+    fun pc_bots_refresh_auth_covers_expiry_revocation_stale_race_manual_token_network_error_and_password_refresh() = runTest {
+        val serverUrl = "https://mail.maifeipin.com"
+        val targetUrl = "https://mail.maifeipin.com/mobile/"
+        val now = System.currentTimeMillis() / 1000L
+
+        // 1. Pocket ID 本地过期判定
+        val validShortSession = UserSession(
+            serverUrl = serverUrl,
+            username = "owner",
+            sessionId = "s1",
+            sessionToken = "tok1",
+            expiresAt = now + 3600,
+            refreshToken = null,
+            rememberMe = false
+        )
+        val expiredShortSession = validShortSession.copy(expiresAt = now - 10)
+        val expiredRefreshableSession = expiredShortSession.copy(
+            refreshToken = "rt1",
+            refreshExpiresAt = now + 86400
+        )
+        assertFalse(shouldClearExpiredPcBotsSession(null, now))
+        assertFalse(shouldClearExpiredPcBotsSession(validShortSession, now))
+        assertTrue(shouldClearExpiredPcBotsSession(expiredShortSession, now))
+        assertFalse(shouldClearExpiredPcBotsSession(expiredRefreshableSession, now))
+
+        // 2 & 3. Pocket ID 短期会话被服务端提前吊销（WS auth.error / HTTP 401 均通过 refreshAuth + failedToken 上报）
+        val storage = FakeTokenStorage(serverUrl)
+        val fakeService = FakeApiService()
+        val client = FakeApiClient(fakeService, storage)
+        val pkce = generatePkceS256()
+        val start = client.startPocketIdLogin(serverUrl, pkce.codeChallenge).getOrThrow()
+        assertTrue(client.exchangePocketIdLogin(serverUrl, start.state, "code_ok", pkce.codeVerifier).isSuccess)
+        val pocketSess = storage.getSession(serverUrl)!!
+        val pocketSnap = PcBotsAuthSnapshot(
+            serverUrl = serverUrl,
+            targetUrl = targetUrl,
+            token = pocketSess.sessionToken,
+            source = PcBotsSnapshotSource.PROACTIVE,
+            sessionId = pocketSess.sessionId
+        )
+
+        // 5. 网页手动输入错误 Token（failedToken 与原生注入快照不匹配）-> 严禁清除原生会话且严禁回传当前原生 Token
+        val manualWrongRes = handlePcBotsRefreshAuth(
+            serverUrl = serverUrl,
+            failedToken = "manual_wrong_token_xyz",
+            injectedSnapshot = pocketSnap,
+            tokenStorage = storage,
+            apiClient = client
+        )
+        assertEquals(PcBotsRefreshOutcome.CREDENTIAL_MISMATCH, manualWrongRes.outcome)
+        assertEquals("", manualWrongRes.tokenToInject)
+        assertEquals(pocketSess.sessionId, storage.getSession(serverUrl)?.sessionId)
+
+        // 缺少 failedToken 也严禁清除原生会话且严禁回传当前原生 Token
+        val missingTokenRes = handlePcBotsRefreshAuth(
+            serverUrl = serverUrl,
+            failedToken = null,
+            injectedSnapshot = pocketSnap,
+            tokenStorage = storage,
+            apiClient = client
+        )
+        assertEquals(PcBotsRefreshOutcome.CREDENTIAL_MISMATCH, missingTokenRes.outcome)
+        assertEquals("", missingTokenRes.tokenToInject)
+        assertEquals(pocketSess.sessionId, storage.getSession(serverUrl)?.sessionId)
+
+        // 匹配的原生注入凭据被拒绝 -> 原子清理并触发回统一登录页 (EXPLICIT_INVALID, tokenToInject="")
+        val revokedRes = handlePcBotsRefreshAuth(
+            serverUrl = serverUrl,
+            failedToken = pocketSess.sessionToken,
+            injectedSnapshot = pocketSnap,
+            tokenStorage = storage,
+            apiClient = client
+        )
+        assertEquals(PcBotsRefreshOutcome.EXPLICIT_INVALID, revokedRes.outcome)
+        assertEquals("", revokedRes.tokenToInject)
+        assertNull(storage.getSession(serverUrl))
+        assertFalse(storage.hasValidSession(serverUrl))
+
+        // 4. 旧会话认证失败消息迟到（原生已切换到新会话 B）：无论快照是旧 A 还是新 B，均返回 CREDENTIAL_MISMATCH 且严禁误清/回传 B
+        val sessB = UserSession(
+            serverUrl = serverUrl,
+            username = "owner_b",
+            sessionId = "sess_B",
+            sessionToken = "tok_B",
+            expiresAt = now + 7200,
+            refreshToken = null,
+            rememberMe = false
+        )
+        storage.saveSession(sessB)
+        val staleSnapA = PcBotsAuthSnapshot(
+            serverUrl = serverUrl,
+            targetUrl = targetUrl,
+            token = "tok_A",
+            source = PcBotsSnapshotSource.PROACTIVE,
+            sessionId = "sess_A"
+        )
+        val currentSnapB = PcBotsAuthSnapshot(
+            serverUrl = serverUrl,
+            targetUrl = targetUrl,
+            token = "tok_B",
+            source = PcBotsSnapshotSource.PROACTIVE,
+            sessionId = "sess_B"
+        )
+        val staleResA = handlePcBotsRefreshAuth(serverUrl, "tok_A", staleSnapA, storage, client)
+        assertEquals(PcBotsRefreshOutcome.CREDENTIAL_MISMATCH, staleResA.outcome)
+        assertEquals("", staleResA.tokenToInject)
+        assertEquals("sess_B", storage.getSession(serverUrl)?.sessionId)
+
+        val staleResB = handlePcBotsRefreshAuth(serverUrl, "tok_A", currentSnapB, storage, client)
+        assertEquals(PcBotsRefreshOutcome.CREDENTIAL_MISMATCH, staleResB.outcome)
+        assertEquals("", staleResB.tokenToInject)
+        assertEquals("sess_B", storage.getSession(serverUrl)?.sessionId)
+
+        // 6. 密码会话网络故障/5xx -> TRANSIENT_FAILURE，不误登出，保留本地会话
+        assertTrue(client.login(serverUrl, "admin", "secret", rememberMe = true).isSuccess)
+        val pwSess = storage.getSession(serverUrl)!!
+        val pwSnap = PcBotsAuthSnapshot(
+            serverUrl = serverUrl,
+            targetUrl = targetUrl,
+            token = pwSess.sessionToken,
+            source = PcBotsSnapshotSource.PROACTIVE,
+            sessionId = pwSess.sessionId
+        )
+        fakeService.shouldFailRefresh = true
+        fakeService.refreshFailureCode = 503
+        val netErrRes = handlePcBotsRefreshAuth(serverUrl, pwSess.sessionToken, pwSnap, storage, client)
+        assertEquals(PcBotsRefreshOutcome.TRANSIENT_FAILURE, netErrRes.outcome)
+        assertEquals("5xx 故障不得误登出密码会话", pwSess.sessionId, storage.getSession(serverUrl)?.sessionId)
+
+        // 7. 密码会话可正常续期 -> RENEWED，无感轮换新 Token
+        fakeService.shouldFailRefresh = false
+        val refreshedRes = handlePcBotsRefreshAuth(serverUrl, pwSess.sessionToken, pwSnap, storage, client)
+        assertEquals(PcBotsRefreshOutcome.RENEWED, refreshedRes.outcome)
+        assertEquals("refreshed_session_token", refreshedRes.tokenToInject)
+        assertEquals("refreshed_session_token", storage.getSession(serverUrl)?.sessionToken)
     }
 }

@@ -79,12 +79,14 @@ internal data class PcBotsAuthSnapshot(
     val serverUrl: String,
     val targetUrl: String,
     val token: String,
-    val source: PcBotsSnapshotSource = PcBotsSnapshotSource.PROACTIVE
+    val source: PcBotsSnapshotSource = PcBotsSnapshotSource.PROACTIVE,
+    val sessionId: String = ""
 )
 
 private data class VoiceBridgeRequest(
     val action: String? = null,
     val reqId: String? = null,
+    val failedToken: String? = null,
     val target: String? = null,
     val botId: String? = null,
     val filename: String? = null,
@@ -165,44 +167,130 @@ internal fun shouldInjectUnpairedSnapshot(
     return snapshot.source == PcBotsSnapshotSource.PROACTIVE
 }
 
+internal fun shouldClearExpiredPcBotsSession(
+    session: com.liteagent.mobile.core.security.UserSession?,
+    nowEpochSec: Long = System.currentTimeMillis() / 1000L
+): Boolean {
+    if (session == null) return false
+    val sessionValid = session.sessionToken.isNotBlank() && session.expiresAt > nowEpochSec
+    val canRefresh = !session.refreshToken.isNullOrBlank() && session.refreshExpiresAt > nowEpochSec
+    return !sessionValid && !canRefresh
+}
+
+internal enum class PcBotsRefreshOutcome {
+    RENEWED,
+    TRANSIENT_FAILURE,
+    EXPLICIT_INVALID,
+    CREDENTIAL_MISMATCH
+}
+
+internal data class PcBotsRefreshResult(
+    val outcome: PcBotsRefreshOutcome,
+    val tokenToInject: String = ""
+)
+
+internal suspend fun handlePcBotsRefreshAuth(
+    serverUrl: String,
+    failedToken: String?,
+    injectedSnapshot: PcBotsAuthSnapshot?,
+    tokenStorage: SecureTokenStorage,
+    apiClient: ApiClient?
+): PcBotsRefreshResult {
+    val normalizedServer = ServerUrlNormalizer.normalize(serverUrl)
+    val snap = injectedSnapshot ?: return PcBotsRefreshResult(PcBotsRefreshOutcome.CREDENTIAL_MISMATCH)
+    if (ServerUrlNormalizer.normalize(snap.serverUrl) != normalizedServer) {
+        return PcBotsRefreshResult(PcBotsRefreshOutcome.CREDENTIAL_MISMATCH)
+    }
+    val injectedToken = snap.token.trim()
+    val injectedSessionId = snap.sessionId.trim()
+    val reportedFailed = failedToken?.trim().orEmpty()
+    // 严格校验 Web 端上报的失败凭据就是原生最近注入的会话 Token：
+    // 杜绝旧会话迟到消息或网页手动输入错误 Token 误清当前有效原生会话，也严禁回传当前原生 Token！
+    if (injectedToken.isBlank() || injectedSessionId.isBlank() || reportedFailed.isBlank()) {
+        return PcBotsRefreshResult(PcBotsRefreshOutcome.CREDENTIAL_MISMATCH)
+    }
+    val matchesInjected = java.security.MessageDigest.isEqual(
+        reportedFailed.toByteArray(Charsets.UTF_8),
+        injectedToken.toByteArray(Charsets.UTF_8)
+    )
+    if (!matchesInjected) {
+        return PcBotsRefreshResult(PcBotsRefreshOutcome.CREDENTIAL_MISMATCH)
+    }
+    val currentBefore = try {
+        tokenStorage.getSession(normalizedServer)
+    } catch (_: Exception) {
+        null
+    } ?: return PcBotsRefreshResult(PcBotsRefreshOutcome.CREDENTIAL_MISMATCH)
+    if (currentBefore.sessionId != injectedSessionId) {
+        return PcBotsRefreshResult(PcBotsRefreshOutcome.CREDENTIAL_MISMATCH)
+    }
+
+    val refreshedOk = try {
+        apiClient?.handleUnauthorized(
+            serverUrl = normalizedServer,
+            tokenUsed = injectedToken,
+            sessionIdUsed = injectedSessionId
+        ) ?: false
+    } catch (_: Exception) {
+        false
+    }
+
+    val currentAfter = try {
+        tokenStorage.getSession(normalizedServer)
+    } catch (_: Exception) {
+        null
+    }
+
+    return when {
+        refreshedOk && currentAfter != null && currentAfter.sessionId == injectedSessionId && currentAfter.sessionToken.isNotBlank() -> {
+            PcBotsRefreshResult(PcBotsRefreshOutcome.RENEWED, currentAfter.sessionToken)
+        }
+        currentAfter == null || currentAfter.sessionId != injectedSessionId -> {
+            PcBotsRefreshResult(PcBotsRefreshOutcome.EXPLICIT_INVALID, "")
+        }
+        else -> {
+            PcBotsRefreshResult(PcBotsRefreshOutcome.TRANSIENT_FAILURE, injectedToken)
+        }
+    }
+}
+
 internal fun buildTokenInjectionScript(
     token: String,
     refreshedOk: Boolean = true,
-    reqId: String = ""
+    reqId: String = "",
+    outcome: String = ""
 ): String {
     val quoted = pcBotsGson.toJson(token)
     val okLiteral = if (refreshedOk) "true" else "false"
     if (reqId.isNotBlank()) {
         val reqLiteral = pcBotsGson.toJson(reqId)
+        val outcomeArg = if (outcome.isNotBlank()) ", ${pcBotsGson.toJson(outcome)}" else ""
         return """
             (function() {
               try {
                 if (typeof window.__onPcCliNativeToken === 'function') {
-                  window.__onPcCliNativeToken($quoted, $okLiteral, $reqLiteral);
+                  window.__onPcCliNativeToken($quoted, $okLiteral, $reqLiteral$outcomeArg);
                 }
               } catch (e) {}
             })();
         """.trimIndent()
     }
+    // 严格仅内存注入原生 Token（绝不写入 localStorage / sessionStorage，并清理历史未标记残留）
     return """
         (function() {
           try {
             var tok = $quoted;
+            if (window.localStorage && window.localStorage.getItem('pc_cli_manual_token_persisted') !== '1') {
+              window.localStorage.removeItem('pc_cli_client_token');
+            }
+            if (window.sessionStorage && (!window.localStorage || window.localStorage.getItem('pc_cli_manual_token_persisted') !== '1')) {
+              window.sessionStorage.removeItem('pc_cli_token_source');
+            }
             if (typeof window.__onPcCliNativeToken === 'function') {
               window.__onPcCliNativeToken(tok, $okLiteral);
               return;
             }
-            var key = 'pc_cli_client_token';
-            var prev = window.localStorage.getItem(key) || '';
-            if (tok) {
-              if (prev !== tok) {
-                window.localStorage.setItem(key, tok);
-                window.location.reload();
-              }
-            } else if (prev) {
-              window.localStorage.removeItem(key);
-              window.location.reload();
-            }
+            window.__pcCliPendingNativeToken = { token: tok, refreshedOk: $okLiteral };
           } catch (e) {}
         })();
     """.trimIndent()
@@ -289,6 +377,22 @@ fun PcBotsScreen(
             apiClient?.ensureFreshSession(serverUrl, force = forceRefresh)
         } catch (_: Exception) {
         }
+        val currentSession = try {
+            tokenStorage.getSession(serverUrl)
+        } catch (_: Exception) {
+            null
+        }
+        if (shouldClearExpiredPcBotsSession(currentSession)) {
+            val expired = currentSession!!
+            try {
+                tokenStorage.clearSession(
+                    serverUrl = serverUrl,
+                    matchingToken = expired.sessionToken,
+                    matchingSessionId = expired.sessionId
+                )
+            } catch (_: Exception) {
+            }
+        }
         val targetForServer = buildMobilePwaUrl(serverUrl)
         val loadedToken = try {
             tokenStorage.getGeneralToken(serverUrl)
@@ -314,7 +418,8 @@ fun PcBotsScreen(
             serverUrl = serverUrl,
             targetUrl = targetForServer,
             token = loadedToken,
-            source = effectiveSource
+            source = effectiveSource,
+            sessionId = currentSession?.sessionId.orEmpty()
         )
         if (normNew == ServerUrlNormalizer.normalize(currentServerState.value)) {
             readySnapshot = snap
@@ -576,29 +681,82 @@ fun PcBotsScreen(
                     "refreshAuth" -> {
                         val refreshReqId = req.reqId?.trim().orEmpty()
                         if (refreshReqId.isEmpty()) return@post
+                        val reportedFailedToken = req.failedToken
+                        val snapshotAtRequest = currentSnapshotState.value
                         val targetSrv = currentServerState.value
                         val normTargetSrv = ServerUrlNormalizer.normalize(targetSrv)
                         activeRefreshAuthCount += 1
                         activeRefreshServers[normTargetSrv] = (activeRefreshServers[normTargetSrv] ?: 0) + 1
                         scope.launch {
                             try {
-                                var refreshedOk = false
-                                try {
-                                    refreshedOk = apiClient?.ensureFreshSession(targetSrv, force = true) ?: false
-                                } catch (_: Exception) {
-                                }
-                                val snap = syncAuthSnapshot(
+                                val result = handlePcBotsRefreshAuth(
                                     serverUrl = targetSrv,
-                                    forceRefresh = false,
-                                    requestedSource = PcBotsSnapshotSource.REFRESH_AUTH
+                                    failedToken = reportedFailedToken,
+                                    injectedSnapshot = snapshotAtRequest,
+                                    tokenStorage = tokenStorage,
+                                    apiClient = apiClient
                                 )
                                 val sameActiveServer = normTargetSrv == ServerUrlNormalizer.normalize(currentServerState.value)
-                                val tok = if (sameActiveServer) resolveTokenForUrl(view.url, snap) else null
-                                if (tok != null) {
-                                    view.evaluateJavascript(
-                                        buildTokenInjectionScript(tok, refreshedOk = refreshedOk, reqId = refreshReqId),
-                                        null
-                                    )
+                                when (result.outcome) {
+                                    PcBotsRefreshOutcome.CREDENTIAL_MISMATCH -> {
+                                        // 凭据不匹配（例如手动 Token 或迟到旧凭据）：严禁调用 syncAuthSnapshot，严禁回传当前原生 Token！
+                                        if (sameActiveServer && isSameOrigin(view.url, buildMobilePwaUrl(targetSrv))) {
+                                            view.evaluateJavascript(
+                                                buildTokenInjectionScript(
+                                                    token = "",
+                                                    refreshedOk = false,
+                                                    reqId = refreshReqId,
+                                                    outcome = "mismatch"
+                                                ),
+                                                null
+                                            )
+                                        }
+                                    }
+                                    PcBotsRefreshOutcome.RENEWED -> {
+                                        val snap = syncAuthSnapshot(
+                                            serverUrl = targetSrv,
+                                            forceRefresh = false,
+                                            requestedSource = PcBotsSnapshotSource.REFRESH_AUTH
+                                        )
+                                        val tok = if (sameActiveServer) resolveTokenForUrl(view.url, snap) else null
+                                        if (tok != null) {
+                                            view.evaluateJavascript(
+                                                buildTokenInjectionScript(
+                                                    token = tok,
+                                                    refreshedOk = true,
+                                                    reqId = refreshReqId,
+                                                    outcome = "renewed"
+                                                ),
+                                                null
+                                            )
+                                        }
+                                    }
+                                    PcBotsRefreshOutcome.EXPLICIT_INVALID -> {
+                                        if (sameActiveServer && isSameOrigin(view.url, buildMobilePwaUrl(targetSrv))) {
+                                            view.evaluateJavascript(
+                                                buildTokenInjectionScript(
+                                                    token = "",
+                                                    refreshedOk = false,
+                                                    reqId = refreshReqId,
+                                                    outcome = "invalid"
+                                                ),
+                                                null
+                                            )
+                                        }
+                                    }
+                                    PcBotsRefreshOutcome.TRANSIENT_FAILURE -> {
+                                        if (sameActiveServer && isSameOrigin(view.url, buildMobilePwaUrl(targetSrv))) {
+                                            view.evaluateJavascript(
+                                                buildTokenInjectionScript(
+                                                    token = result.tokenToInject,
+                                                    refreshedOk = false,
+                                                    reqId = refreshReqId,
+                                                    outcome = "transient_failure"
+                                                ),
+                                                null
+                                            )
+                                        }
+                                    }
                                 }
                             } finally {
                                 val nextForSrv = ((activeRefreshServers[normTargetSrv] ?: 1) - 1).coerceAtLeast(0)
@@ -749,24 +907,15 @@ fun PcBotsScreen(
                                         lastLoadedTargetUrl = snap.targetUrl
                                         wv.loadUrl(snap.targetUrl)
                                     } else {
-                                        val tok = resolveTokenForUrl(wv.url, snap)
-                                        if (tok != null) {
-                                            val quoted = pcBotsGson.toJson(tok)
-                                            val syncOnlyScript = "(function(){try{var t=$quoted;if(t){window.localStorage.setItem('pc_cli_client_token',t);}else{window.localStorage.removeItem('pc_cli_client_token');}}catch(e){}})();"
-                                            wv.evaluateJavascript(syncOnlyScript) {
-                                                if (
-                                                    webViewRef === wv &&
-                                                    normRequested == ServerUrlNormalizer.normalize(currentServerState.value) &&
-                                                    isSameOrigin(wv.url, snap.targetUrl)
-                                                ) {
-                                                    wv.reload()
-                                                }
+                                        val clearLegacyScript = "(function(){try{if(window.localStorage&&window.localStorage.getItem('pc_cli_manual_token_persisted')!=='1'){window.localStorage.removeItem('pc_cli_client_token');}if(window.sessionStorage&&(!window.localStorage||window.localStorage.getItem('pc_cli_manual_token_persisted')!=='1')){window.sessionStorage.removeItem('pc_cli_token_source');}}catch(e){}})();"
+                                        wv.evaluateJavascript(clearLegacyScript) {
+                                            if (
+                                                webViewRef === wv &&
+                                                normRequested == ServerUrlNormalizer.normalize(currentServerState.value) &&
+                                                isSameOrigin(wv.url, snap.targetUrl)
+                                            ) {
+                                                wv.reload()
                                             }
-                                        } else if (
-                                            webViewRef === wv &&
-                                            normRequested == ServerUrlNormalizer.normalize(currentServerState.value)
-                                        ) {
-                                            wv.reload()
                                         }
                                     }
                                 }

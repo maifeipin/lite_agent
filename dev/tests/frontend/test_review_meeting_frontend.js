@@ -413,7 +413,7 @@ function login() {
         postMessage: (raw) => bridgePosts.push(JSON.parse(raw)),
     };
     sockets.length = 0;
-    storeMod.saveToken('native-old');
+    storeMod.saveToken('native-old', { source: 'native' });
     storeMod.connectWs();
     assert.equal(sockets.length, 1);
     sockets[0].onopen();
@@ -452,7 +452,7 @@ function login() {
         // 子路径 A：带配对 reqId 的迟到回调
         bridgePosts.length = 0;
         sockets.length = 0;
-        storeMod.saveToken('native-timeout-A');
+        storeMod.saveToken('native-timeout-A', { source: 'native' });
         storeMod.connectWs();
         sockets[0].onopen();
         sockets[0].onmessage({ data: JSON.stringify({ type: 'auth.error' }) });
@@ -470,7 +470,7 @@ function login() {
         // 子路径 B：兼容旧版 APK 无 reqId 双参回调（超时 → 切换 → 迟到双参回调）
         bridgePosts.length = 0;
         sockets.length = 0;
-        storeMod.saveToken('native-timeout-B');
+        storeMod.saveToken('native-timeout-B', { source: 'native' });
         storeMod.connectWs();
         sockets[0].onopen();
         sockets[0].onmessage({ data: JSON.stringify({ type: 'auth.error' }) });
@@ -484,7 +484,7 @@ function login() {
         // 子路径 C：仅超时未切换凭证，迟到续期回调同样必须被拒绝
         bridgePosts.length = 0;
         sockets.length = 0;
-        storeMod.saveToken('native-timeout-C');
+        storeMod.saveToken('native-timeout-C', { source: 'native' });
         storeMod.connectWs();
         sockets[0].onopen();
         sockets[0].onmessage({ data: JSON.stringify({ type: 'auth.error' }) });
@@ -498,7 +498,7 @@ function login() {
         // 子路径 D：A 续期超时 → 用户切换到 B → B 又发起新一轮续期 → 此时 A 的迟到无 ID 双参回调（或旧 reqId 回调）绝不可被认成 B 的响应，随后 B 的配对 reqId 正常生效
         bridgePosts.length = 0;
         sockets.length = 0;
-        storeMod.saveToken('native-chain-A');
+        storeMod.saveToken('native-chain-A', { source: 'native' });
         storeMod.connectWs();
         sockets[0].onopen();
         sockets[0].onmessage({ data: JSON.stringify({ type: 'auth.error' }) });
@@ -506,7 +506,7 @@ function login() {
         fallbackTimeoutFn();
         assert.equal(storeMod.store.wsState, 'auth_required');
         // 切换到 B，B 连接后也收到 auth.error 并发起新一轮续期
-        storeMod.saveToken('native-chain-B');
+        storeMod.saveToken('native-chain-B', { source: 'native' });
         storeMod.connectWs();
         assert.equal(sockets.length, 2);
         sockets[1].onopen();
@@ -708,5 +708,332 @@ function login() {
         assert.ok(ktSrc.includes('"saveTextFile"'), 'Android bridge must handle saveTextFile for .md export');
     }
 
-    console.log('Meeting & PC CLI session frontend: 20 scenarios passed');
+    // 21: Android Pocket ID 原生凭据仅内存隔离、手动 Token 隔离、HTTP 401 + WS auth.error 并发、403 与 401 行为验证
+    localStorage.clear();
+    sessionStorage.clear();
+    // (a) 模拟旧版 APK 遗留的未标记 localStorage 原生凭据，在存在 AndroidPcCliVoiceChannel 时启动即清除且不读取
+    localStorage.setItem('pc_cli_client_token', 'legacy-leaked-pocket-id-tok');
+    sessionStorage.setItem('pc_cli_token_source', 'manual');
+    const nativeBridgePosts = [];
+    globalThis.window.AndroidPcCliVoiceChannel = {
+        postMessage: (raw) => nativeBridgePosts.push(JSON.parse(raw)),
+    };
+    try {
+        sockets.length = 0;
+        const pocketMod = await import(`${storeAbsUrl}?pocket_iso=1`);
+        assert.equal(pocketMod.store.token, '', 'unmarked legacy native residue must be purged on startup');
+        assert.equal(localStorage.getItem('pc_cli_client_token'), null, 'legacy residue must be removed from localStorage');
+        assert.equal(pocketMod.getPersistedManualToken(), '');
+
+        // 原生注入 Pocket ID 短期凭据：仅保存在 JS 内存，严禁写入 localStorage / sessionStorage
+        pocketMod.applyNativeToken('pocket-id-short-tok-1', true);
+        assert.equal(pocketMod.store.token, 'pocket-id-short-tok-1');
+        assert.equal(localStorage.getItem('pc_cli_client_token'), null, 'Pocket ID native token MUST NOT persist to localStorage');
+        assert.equal(sessionStorage.getItem('pc_cli_token_source'), null, 'Pocket ID native token MUST NOT write sessionStorage');
+        assert.equal(pocketMod.getPersistedManualToken(), '');
+        assert.equal(sockets.length, 1);
+
+        // 也验证模块加载前通过 window.__pcCliPendingNativeToken 内存注入同样不落盘
+        globalThis.window.__pcCliPendingNativeToken = { token: 'pending-mem-tok', refreshedOk: true };
+        const pendingMod = await import(`${storeAbsUrl}?pocket_iso=2`);
+        assert.equal(pendingMod.store.token, 'pending-mem-tok');
+        assert.equal(localStorage.getItem('pc_cli_client_token'), null);
+        assert.equal(globalThis.window.__pcCliPendingNativeToken, undefined);
+
+        // (b) 手动 Token 模式：独立保留 localStorage 持久化；鉴权失败不请求原生续期，也不被 mismatch/unpaired 回调覆盖
+        nativeBridgePosts.length = 0;
+        sockets.length = 0;
+        pocketMod.saveToken('manual-wrong-tok', { source: 'manual', userInitiated: true });
+        assert.equal(pocketMod.store.token, 'manual-wrong-tok');
+        assert.equal(localStorage.getItem('pc_cli_client_token'), 'manual-wrong-tok');
+        assert.equal(localStorage.getItem('pc_cli_manual_token_persisted'), '1');
+        assert.equal(pocketMod.getPersistedManualToken(), 'manual-wrong-tok');
+
+        // 手动 Token 遇到 WS auth.error 与 HTTP 401 时，绝不触发 AndroidPcCliVoiceChannel refreshAuth
+        pocketMod.connectWs();
+        sockets[0].onopen();
+        sockets[0].onmessage({ data: JSON.stringify({ type: 'auth.error' }) });
+        assert.equal(nativeBridgePosts.length, 0, 'manual token WS failure must NOT post refreshAuth');
+        assert.equal(pocketMod.store.wsState, 'auth_required');
+
+        globalThis.fetch = async () => ({ ok: false, status: 401, json: async () => ({ error: 'unauthorized' }) });
+        await assert.rejects(pocketMod.fetchBots(), /鉴权失败/);
+        assert.equal(nativeBridgePosts.length, 0, 'manual token HTTP 401 must NOT post refreshAuth');
+
+        // 即使有未配对的原生注入或失败回调到达，也绝不覆盖当前手动 Token
+        pocketMod.applyNativeToken('should-not-replace-manual', true);
+        pocketMod.applyNativeToken('should-not-replace-on-false', false, 'nonexistent_req', 'mismatch');
+        assert.equal(pocketMod.store.token, 'manual-wrong-tok');
+        assert.equal(localStorage.getItem('pc_cli_client_token'), 'manual-wrong-tok');
+
+        // 重载后，显式标记的手动 Token 应保留（区别于历史未标记原生残留）
+        const reloadManualMod = await import(`${storeAbsUrl}?pocket_iso=3`);
+        assert.equal(reloadManualMod.store.token, 'manual-wrong-tok');
+        assert.equal(reloadManualMod.getPersistedManualToken(), 'manual-wrong-tok');
+
+        // (c) 并发 HTTP 401 + WS auth.error（正向与反向）共用同一个 pending 请求，禁止提前清除状态或丢弃成功回调
+        localStorage.clear();
+        sessionStorage.clear();
+        nativeBridgePosts.length = 0;
+        sockets.length = 0;
+        const concMod = await import(`${storeAbsUrl}?pocket_iso=4`);
+        concMod.applyNativeToken('native-conc-1', true);
+        assert.equal(sockets.length, 1);
+        sockets[0].onopen();
+        sockets[0].onmessage({ data: JSON.stringify({ type: 'auth.ok' }) });
+        assert.equal(concMod.store.wsState, 'connected');
+
+        let botsCalls = 0;
+        globalThis.fetch = async (url, opts) => {
+            const auth = (opts.headers || {}).Authorization;
+            if (url.endsWith('/bots')) {
+                botsCalls += 1;
+                if (auth === 'Bearer native-conc-1') {
+                    return { ok: false, status: 401, json: async () => ({ error: 'expired' }) };
+                }
+                if (auth === 'Bearer native-conc-2') {
+                    return { ok: true, status: 200, json: async () => ({ success: true, bots: [{ bot_id: 'b_ok', status: 'idle' }] }) };
+                }
+            }
+            return { ok: true, status: 200, json: async () => ({ success: true, nodes: [], approvals: [] }) };
+        };
+
+        // 1) HTTP 401 先触发原生续期，在回调未到达前 WS 收到 auth.error
+        const pendingFetch = concMod.fetchBots();
+        await new Promise(r => setTimeout(r, 10));
+        assert.equal(nativeBridgePosts.length, 1);
+        assert.equal(nativeBridgePosts[0].action, 'refreshAuth');
+        assert.equal(nativeBridgePosts[0].failedToken, 'native-conc-1');
+        const concReqId = nativeBridgePosts[0].reqId;
+
+        sockets[0].onmessage({ data: JSON.stringify({ type: 'auth.error' }) });
+        assert.equal(nativeBridgePosts.length, 1, 'concurrent WS auth.error MUST share existing pending refresh');
+        assert.notEqual(concMod.store.wsState, 'auth_required', 'concurrent WS auth.error MUST NOT clear pending or flip auth_required');
+
+        // 原生续期成功返回 -> HTTP 重试成功、WS 使用新令牌重连、且新令牌仍不写入 localStorage
+        concMod.applyNativeToken('native-conc-2', true, concReqId, 'renewed');
+        const botsRes = await pendingFetch;
+        assert.equal(botsRes.length, 1);
+        assert.equal(botsRes[0].bot_id, 'b_ok');
+        assert.equal(concMod.store.token, 'native-conc-2');
+        assert.equal(localStorage.getItem('pc_cli_client_token'), null);
+        assert.equal(sockets.length, 2);
+        sockets[1].onopen();
+        assert.equal(sockets[1].sent[0].token, 'native-conc-2');
+        sockets[1].onmessage({ data: JSON.stringify({ type: 'auth.ok' }) });
+
+        // 2) 反向顺序：WS auth.error 先触发，随后 HTTP 401 并发到达，共用同一个 pending 请求
+        nativeBridgePosts.length = 0;
+        globalThis.fetch = async (url, opts) => {
+            const auth = (opts.headers || {}).Authorization;
+            if (url.endsWith('/bots') && auth === 'Bearer native-conc-2') {
+                return { ok: false, status: 401, json: async () => ({ error: 'expired' }) };
+            }
+            if (url.endsWith('/bots') && auth === 'Bearer native-conc-3') {
+                return { ok: true, status: 200, json: async () => ({ success: true, bots: [{ bot_id: 'b_ok_3', status: 'idle' }] }) };
+            }
+            return { ok: true, status: 200, json: async () => ({ success: true, nodes: [], approvals: [] }) };
+        };
+        sockets[1].onmessage({ data: JSON.stringify({ type: 'auth.error' }) });
+        assert.equal(nativeBridgePosts.length, 1);
+        const revReqId = nativeBridgePosts[0].reqId;
+        const pendingRevFetch = concMod.fetchBots();
+        await new Promise(r => setTimeout(r, 10));
+        assert.equal(nativeBridgePosts.length, 1, 'concurrent HTTP 401 MUST join WS pending refresh');
+        concMod.applyNativeToken('native-conc-3', true, revReqId, 'renewed');
+        const revBots = await pendingRevFetch;
+        assert.equal(revBots[0].bot_id, 'b_ok_3');
+        assert.equal(concMod.store.token, 'native-conc-3');
+        assert.equal(localStorage.getItem('pc_cli_client_token'), null);
+
+        // (d) 原生模式下：普通权限不足 403 不得清除会话或触发 refreshAuth；明确 invalid 401 清理内存会话且不弹网页 Token 框
+        nativeBridgePosts.length = 0;
+        globalThis.fetch = async () => ({ ok: false, status: 403, json: async () => ({ error: '普通权限不足' }) });
+        await assert.rejects(concMod.fetchBots(), /普通权限不足/);
+        assert.equal(nativeBridgePosts.length, 0, 'HTTP 403 in native mode must NOT trigger refreshAuth');
+        assert.equal(concMod.store.token, 'native-conc-3', 'HTTP 403 must NOT clear native session token');
+        assert.notEqual(concMod.store.wsState, 'auth_required', 'HTTP 403 must NOT force web login modal');
+
+        // 明确 invalid 401
+        globalThis.fetch = async () => ({ ok: false, status: 401, json: async () => ({ error: 'revoked' }) });
+        const invFetch = concMod.fetchBots();
+        await new Promise(r => setTimeout(r, 10));
+        assert.equal(nativeBridgePosts.length, 1);
+        concMod.applyNativeToken('', false, nativeBridgePosts[0].reqId, 'invalid');
+        await assert.rejects(invFetch, /会话已过期/);
+        assert.equal(concMod.store.token, '');
+        assert.equal(concMod.store.wsState, 'auth_required');
+        assert.equal(concMod.store.nativeAuthInvalid, true);
+        assert.equal(localStorage.getItem('pc_cli_client_token'), null);
+
+        // (e) HTTP 401 原生续期 pending 期间收到迟到的 WS auth.ok，不得清除 pending 状态、定时器或丢弃成功回调
+        localStorage.clear();
+        sessionStorage.clear();
+        nativeBridgePosts.length = 0;
+        sockets.length = 0;
+        const authOkMod = await import(`${storeAbsUrl}?pocket_iso=5`);
+        authOkMod.applyNativeToken('native-authok-1', true);
+        assert.equal(sockets.length, 1);
+        sockets[0].onopen();
+        globalThis.fetch = async (url, opts) => {
+            const auth = (opts.headers || {}).Authorization;
+            if (url.endsWith('/bots') && auth === 'Bearer native-authok-1') {
+                return { ok: false, status: 401, json: async () => ({ error: 'expired' }) };
+            }
+            if (url.endsWith('/bots') && auth === 'Bearer native-authok-2') {
+                return { ok: true, status: 200, json: async () => ({ success: true, bots: [{ bot_id: 'b_authok', status: 'idle' }] }) };
+            }
+            return { ok: true, status: 200, json: async () => ({ success: true, nodes: [], approvals: [] }) };
+        };
+        const pendingBeforeAuthOk = authOkMod.fetchBots();
+        await new Promise(r => setTimeout(r, 10));
+        assert.equal(nativeBridgePosts.length, 1);
+        const authOkReqId = nativeBridgePosts[0].reqId;
+
+        // 迟到的 WS auth.ok 在原生续期 pending 期间到达
+        sockets[0].onmessage({ data: JSON.stringify({ type: 'auth.ok' }) });
+        // 原生续期随后成功返回新令牌：绝不得因为中间收到 auth.ok 而被丢弃
+        authOkMod.applyNativeToken('native-authok-2', true, authOkReqId, 'renewed');
+        const authOkBots = await pendingBeforeAuthOk;
+        assert.equal(authOkBots[0].bot_id, 'b_authok');
+        assert.equal(authOkMod.store.token, 'native-authok-2');
+        assert.equal(sockets.length, 2);
+        sockets[1].onopen();
+        assert.equal(sockets[1].sent[0].token, 'native-authok-2');
+
+        // (f) transient_failure 保留原生凭据、不进入 auth_required，允许网络恢复后同一 Token 有限次重试并成功，超出上限后停止循环
+        localStorage.clear();
+        sessionStorage.clear();
+        nativeBridgePosts.length = 0;
+        sockets.length = 0;
+        const origSetTimeoutTrans = globalThis.setTimeout;
+        globalThis.setTimeout = (fn, ms, ...rest) => {
+            // 抑制 2s+ 的 WS 自动重连定时器防止测试进程挂起或干扰手工步骤，4500ms 兜底定时器照常交由测试控制
+            if (ms >= 1000 && ms !== 4500) return 999888;
+            return origSetTimeoutTrans(fn, ms, ...rest);
+        };
+        try {
+            const transMod = await import(`${storeAbsUrl}?pocket_iso=6`);
+            transMod.applyNativeToken('native-trans-1', true);
+            sockets[0].onopen();
+            sockets[0].onmessage({ data: JSON.stringify({ type: 'auth.ok' }) });
+
+            globalThis.fetch = async (url, opts) => {
+                const auth = (opts.headers || {}).Authorization;
+                if (url.endsWith('/bots') && auth === 'Bearer native-trans-1') {
+                    return { ok: false, status: 401, json: async () => ({ error: 'expired' }) };
+                }
+                if (url.endsWith('/bots') && auth === 'Bearer native-trans-2') {
+                    return { ok: true, status: 200, json: async () => ({ success: true, bots: [{ bot_id: 'b_trans_ok', status: 'idle' }] }) };
+                }
+                return { ok: true, status: 200, json: async () => ({ success: true, nodes: [], approvals: [] }) };
+            };
+
+            // 1) 第 1 次遇到临时网络故障 -> 保留 native-trans-1，不进入 auth_required
+            const transFetch1 = transMod.fetchBots();
+            await new Promise(r => setTimeout(r, 10));
+            assert.equal(nativeBridgePosts.length, 1);
+            transMod.applyNativeToken('native-trans-1', false, nativeBridgePosts[0].reqId, 'transient_failure');
+            await assert.rejects(transFetch1, /网络暂时不可用/);
+            assert.equal(transMod.store.token, 'native-trans-1', 'transient_failure must preserve native token');
+            assert.notEqual(transMod.store.wsState, 'auth_required', 'transient_failure must NOT enter auth_required');
+            assert.equal(transMod.store.nativeAuthInvalid, false);
+
+            // 2) 网络恢复后，同一 Token 可再次发起续期并成功拿到 native-trans-2
+            const transFetch2 = transMod.fetchBots();
+            await new Promise(r => setTimeout(r, 10));
+            assert.equal(nativeBridgePosts.length, 2, 'same token MUST be allowed to retry refresh after transient_failure');
+            transMod.applyNativeToken('native-trans-2', true, nativeBridgePosts[1].reqId, 'renewed');
+            const transBotsOk = await transFetch2;
+            assert.equal(transBotsOk[0].bot_id, 'b_trans_ok');
+            assert.equal(transMod.store.token, 'native-trans-2');
+
+            // 3) 连续 transient_failure 达到上限 (3 次) 后停止无界重试，避免死循环
+            nativeBridgePosts.length = 0;
+            globalThis.fetch = async () => ({ ok: false, status: 401, json: async () => ({ error: 'expired' }) });
+            for (let attempt = 0; attempt < 3; attempt++) {
+                const p = transMod.fetchBots();
+                await new Promise(r => setTimeout(r, 10));
+                assert.equal(nativeBridgePosts.length, attempt + 1);
+                transMod.applyNativeToken('native-trans-2', false, nativeBridgePosts[attempt].reqId, 'transient_failure');
+                await assert.rejects(p, /网络暂时不可用/);
+            }
+            const blockedFetch = transMod.fetchBots();
+            await assert.rejects(blockedFetch, /网络暂时不可用/);
+            assert.equal(nativeBridgePosts.length, 3, 'bounded transient retries must cap at MAX_NATIVE_TRANSIENT_RETRIES');
+            transMod.saveToken('', { source: 'native' });
+
+            // 4) 达到上限后 WS 重连收到 auth.error：保持 disconnected，禁止进入 auth_required；触发 online 后重置计数并受控重连、可恢复续期
+            const origAddWinListener = globalThis.window.addEventListener;
+            const winListeners = {};
+            globalThis.window.addEventListener = (type, fn) => {
+                (winListeners[type] ||= []).push(fn);
+            };
+            try {
+                localStorage.clear();
+                sessionStorage.clear();
+                nativeBridgePosts.length = 0;
+                sockets.length = 0;
+                const capMod = await import(`${storeAbsUrl}?pocket_iso=7`);
+                capMod.applyNativeToken('native-cap-1', true);
+                assert.equal(sockets.length, 1);
+                sockets[0].onopen();
+                sockets[0].onmessage({ data: JSON.stringify({ type: 'auth.ok' }) });
+
+                globalThis.fetch = async () => ({ ok: false, status: 401, json: async () => ({ error: 'expired' }) });
+                for (let attempt = 0; attempt < 3; attempt++) {
+                    const p = capMod.fetchBots();
+                    await new Promise(r => setTimeout(r, 10));
+                    assert.equal(nativeBridgePosts.length, attempt + 1);
+                    capMod.applyNativeToken('native-cap-1', false, nativeBridgePosts[attempt].reqId, 'transient_failure');
+                    await assert.rejects(p, /网络暂时不可用/);
+                }
+                assert.equal(capMod.store.wsState, 'disconnected');
+
+                // 达到上限后 WS 收到 auth.error：不得触发新 refreshAuth，也不得进入 auth_required
+                capMod.connectWs();
+                assert.equal(sockets.length, 2);
+                sockets[1].onopen();
+                sockets[1].onmessage({ data: JSON.stringify({ type: 'auth.error' }) });
+                assert.equal(nativeBridgePosts.length, 3, 'capped WS auth.error must NOT post refreshAuth');
+                assert.equal(capMod.store.wsState, 'disconnected', 'capped WS auth.error must stay disconnected, never auth_required');
+                assert.equal(capMod.store.token, 'native-cap-1', 'capped WS auth.error must preserve native token');
+                assert.equal(capMod.store.nativeAuthInvalid, false);
+
+                // 网络恢复触发 online 事件（连续触发两次验证不重复建连）：重置计数、受控重连、并允许重新续期成功
+                assert.ok(Array.isArray(winListeners.online) && winListeners.online.length > 0);
+                winListeners.online.forEach(fn => fn());
+                winListeners.online.forEach(fn => fn());
+                assert.equal(sockets.length, 3, 'online recovery opens exactly one controlled reconnect socket');
+
+                globalThis.fetch = async (url, opts) => {
+                    if (url.endsWith('/bots') && (opts.headers || {}).Authorization === 'Bearer native-cap-2') {
+                        return { ok: true, status: 200, json: async () => ({ success: true, bots: [{ bot_id: 'b_cap_recovered', status: 'idle' }] }) };
+                    }
+                    return { ok: true, status: 200, json: async () => ({ success: true, nodes: [], approvals: [] }) };
+                };
+                sockets[2].onopen();
+                sockets[2].onmessage({ data: JSON.stringify({ type: 'auth.error' }) });
+                assert.equal(nativeBridgePosts.length, 4, 'online recovery must reset transient cap and allow refreshAuth again');
+                capMod.applyNativeToken('native-cap-2', true, nativeBridgePosts[3].reqId, 'renewed');
+                assert.equal(capMod.store.token, 'native-cap-2');
+                assert.equal(sockets.length, 4);
+                sockets[3].onopen();
+                sockets[3].onmessage({ data: JSON.stringify({ type: 'auth.ok' }) });
+                assert.equal(capMod.store.wsState, 'connected');
+                const recoveredBots = await capMod.fetchBots();
+                assert.equal(recoveredBots[0].bot_id, 'b_cap_recovered');
+                capMod.saveToken('', { source: 'native' });
+            } finally {
+                globalThis.window.addEventListener = origAddWinListener;
+            }
+        } finally {
+            globalThis.setTimeout = origSetTimeoutTrans;
+        }
+    } finally {
+        delete globalThis.window.AndroidPcCliVoiceChannel;
+        delete globalThis.window.__pcCliPendingNativeToken;
+    }
+
+    console.log('Meeting & PC CLI session frontend: 21 scenarios passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

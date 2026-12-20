@@ -100,12 +100,16 @@ class SanityTest {
         assertFalse(isSameOrigin("http://mail.maifeipin.com/mobile/", "https://mail.maifeipin.com/mobile/"))
 
         val initScript = buildTokenInjectionScript("tok_\"abc\"\\123")
-        assertTrue(initScript.contains("pc_cli_client_token"))
+        assertTrue(initScript.contains("__onPcCliNativeToken"))
+        assertTrue(initScript.contains("__pcCliPendingNativeToken"))
         assertTrue(initScript.contains("\\\"abc\\\""))
-        assertTrue(initScript.contains("location.reload"))
+        assertTrue(initScript.contains("removeItem('pc_cli_client_token')"))
+        assertFalse("原生注入脚本严禁将凭据写入 localStorage", initScript.contains("localStorage.setItem"))
+        assertFalse(initScript.contains("location.reload"))
 
-        val pairedScript = buildTokenInjectionScript("tok_\"abc\"\\123", refreshedOk = true, reqId = "nref_1")
+        val pairedScript = buildTokenInjectionScript("tok_\"abc\"\\123", refreshedOk = true, reqId = "nref_1", outcome = "renewed")
         assertTrue(pairedScript.contains("\"nref_1\""))
+        assertTrue(pairedScript.contains("\"renewed\""))
         assertFalse(pairedScript.contains("localStorage"))
         assertFalse(pairedScript.contains("location.reload"))
 

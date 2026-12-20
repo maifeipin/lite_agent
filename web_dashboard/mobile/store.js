@@ -4,6 +4,7 @@
 import { reactive } from './vendor/vue.esm-browser.prod.js';
 
 const TOKEN_STORAGE_KEY = 'pc_cli_client_token';
+const MANUAL_TOKEN_PERSIST_KEY = 'pc_cli_manual_token_persisted';
 const USER_SESSION_TOKEN_KEY = 'user_session_token';
 const USER_REFRESH_TOKEN_KEY = 'user_refresh_token';
 const USER_SESSION_EXPIRES_KEY = 'user_session_expires_at';
@@ -12,16 +13,74 @@ const API_BASE = '/agent/api/v1/pc-cli';
 const KB_API_BASE = '/agent/api/v1/kb';
 const REFRESH_LEEWAY_SEC = 90;
 
+function hasNativeBridge() {
+  return (
+    typeof window !== 'undefined' &&
+    Boolean(window.AndroidPcCliVoiceChannel) &&
+    typeof window.AndroidPcCliVoiceChannel.postMessage === 'function'
+  );
+}
+
+function clearLegacyNativeStorageResidue() {
+  try {
+    if (localStorage.getItem(MANUAL_TOKEN_PERSIST_KEY) !== '1') {
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+      if (sessionStorage.getItem(TOKEN_SOURCE_KEY) === 'manual') {
+        sessionStorage.removeItem(TOKEN_SOURCE_KEY);
+      }
+    }
+  } catch (_) {}
+}
+
+export function getPersistedManualToken() {
+  try {
+    if (hasNativeBridge()) {
+      clearLegacyNativeStorageResidue();
+      return localStorage.getItem(MANUAL_TOKEN_PERSIST_KEY) === '1'
+        ? (localStorage.getItem(TOKEN_STORAGE_KEY) || '')
+        : '';
+    }
+    return localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+  } catch (_) {
+    return '';
+  }
+}
+
+let _tokenSource = '';
+
 function readInitialToken() {
   try {
+    if (
+      typeof window !== 'undefined' &&
+      window.__pcCliPendingNativeToken &&
+      typeof window.__pcCliPendingNativeToken === 'object'
+    ) {
+      const pendingTok = String(window.__pcCliPendingNativeToken.token || '').trim();
+      delete window.__pcCliPendingNativeToken;
+      clearLegacyNativeStorageResidue();
+      if (pendingTok) {
+        _tokenSource = 'native';
+        return pendingTok;
+      }
+    }
+    if (hasNativeBridge()) {
+      clearLegacyNativeStorageResidue();
+    }
     const source = sessionStorage.getItem(TOKEN_SOURCE_KEY);
     if (source === 'manual') {
-      return localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+      const manualTok = getPersistedManualToken();
+      _tokenSource = manualTok ? 'manual' : '';
+      return manualTok;
     }
     const sess = sessionStorage.getItem(USER_SESSION_TOKEN_KEY);
-    if (sess && sess.trim()) return sess.trim();
+    if (sess && sess.trim()) {
+      _tokenSource = 'session';
+      return sess.trim();
+    }
   } catch (_) {}
-  return localStorage.getItem(TOKEN_STORAGE_KEY) || '';
+  const fallbackTok = getPersistedManualToken();
+  _tokenSource = fallbackTok ? 'manual' : '';
+  return fallbackTok;
 }
 
 const STATUS_WEIGHT = {
@@ -35,6 +94,7 @@ export const store = reactive({
   token: readInitialToken(),
   credentialEpoch: 0,
   wsState: 'disconnected', // disconnected | connecting | connected | auth_required
+  nativeAuthInvalid: false,
   nodes: [],
   bots: [],
   activeBotId: null,
@@ -78,7 +138,12 @@ let _nativeRefreshSeq = 0;
 let _nativeAuthRefreshPending = false;
 let _nativeAuthFallbackTimer = null;
 let _lastRejectedNativeToken = '';
-let _inflightNativeRefresh = null; // { reqId, epoch, status: 'pending' | 'timed_out' | 'superseded' }
+let _lastAutoReconnectedNativeTok = '';
+let _nativeTransientToken = '';
+let _nativeTransientEpoch = -1;
+let _nativeTransientCount = 0;
+const MAX_NATIVE_TRANSIENT_RETRIES = 3;
+let _inflightNativeRefresh = null; // { reqId, epoch, failedToken, status: 'pending' | 'timed_out' | 'superseded', promise, resolve }
 const _unsettledNativeRefreshIds = new Set();
 let _nativeRefreshTimedOutEpoch = -1;
 const _rejectedNativeTokens = new Set();
@@ -152,8 +217,10 @@ export function saveToken(tok, options = {}) {
   const rawSource = options && options.source;
   const source = rawSource === 'session' ? 'session' : (rawSource === 'native' ? 'native' : 'manual');
   const isInternalRefresh = Boolean(options && options.internalRefresh);
-  if (options && options.userInitiated) {
+  if ((options && options.userInitiated) || (source === 'manual' && clean && !isInternalRefresh)) {
     _userExplicitOverride = true;
+  } else if (source === 'native' && !isInternalRefresh) {
+    _userExplicitOverride = false;
   }
   if (!isInternalRefresh) {
     _credentialEpoch += 1;
@@ -166,9 +233,18 @@ export function saveToken(tok, options = {}) {
     _passkeyProbePending = false;
     _nativeAuthRefreshPending = false;
     _nativeRefreshTimedOutEpoch = -1;
+    _lastRejectedNativeToken = '';
+    _lastAutoReconnectedNativeTok = '';
+    _nativeTransientToken = '';
+    _nativeTransientEpoch = -1;
+    _nativeTransientCount = 0;
     _rejectedNativeTokens.clear();
     if (_inflightNativeRefresh && _inflightNativeRefresh.status === 'pending') {
       _inflightNativeRefresh.status = 'superseded';
+      if (typeof _inflightNativeRefresh.resolve === 'function') {
+        _inflightNativeRefresh.resolve({ ok: false, outcome: 'superseded' });
+        _inflightNativeRefresh.resolve = null;
+      }
     }
     if (_nativeAuthFallbackTimer) {
       clearTimeout(_nativeAuthFallbackTimer);
@@ -177,7 +253,11 @@ export function saveToken(tok, options = {}) {
     resetCredentialBoundState();
   }
   store.token = clean;
+  if (clean) {
+    store.nativeAuthInvalid = false;
+  }
   if (source === 'session') {
+    _tokenSource = clean ? 'session' : '';
     try {
       if (clean) {
         sessionStorage.setItem(USER_SESSION_TOKEN_KEY, clean);
@@ -197,15 +277,31 @@ export function saveToken(tok, options = {}) {
     } catch (_) {}
     return;
   }
-  // 手动「Token 直连」或原生注入：仅切换当前连接来源为 manual，保留 user_session_token / user_refresh_token 供主页退出时撤销
-  try {
-    sessionStorage.setItem(TOKEN_SOURCE_KEY, 'manual');
-  } catch (_) {}
-  if (clean) {
-    localStorage.setItem(TOKEN_STORAGE_KEY, clean);
-  } else {
-    localStorage.removeItem(TOKEN_STORAGE_KEY);
+  if (source === 'native') {
+    // 原生注入凭据（含 Pocket ID 短期会话）严格仅保存在 JS 内存中，绝不写入 localStorage / sessionStorage，并清理历史未标记残留
+    _tokenSource = clean ? 'native' : '';
+    clearLegacyNativeStorageResidue();
+    return;
   }
+  // 手动「Token 直连」：独立保留 localStorage 持久化行为并标记显式手动来源
+  _tokenSource = clean ? 'manual' : '';
+  try {
+    if (clean) {
+      sessionStorage.setItem(TOKEN_SOURCE_KEY, 'manual');
+      localStorage.setItem(TOKEN_STORAGE_KEY, clean);
+      localStorage.setItem(MANUAL_TOKEN_PERSIST_KEY, '1');
+    } else {
+      if (sessionStorage.getItem(TOKEN_SOURCE_KEY) === 'manual') {
+        sessionStorage.removeItem(TOKEN_SOURCE_KEY);
+      }
+      localStorage.removeItem(TOKEN_STORAGE_KEY);
+      localStorage.removeItem(MANUAL_TOKEN_PERSIST_KEY);
+    }
+  } catch (_) {}
+}
+
+function isNativeTokenActive() {
+  return Boolean(store.token && _tokenSource === 'native' && !_userExplicitOverride);
 }
 
 function canUseWebRefresh() {
@@ -412,6 +508,35 @@ async function apiFetch(path, options = {}, _retried = false, _expectedEpoch = _
       }
       throw new Error('会话已过期或无权限，请重新登录');
     }
+    if (hasNativeBridge() && isNativeTokenActive()) {
+      // 原生 WebView 注入凭据模式下：
+      // - 明确 HTTP 401 走受保护的原生 refreshAuth 链路（并发共用同一个 pending 请求，由原生续期或切回统一 LoginScreen）
+      // - 普通权限不足的 403 不得清除整个原生登录会话，也不弹出网页 Token 登录框
+      if (resp.status === 401) {
+        if (!_retried) {
+          const refreshReq = requestNativeAuthRefresh(usedToken, _expectedEpoch, '会话已过期，请重新登录');
+          if (refreshReq && refreshReq.promise) {
+            const refreshRes = await refreshReq.promise;
+            if (_credentialEpoch !== _expectedEpoch) {
+              throw new Error(store.nativeAuthInvalid ? '会话已过期，请重新登录' : '登录凭证已变更，请重新操作');
+            }
+            if (refreshRes && refreshRes.ok && store.token && store.token !== usedToken) {
+              return apiFetch(path, options, true, _expectedEpoch, baseUrl);
+            }
+            if (refreshRes && refreshRes.outcome === 'transient_failure') {
+              throw new Error('网络暂时不可用，请稍后重试');
+            }
+          } else if (isNativeTransientCapped(usedToken, _expectedEpoch)) {
+            throw new Error('网络暂时不可用，请稍后重试');
+          }
+        } else if (_credentialEpoch === _expectedEpoch) {
+          store.wsState = 'auth_required';
+        }
+        throw new Error('会话已过期，请重新登录');
+      }
+      const errBody = await resp.json().catch(() => ({}));
+      throw new Error(errBody.error || '无权执行此操作 (403)');
+    }
     if (!_retried && canUseWebRefresh()) {
       const ok = await refreshWebSession({ failedToken: usedToken });
       if (_credentialEpoch !== _expectedEpoch) {
@@ -434,6 +559,88 @@ async function apiFetch(path, options = {}, _retried = false, _expectedEpoch = _
     throw new Error(data.error || `请求失败 (${resp.status})`);
   }
   return data;
+}
+
+function isNativeTransientCapped(token, epoch) {
+  return Boolean(
+    token &&
+    !store.nativeAuthInvalid &&
+    _nativeTransientEpoch === epoch &&
+    _nativeTransientToken === token &&
+    _nativeTransientCount >= MAX_NATIVE_TRANSIENT_RETRIES
+  );
+}
+
+function requestNativeAuthRefresh(nativeFailedTok, expectedEpoch, fallbackToastMsg) {
+  if (!hasNativeBridge() || !isNativeTokenActive()) {
+    return { accepted: false, joined: false, promise: null };
+  }
+  if (!nativeFailedTok || _credentialEpoch !== expectedEpoch) {
+    return { accepted: false, joined: false, promise: null };
+  }
+  // 同一凭证代数内已有并发原生续期率先成功并更新为全新 Token，直接复用新 Token
+  if (store.token && store.token !== nativeFailedTok) {
+    return { accepted: true, joined: true, promise: Promise.resolve({ ok: true, outcome: 'renewed' }) };
+  }
+  // 同一凭据已有正在进行的原生续期请求：共用该请求与 Promise，禁止重复发送，也禁止提前清除 pending 状态
+  if (
+    _nativeAuthRefreshPending &&
+    _inflightNativeRefresh &&
+    _inflightNativeRefresh.status === 'pending' &&
+    _inflightNativeRefresh.epoch === expectedEpoch &&
+    _inflightNativeRefresh.failedToken === nativeFailedTok
+  ) {
+    return {
+      accepted: true,
+      joined: true,
+      reqId: _inflightNativeRefresh.reqId,
+      promise: _inflightNativeRefresh.promise,
+    };
+  }
+  if (_nativeAuthRefreshPending || nativeFailedTok === _lastRejectedNativeToken) {
+    return { accepted: false, joined: false, promise: null };
+  }
+  const reqId = `nref_${++_nativeRefreshSeq}_${Date.now()}`;
+  let resolvePromise = null;
+  const promise = new Promise((resolve) => {
+    resolvePromise = resolve;
+  });
+  _nativeAuthRefreshPending = true;
+  _inflightNativeRefresh = {
+    reqId,
+    epoch: expectedEpoch,
+    failedToken: nativeFailedTok,
+    status: 'pending',
+    promise,
+    resolve: resolvePromise,
+  };
+  _unsettledNativeRefreshIds.add(reqId);
+  _lastRejectedNativeToken = nativeFailedTok;
+  try {
+    window.AndroidPcCliVoiceChannel.postMessage(
+      JSON.stringify({ action: 'refreshAuth', reqId, failedToken: nativeFailedTok })
+    );
+  } catch (_) {}
+  if (_nativeAuthFallbackTimer) clearTimeout(_nativeAuthFallbackTimer);
+  _nativeAuthFallbackTimer = setTimeout(() => {
+    // 保留 _inflightNativeRefresh 记录并标记 timed_out + 锁定当前代数无 ID 回调，确保超时后任何后续无 ID 注入均无法覆盖 auth_required
+    if (_inflightNativeRefresh && _inflightNativeRefresh.reqId === reqId && _inflightNativeRefresh.status === 'pending') {
+      _inflightNativeRefresh.status = 'timed_out';
+      if (typeof _inflightNativeRefresh.resolve === 'function') {
+        _inflightNativeRefresh.resolve({ ok: false, outcome: 'timeout' });
+        _inflightNativeRefresh.resolve = null;
+      }
+    }
+    if (_credentialEpoch === expectedEpoch) {
+      _nativeRefreshTimedOutEpoch = expectedEpoch;
+    }
+    if (_nativeAuthRefreshPending && _credentialEpoch === expectedEpoch) {
+      _nativeAuthRefreshPending = false;
+      store.wsState = 'auth_required';
+      showToast(fallbackToastMsg || '鉴权失败，请更新 Token');
+    }
+  }, 4500);
+  return { accepted: true, joined: false, reqId, promise };
 }
 
 export function sortBotsInPlace() {
@@ -1188,8 +1395,9 @@ export function connectWs() {
     _reconnectTimer = null;
   }
   if (_ws) {
-    try { _ws.close(); } catch (_) {}
+    const oldWs = _ws;
     _ws = null;
+    try { oldWs.close(); } catch (_) {}
   }
   let isCookieWs = false;
   if (!store.token) {
@@ -1273,15 +1481,25 @@ export function connectWs() {
 
     if (msg.type === 'auth.ok') {
       receivedAuthOk = true;
-      _nativeAuthRefreshPending = false;
-      _nativeRefreshTimedOutEpoch = -1;
-      _rejectedNativeTokens.clear();
-      _lastRejectedNativeToken = '';
-      _wsWebRefreshAttempts = 0;
-      if (_nativeAuthFallbackTimer) {
-        clearTimeout(_nativeAuthFallbackTimer);
-        _nativeAuthFallbackTimer = null;
+      const hasActiveInflightRefresh =
+        _nativeAuthRefreshPending &&
+        _inflightNativeRefresh &&
+        _inflightNativeRefresh.status === 'pending' &&
+        _inflightNativeRefresh.epoch === sockEpoch;
+      if (!hasActiveInflightRefresh) {
+        _nativeAuthRefreshPending = false;
+        _nativeRefreshTimedOutEpoch = -1;
+        _rejectedNativeTokens.clear();
+        _lastRejectedNativeToken = '';
+        _nativeTransientToken = '';
+        _nativeTransientEpoch = -1;
+        _nativeTransientCount = 0;
+        if (_nativeAuthFallbackTimer) {
+          clearTimeout(_nativeAuthFallbackTimer);
+          _nativeAuthFallbackTimer = null;
+        }
       }
+      _wsWebRefreshAttempts = 0;
       store.wsState = 'connected';
       _reconnectDelay = 1000;
       if (store.activeBotId) {
@@ -1318,37 +1536,41 @@ export function connectWs() {
         ws.close();
         return;
       }
-      const canAskNative =
-        typeof window !== 'undefined' &&
-        window.AndroidPcCliVoiceChannel &&
-        typeof window.AndroidPcCliVoiceChannel.postMessage === 'function';
+      const canAskNative = hasNativeBridge();
       const nativeFailedTok = sentToken || store.token;
-      if (canAskNative && _credentialEpoch === sockEpoch && !_nativeAuthRefreshPending && nativeFailedTok !== _lastRejectedNativeToken) {
-        const reqId = `nref_${++_nativeRefreshSeq}_${Date.now()}`;
-        _nativeAuthRefreshPending = true;
-        _inflightNativeRefresh = { reqId, epoch: sockEpoch, status: 'pending' };
-        _unsettledNativeRefreshIds.add(reqId);
-        _lastRejectedNativeToken = nativeFailedTok;
-        ws.close();
-        try {
-          window.AndroidPcCliVoiceChannel.postMessage(JSON.stringify({ action: 'refreshAuth', reqId }));
-        } catch (_) {}
-        if (_nativeAuthFallbackTimer) clearTimeout(_nativeAuthFallbackTimer);
-        _nativeAuthFallbackTimer = setTimeout(() => {
-          // 保留 _inflightNativeRefresh 记录并标记 timed_out + 锁定当前代数无 ID 回调，确保超时后任何后续无 ID 注入均无法覆盖 auth_required
-          if (_inflightNativeRefresh && _inflightNativeRefresh.reqId === reqId && _inflightNativeRefresh.status === 'pending') {
-            _inflightNativeRefresh.status = 'timed_out';
+      if (canAskNative && isNativeTokenActive()) {
+        const refreshReq = requestNativeAuthRefresh(nativeFailedTok, sockEpoch, 'WebSocket 鉴权失败，请更新 Token');
+        if (refreshReq && refreshReq.accepted) {
+          if (
+            !_nativeAuthRefreshPending &&
+            nativeFailedTok &&
+            store.token &&
+            store.token !== nativeFailedTok &&
+            _credentialEpoch === sockEpoch &&
+            nativeFailedTok !== _lastAutoReconnectedNativeTok
+          ) {
+            _lastAutoReconnectedNativeTok = nativeFailedTok;
+            ws.close();
+            connectWs();
+            return;
           }
-          if (_credentialEpoch === sockEpoch) {
-            _nativeRefreshTimedOutEpoch = sockEpoch;
+          ws.close();
+          return;
+        }
+        if (isNativeTransientCapped(nativeFailedTok, sockEpoch)) {
+          // 达到临时故障重试上限：严禁进入 auth_required 或弹出网页登录框，保留原生凭据等待网络恢复
+          store.wsState = 'disconnected';
+          showToast('网络暂时不可用，请稍后重试');
+          if (_reconnectTimer) {
+            clearTimeout(_reconnectTimer);
+            _reconnectTimer = null;
           }
-          if (_nativeAuthRefreshPending && _credentialEpoch === sockEpoch) {
-            _nativeAuthRefreshPending = false;
-            store.wsState = 'auth_required';
-            showToast('WebSocket 鉴权失败，请更新 Token');
+          if (_ws === ws) {
+            _ws = null;
           }
-        }, 4500);
-        return;
+          ws.close();
+          return;
+        }
       }
       if (!canAskNative && _credentialEpoch === sockEpoch && !_webAuthRefreshPending && _wsWebRefreshAttempts < MAX_WS_WEB_REFRESH_ATTEMPTS) {
         const failedTok = sentToken || store.token;
@@ -1467,9 +1689,10 @@ export function connectWs() {
   };
 }
 
-export function applyNativeToken(newToken, refreshedOk = true, reqId = '') {
+export function applyNativeToken(newToken, refreshedOk = true, reqId = '', outcome = '') {
   const cleaned = String(newToken || '').trim();
   const cleanReqId = String(reqId || '').trim();
+  const cleanOutcome = String(outcome || '').trim();
 
   // 1. 携带配对 reqId 的原生续期响应：必须精确命中当前唯一 pending 且同凭证代数的请求，超时/切换/旧请求一律丢弃
   if (cleanReqId) {
@@ -1485,6 +1708,12 @@ export function applyNativeToken(newToken, refreshedOk = true, reqId = '') {
     }
     const validPending = cur.status === 'pending' && _nativeAuthRefreshPending && cur.epoch === _credentialEpoch;
     _nativeAuthRefreshPending = false;
+    const settle = (ok, out = cleanOutcome) => {
+      if (typeof cur.resolve === 'function') {
+        cur.resolve({ ok, outcome: out });
+        cur.resolve = null;
+      }
+    };
     if (!validPending) {
       if (cur.epoch === _credentialEpoch) {
         _nativeRefreshTimedOutEpoch = _credentialEpoch;
@@ -1492,22 +1721,77 @@ export function applyNativeToken(newToken, refreshedOk = true, reqId = '') {
       if (cleaned) {
         _rejectedNativeTokens.add(cleaned);
       }
+      settle(false, 'stale');
+      return;
+    }
+    if (cleanOutcome === 'mismatch') {
+      // 凭据不匹配：严禁覆盖当前 store.token，也不写入持久化存储
+      if (_tokenSource === 'native') {
+        store.wsState = 'auth_required';
+      }
+      settle(false, 'mismatch');
+      return;
+    }
+    if (cleanOutcome === 'transient_failure') {
+      // 临时网络故障 / 5xx：严禁清理原生凭据、严禁进入 auth_required，允许在有限次数内于网络恢复后重新续期
+      const sameTransientScope =
+        _nativeTransientEpoch === _credentialEpoch && _nativeTransientToken === cur.failedToken;
+      _nativeTransientEpoch = _credentialEpoch;
+      _nativeTransientToken = cur.failedToken;
+      _nativeTransientCount = sameTransientScope ? (_nativeTransientCount + 1) : 1;
+      store.nativeAuthInvalid = false;
+      store.wsState = 'disconnected';
+      if (_nativeTransientCount < MAX_NATIVE_TRANSIENT_RETRIES) {
+        // 允许网络恢复后同一 Token 再次尝试续期（WS 重连由指数退避限制频率，HTTP 每次请求仅重试一次且有总次数上限）
+        _lastRejectedNativeToken = '';
+      } else {
+        _lastRejectedNativeToken = cur.failedToken;
+      }
+      showToast('网络暂时不可用，请稍后重试');
+      settle(false, 'transient_failure');
+      if (!_ws && !_reconnectTimer && _nativeTransientCount < MAX_NATIVE_TRANSIENT_RETRIES) {
+        const retryEpoch = _credentialEpoch;
+        const backoffMs = Math.min(2000 * (1 << (_nativeTransientCount - 1)), 15000);
+        _reconnectDelay = Math.max(_reconnectDelay, backoffMs);
+        _reconnectTimer = setTimeout(() => {
+          _reconnectTimer = null;
+          if (_credentialEpoch === retryEpoch && !_ws && store.token && !_nativeAuthRefreshPending && store.wsState === 'disconnected') {
+            connectWs();
+          }
+        }, backoffMs);
+      }
+      return;
+    }
+    if (!refreshedOk) {
+      // 明确失效：严禁替换为其他 Token；仅当明确失效（outcome==='invalid' 或空令牌）时清理原生内存 Token
+      if (cleanOutcome === 'invalid') {
+        store.nativeAuthInvalid = true;
+      }
+      if (!cleaned && _tokenSource === 'native') {
+        saveToken('', { source: 'native' });
+      }
+      store.wsState = 'auth_required';
+      showToast(cleanOutcome === 'invalid' ? '登录会话已过期，请重新登录' : 'WebSocket 鉴权失败，请重新登录或更新 Token');
+      settle(false, cleanOutcome || 'invalid');
       return;
     }
     if (!cleaned) {
-      saveToken('');
+      if (_tokenSource === 'native') {
+        saveToken('', { source: 'native' });
+      }
       store.wsState = 'auth_required';
+      settle(false, 'invalid');
       return;
     }
     const changed = cleaned !== store.token;
     if (changed) {
+      _lastRejectedNativeToken = '';
+      _nativeTransientToken = '';
+      _nativeTransientEpoch = -1;
+      _nativeTransientCount = 0;
       saveToken(cleaned, { source: 'native', internalRefresh: true });
     }
-    if (!refreshedOk && !changed) {
-      store.wsState = 'auth_required';
-      showToast('WebSocket 鉴权失败，请重新登录或更新 Token');
-      return;
-    }
+    settle(true, cleanOutcome || 'renewed');
     connectWs();
     return;
   }
@@ -1525,14 +1809,16 @@ export function applyNativeToken(newToken, refreshedOk = true, reqId = '') {
   }
 
   if (!cleaned) {
-    saveToken('');
-    store.wsState = 'auth_required';
+    if (_tokenSource === 'native' || !store.token) {
+      saveToken('', { source: 'native' });
+      store.wsState = 'auth_required';
+    }
     return;
   }
 
   const changed = cleaned !== store.token;
   if (changed) {
-    saveToken(cleaned, { source: 'native', internalRefresh: Boolean(store.token) });
+    saveToken(cleaned, { source: 'native', internalRefresh: Boolean(store.token && _tokenSource === 'native') });
   }
 
   if (changed && store.wsState !== 'connected') {
@@ -1563,6 +1849,27 @@ document.addEventListener('visibilitychange', () => {
 // REST is also the recovery path when the WebSocket is unavailable or a
 // foreground client missed events while its socket was suspended.
 window.addEventListener('online', () => {
+  const recoveredFromTransient =
+    !store.nativeAuthInvalid && _nativeRefreshTimedOutEpoch !== _credentialEpoch && _nativeTransientCount > 0;
+  if (recoveredFromTransient) {
+    _nativeTransientCount = 0;
+    _nativeTransientToken = '';
+    _nativeTransientEpoch = -1;
+    _lastRejectedNativeToken = '';
+    _reconnectDelay = 1000;
+  }
+  if (
+    recoveredFromTransient &&
+    !_ws &&
+    !_nativeAuthRefreshPending &&
+    !_webAuthRefreshPending &&
+    store.wsState !== 'connected' &&
+    store.wsState !== 'connecting' &&
+    store.wsState !== 'auth_required' &&
+    (store.token || canUseWebRefresh() || isPasskeySessionActive())
+  ) {
+    connectWs();
+  }
   if (store.activeBotId && store.wsState !== 'auth_required' && (store.token || canUseWebRefresh() || isPasskeySessionActive())) {
     fetchEventsIncremental(store.activeBotId, { background: true }).catch(() => {});
   }

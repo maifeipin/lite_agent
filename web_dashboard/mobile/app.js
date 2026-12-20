@@ -26,6 +26,7 @@ import {
   fetchStats,
   getBotViewSeq,
   getCredentialEpoch,
+  getPersistedManualToken,
   getSessionCursor,
   getSessionEvents,
   requestBotFileDownload,
@@ -42,7 +43,7 @@ import {
   updateBot,
   updateNoteRules,
   uploadBotAttachment,
-} from './store.js?v=26';
+} from './store.js?v=27';
 
 function escapeHtml(raw) {
   return String(raw || '')
@@ -306,7 +307,7 @@ const app = createApp({
     const loginError = ref('');
     const loggingIn = ref(false);
     let loginAttemptSeq = 0;
-    const tokenInput = ref(localStorage.getItem('pc_cli_client_token') || '');
+    const tokenInput = ref(getPersistedManualToken());
     const draftTextByScope = reactive({});
     const draftAttachmentsByScope = reactive({});
     const sending = ref(false);
@@ -2292,7 +2293,7 @@ const app = createApp({
     watch(
       () => store.wsState,
       (val) => {
-        if (val === 'auth_required') {
+        if (val === 'auth_required' && !store.nativeAuthInvalid) {
           showTokenModal.value = true;
         } else if (val === 'connected') {
           showTokenModal.value = false;
@@ -2303,7 +2304,7 @@ const app = createApp({
     watch(
       () => store.token,
       () => {
-        tokenInput.value = localStorage.getItem('pc_cli_client_token') || '';
+        tokenInput.value = getPersistedManualToken();
       }
     );
 
