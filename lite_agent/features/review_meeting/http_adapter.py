@@ -555,6 +555,22 @@ def handle_review_meeting_api(http_handler: Any, method: str, path: str, query: 
         review_json(http_handler, {'error': '会审室存储暂不可用'}, 503)
 
 
+def is_password_login_enabled(cfg: Any = None) -> bool:
+    """Return whether username/password login is enabled.
+
+    Controlled by:
+      1. Environment variable ``AUTH_PASSWORD_LOGIN_ENABLED`` (``0``/``false``/``off``/``no`` disables;
+         ``1``/``true``/``on``/``yes`` enables). Takes precedence over config file for instant toggle.
+      2. Config key ``password_login_enabled`` (bool, defaults to ``True``).
+    """
+    env_val = os.environ.get("AUTH_PASSWORD_LOGIN_ENABLED")
+    if env_val is not None and env_val.strip() != "":
+        return env_val.strip().lower() not in ("0", "false", "off", "no")
+    if isinstance(cfg, dict) and "password_login_enabled" in cfg:
+        return bool(cfg["password_login_enabled"])
+    return True
+
+
 def handle_auth(http_handler: Any) -> None:
     now = time.monotonic()
     client = http_handler.client_address[0]
@@ -570,6 +586,20 @@ def handle_auth(http_handler: Any) -> None:
     if limited:
         review_json(http_handler, {'success': False, 'error': '登录请求过多，请稍后重试'}, 429)
         return
+
+    srv = getattr(http_handler, "server", None)
+    api_srv = getattr(srv, "api_server", None)
+    cfg = getattr(api_srv, "config", {}) if api_srv else {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+    if not is_password_login_enabled(cfg):
+        review_json(
+            http_handler,
+            {'success': False, 'error': '账号密码登录已关闭，请使用 Pocket ID 通行密钥登录'},
+            403,
+        )
+        return
+
     try:
         body = review_body(http_handler)
     except ValueError as exc:
@@ -582,11 +612,6 @@ def handle_auth(http_handler: Any) -> None:
         return
     username = username.strip()
 
-    srv = getattr(http_handler, "server", None)
-    api_srv = getattr(srv, "api_server", None)
-    cfg = getattr(api_srv, "config", {}) if api_srv else {}
-    if not isinstance(cfg, dict):
-        cfg = {}
     htpasswd_path = (
         os.environ.get('LITE_AGENT_HTPASSWD_PATH', '').strip()
         or cfg.get('dashboard_htpasswd_path')

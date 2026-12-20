@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -29,6 +30,7 @@ ISSUER = "https://auth.maifeipin.com"
 ORIGIN = "https://mail.maifeipin.com"
 ROOT = "/api/v1/auth/passkey"
 CALLBACK = ORIGIN + "/agent" + ROOT + "/callback"
+ANDROID_CALLBACK = ORIGIN + "/agent/android/oauth2redirect"
 POST_LOGOUT_REDIRECT = ORIGIN + "/login.html"
 FLOW = "__Host-mail-flow"
 SESSION = "__Host-mail-session"
@@ -131,6 +133,11 @@ def register(context):
         ("POST", ROOT + "/logout", pilot.logout),
         ("POST", "/backchannel-logout", pilot.backchannel),
     ]
+    if full_on:
+        routes.extend([
+            ("POST", ROOT + "/android/start", pilot.android_start),
+            ("POST", ROOT + "/android/exchange", pilot.android_exchange),
+        ])
     if account:
         routes.append(("GET", ROOT + "/inbox", pilot.inbox))
     for method, path, action in routes:
@@ -297,7 +304,11 @@ class Pilot:
                 require(h.headers.get("Host") == urlsplit(ORIGIN).netloc
                         and h.headers.get("X-Forwarded-Proto") == "https")
                 if h.command == "POST" and action != self.backchannel:
-                    require(h.headers.get("Origin") == ORIGIN)
+                    origin = h.headers.get("Origin")
+                    if action in (self.android_start, self.android_exchange):
+                        require(origin is None or origin == ORIGIN)
+                    else:
+                        require(origin == ORIGIN)
                 action(h, parsed)
             except FlowExpiredError:
                 if action == self.callback:
@@ -607,7 +618,18 @@ class Pilot:
         return claims
 
     def status(self, h, parsed):
-        reply(h, 200, {"enabled": True, "mode": self.mode})
+        from lite_agent.features.review_meeting.http_adapter import is_password_login_enabled
+        cfg = getattr(self.context, "config", None) if self.context is not None else None
+        if cfg is None:
+            srv = getattr(h, "server", None)
+            api_srv = getattr(srv, "api_server", None)
+            cfg = getattr(api_srv, "config", None) if api_srv else None
+        reply(h, 200, {
+            "enabled": True,
+            "mode": self.mode,
+            "android_enabled": self.mode == "full",
+            "password_login_enabled": is_password_login_enabled(cfg),
+        })
 
     def start(self, h, parsed):
         if not self._check_start_rate_limit(h):
@@ -631,19 +653,65 @@ class Pilot:
                       code_challenge=challenge, code_challenge_method="S256", max_age=WINDOW)
         reply(h, 303, location=url + "?" + urlencode(params), cookies=[cookie(FLOW, browser, WINDOW)])
 
+    @staticmethod
+    def _android_body(h, parsed):
+        require(not parsed.query and not h.headers.get("Cookie")
+                and not h.headers.get("Authorization")
+                and h.headers.get("Content-Type", "").split(";")[0] == "application/json")
+        size = int(h.headers.get("Content-Length", "0"))
+        require(0 < size <= 4096)
+        data = json.loads(h.rfile.read(size).decode("utf-8"))
+        require(isinstance(data, dict) and all(isinstance(v, str) for v in data.values()))
+        return data
+
+    def android_start(self, h, parsed):
+        if not self._check_start_rate_limit(h):
+            return reply(h, 429)
+        challenge = self._android_body(h, parsed)["challenge"]
+        require(re.fullmatch(r"[A-Za-z0-9_-]{43}", challenge))
+        doc = self.discover()
+        auth_url = endpoint(doc, "authorization_endpoint")
+        token_url = endpoint(doc, "token_endpoint")
+        state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        with self.lock:
+            self.prune()
+            require(len(self.flows) < 256)
+            self.flows["android:" + state] = dict(
+                nonce=nonce, challenge=challenge, until=time.monotonic() + WINDOW,
+                started=int(time.time()), generation=self.generation)
+        reply(h, 200, dict(clientId=self.client_id, authorization=auth_url, token=token_url,
+                           nonce=nonce, state=state, maxAge=WINDOW))
+
+    def android_exchange(self, h, parsed):
+        data = self._android_body(h, parsed)
+        verifier, code = data["verifier"], data["code"]
+        require(code and re.fullmatch(r"[A-Za-z0-9._~-]{43,128}", verifier))
+        digest = hashlib.sha256(verifier.encode("ascii")).digest()
+        challenge = base64.urlsafe_b64encode(digest).decode().rstrip("=")
+        key = "android:" + data["state"]
+        with self.lock:
+            self.prune()
+            flow = self.flows.get(key)
+            require(flow and secrets.compare_digest(flow["challenge"], challenge))
+            del self.flows[key]
+        self._complete(h, flow, code, verifier, android=True)
+
     def callback(self, h, parsed):
         query = parse_qs(parsed.query, max_num_fields=16)
         browser = read_cookie(h, FLOW)
         with self.lock:
             self.prune()
-            flow = self.flows.pop(browser, None)
+            flow = self.flows.pop(browser, None) if ":" not in browser else None
         if not flow:
             raise FlowExpiredError("authorization flow missing or expired")
         require("error" not in query and secrets.compare_digest(flow["state"], one(query, "state")))
+        self._complete(h, flow, one(query, "code"), flow["verifier"])
+
+    def _complete(self, h, flow, code, verifier, *, android=False):
         doc = self.discover()
         token = self.request(endpoint(doc, "token_endpoint"), dict(
-            grant_type="authorization_code", code=one(query, "code"), redirect_uri=CALLBACK,
-            client_id=self.client_id, client_secret=self.secret, code_verifier=flow["verifier"]))
+            grant_type="authorization_code", code=code, redirect_uri=ANDROID_CALLBACK if android else CALLBACK,
+            client_id=self.client_id, client_secret=self.secret, code_verifier=verifier))
         claims = self.verify(doc, token["id_token"])
         now_wall = time.time()
         amr = claims.get("amr")
@@ -659,8 +727,8 @@ class Pilot:
                 and "events" not in claims)
         if "phr" in amr:
             session_lifetime = LIFETIME
-            device_name = "passkey-qr-browser"
-        elif "otp" in amr and self.allow_remote_otp:
+            device_name = "passkey-android" if android else "passkey-qr-browser"
+        elif not android and "otp" in amr and self.allow_remote_otp:
             # Explicit opt-in (MAIL_OIDC_ALLOW_REMOTE_OTP=1) for Pocket ID v3.2.0 Bluetooth-free
             # cross-device REMOTE_SIGN_IN. Only enable when Email/Admin one-time login codes are
             # disabled and 403-blocked. Enforce a stricter 30-minute absolute lifetime cap.
@@ -684,7 +752,7 @@ class Pilot:
         if not self._startup_cleanup_done and not self._revoke_stale_oidc_sessions_on_startup():
             raise sqlite3.OperationalError("OIDC startup cleanup incomplete")
         svc = self._sessions_svc(h)
-        prev_tok = read_cookie(h, SESSION)
+        prev_tok = None if android else read_cookie(h, SESSION)
         csrf_token = secrets.token_urlsafe(32)
         # Strict privilege separation: pilot read-only sessions MUST NOT receive user:general
         session_scope = "user:general" if self.mode == "full" else "mail:pilot_read"
@@ -730,6 +798,10 @@ class Pilot:
             self.idp_checks[created["session_id"]] = entry
             self._schedule_deadline_timer_locked(created["session_id"], entry)
         self._ensure_idp_monitor()
+        if android:
+            return reply(h, 200, dict(success=True, username=self.owner_username,
+                                      session_id=created["session_id"], session_token=created["session_token"],
+                                      expires_at=created["expires_at"], scopes=[session_scope]))
         dest = "/" if self.mode == "full" else "/passkey.html"
         reply(h, 303, location=dest, cookies=[
             cookie(FLOW, "", 0), cookie(SESSION, created["session_token"], session_lifetime)])

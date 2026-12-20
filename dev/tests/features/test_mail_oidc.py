@@ -346,6 +346,10 @@ class FullDashboardUnifiedAuthTest(unittest.TestCase):
 
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        if os.name == "nt":
+            # Release sqlite connection cycles before Windows removes fixture files.
+            import gc
+            self.addCleanup(gc.collect)
         self.tmp_dir = Path(tmp.name)
         self.session_db = self.tmp_dir / "user_sessions.db"
         self.review_db = self.tmp_dir / "review_meetings.db"
@@ -370,7 +374,9 @@ class FullDashboardUnifiedAuthTest(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-        self.hub = PcCliHub(PcCliRepository(db_path=str(self.tmp_dir / "pc_cli.db")))
+        repo = PcCliRepository(db_path=str(self.tmp_dir / "pc_cli.db"))
+        self.addCleanup(repo.close)
+        self.hub = PcCliHub(repo)
         self.ws_server = PcCliWsServer(
             hub=self.hub,
             host="127.0.0.1",
@@ -636,6 +642,84 @@ class FullDashboardUnifiedAuthTest(unittest.TestCase):
         self.params = parse_qs(urlsplit(r.getheader("Location")).query)
         flow = r.getheader("Set-Cookie").split(";")[0]
         return f"/agent/api/v1/auth/passkey/callback?code=c&state={self.params['state'][0]}", flow
+
+    def android_flow(self, *, origin=None):
+        verifier = "a" * 64
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+        r = self.call("/agent/api/v1/auth/passkey/android/start", method="POST",
+                      body_obj={"challenge": challenge}, origin=origin)
+        self.assertEqual(r.status, 200)
+        start = json.loads(r.read())
+        self.assertNotIn("secret", start)
+        self.params = {"nonce": [start["nonce"]]}
+        return dict(state=start["state"], code="fixture", verifier=verifier)
+
+    def exchange(self, body, *, origin=None, **kwargs):
+        return self.call("/agent/api/v1/auth/passkey/android/exchange", method="POST",
+                         body_obj=body, origin=origin, **kwargs)
+
+    def test_android_bearer(self):
+        # Native Android clients omit Origin; evil Origin must still be rejected; Web start still requires Origin
+        verifier = "a" * 64
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+        self.assertEqual(
+            self.call("/agent/api/v1/auth/passkey/android/start", method="POST",
+                      body_obj={"challenge": challenge}, origin="https://evil.example.com").status,
+            403,
+        )
+        self.assertEqual(
+            self.call("/agent/api/v1/auth/passkey/android/start", method="POST",
+                      body_obj={"challenge": challenge}, origin="null").status,
+            403,
+        )
+        self.assertEqual(
+            self.call("/agent/api/v1/auth/passkey/start", method="POST", origin=None).status,
+            403,
+        )
+
+        body = self.android_flow(origin=None)
+        self.assertEqual(self.exchange(body, origin="https://evil.example.com").status, 403)
+        self.assertEqual(self.exchange(body, origin="null").status, 403)
+        self.assertEqual(self.exchange(dict(body, state="wrong")).status, 403)
+        self.assertEqual(self.exchange(dict(body, verifier="b" * 64)).status, 403)
+        self.assertEqual(self.exchange(body, cookie="other=test").status, 403)
+        r = self.exchange(body, origin=None)
+        self.assertEqual(r.status, 200)
+        self.assertIsNone(r.getheader("Set-Cookie"))
+        data = json.loads(r.read())
+        self.assertEqual(data["scopes"], ["user:general"])
+        self.assertNotIn("refresh_token", data)
+        self.assertEqual(self.exchange(body).status, 403)
+        token = data["session_token"]
+        self.assertEqual(self.call("/agent/api/v1/mail/recent", bearer=token).status, 200)
+        self.user_sessions.revoke_session(token=token)
+        self.assertEqual(self.call("/agent/api/v1/mail/recent", bearer=token).status, 401)
+        self.assertEqual(self.exchange(self.android_flow(origin=oidc.ORIGIN), origin=oidc.ORIGIN).status, 200)
+
+    def test_android_fail_closed(self):
+        for claims in (dict(amr=["otp"]), dict(sub="stranger"), dict(nonce="incorrect")):
+            self.overrides = claims
+            self.assertEqual(self.exchange(self.android_flow()).status, 403)
+        body = self.android_flow()
+        self.now += oidc.WINDOW + 1
+        self.assertEqual(self.exchange(body).status, 403)
+
+    def test_password_login_switch_in_status_and_auth(self):
+        st_default = json.loads(self.call("/agent/api/v1/auth/passkey/status").read())
+        self.assertTrue(st_default["enabled"])
+        self.assertEqual(st_default["mode"], "full")
+        self.assertTrue(st_default["android_enabled"])
+        self.assertTrue(st_default["password_login_enabled"])
+
+        with patch.dict(os.environ, {"AUTH_PASSWORD_LOGIN_ENABLED": "0"}):
+            st_off = json.loads(self.call("/agent/api/v1/auth/passkey/status").read())
+            self.assertFalse(st_off["password_login_enabled"])
+            self.assertFalse(self.http_adapter.is_password_login_enabled({}))
+
+        with patch.dict(os.environ, {"AUTH_PASSWORD_LOGIN_ENABLED": "1"}):
+            self.assertTrue(self.http_adapter.is_password_login_enabled({"password_login_enabled": False}))
+        self.assertFalse(self.http_adapter.is_password_login_enabled({"password_login_enabled": False}))
+        self.assertTrue(self.http_adapter.is_password_login_enabled({}))
 
     def full_login(self, sid="sid-1"):
         self.overrides = {"sid": sid}

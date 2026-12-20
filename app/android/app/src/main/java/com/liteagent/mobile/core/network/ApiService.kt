@@ -49,6 +49,19 @@ interface ApiService {
         @Body request: LogoutRequest
     ): Response<LogoutResponse>
 
+    @GET("agent/api/v1/auth/passkey/status")
+    suspend fun getPasskeyStatus(): Response<PasskeyStatusResponse>
+
+    @POST("agent/api/v1/auth/passkey/android/start")
+    suspend fun startPocketIdLogin(
+        @Body request: PocketIdStartRequest
+    ): Response<PocketIdStartResponse>
+
+    @POST("agent/api/v1/auth/passkey/android/exchange")
+    suspend fun exchangePocketIdLogin(
+        @Body request: PocketIdExchangeRequest
+    ): Response<LoginResponse>
+
     @GET("agent/api/v1/dashboard")
     suspend fun testConnection(): Response<Map<String, Any>>
 

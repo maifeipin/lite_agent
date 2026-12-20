@@ -190,6 +190,31 @@ class FakeApiService : ApiService {
     var onRefreshInvoked: (() -> Unit)? = null
     var refreshPauseDeferred: CompletableDeferred<Unit>? = null
 
+    var passkeyStatusResponse: PasskeyStatusResponse = PasskeyStatusResponse(
+        enabled = true,
+        mode = "full",
+        androidEnabled = true,
+        passwordLoginEnabled = true
+    )
+    var shouldFailPasskeyStatus = false
+    var passkeyStatusFailureCode = 404
+
+    var shouldFailPocketIdStart = false
+    var pocketIdStartFailureCode = 500
+    var lastPocketIdChallenge: String? = null
+    var pocketIdStartResponse: PocketIdStartResponse = PocketIdStartResponse(
+        clientId = "pocket-client-1",
+        authorization = "https://auth.maifeipin.com/authorize",
+        token = "https://auth.maifeipin.com/api/oidc/token",
+        nonce = "mock_nonce_123",
+        state = "mock_state_123",
+        maxAge = 300
+    )
+
+    var shouldFailPocketIdExchange = false
+    var pocketIdExchangeFailureCode = 403
+    var lastPocketIdExchangeRequest: PocketIdExchangeRequest? = null
+
     override suspend fun login(request: LoginRequest): Response<LoginResponse> {
         if (shouldFailLogin) {
             return Response.error(
@@ -233,6 +258,49 @@ class FakeApiService : ApiService {
 
     override suspend fun logout(request: LogoutRequest): Response<LogoutResponse> {
         return Response.success(LogoutResponse(success = true, message = "已安全登出"))
+    }
+
+    override suspend fun getPasskeyStatus(): Response<PasskeyStatusResponse> {
+        if (shouldFailPasskeyStatus) {
+            return Response.error(
+                passkeyStatusFailureCode,
+                """{"error":"not found"}""".toResponseBody("application/json".toMediaTypeOrNull())
+            )
+        }
+        return Response.success(passkeyStatusResponse)
+    }
+
+    override suspend fun startPocketIdLogin(request: PocketIdStartRequest): Response<PocketIdStartResponse> {
+        lastPocketIdChallenge = request.challenge
+        if (shouldFailPocketIdStart) {
+            return Response.error(
+                pocketIdStartFailureCode,
+                """{"error":"pocket id start failed"}""".toResponseBody("application/json".toMediaTypeOrNull())
+            )
+        }
+        return Response.success(pocketIdStartResponse)
+    }
+
+    override suspend fun exchangePocketIdLogin(request: PocketIdExchangeRequest): Response<LoginResponse> {
+        lastPocketIdExchangeRequest = request
+        if (shouldFailPocketIdExchange) {
+            return Response.error(
+                pocketIdExchangeFailureCode,
+                """{"error":"Rejected mail authentication"}""".toResponseBody("application/json".toMediaTypeOrNull())
+            )
+        }
+        return Response.success(
+            LoginResponse(
+                success = true,
+                username = "owner_user",
+                sessionId = "pocket_sess_001",
+                sessionToken = "pocket_short_lived_token",
+                expiresAt = System.currentTimeMillis() / 1000 + 7200,
+                scopes = listOf("user:general"),
+                refreshToken = null,
+                refreshExpiresAt = null
+            )
+        )
     }
 
     override suspend fun getSessions(): Response<SessionsListResponse> {

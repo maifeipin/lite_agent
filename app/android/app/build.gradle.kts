@@ -15,6 +15,7 @@ android {
         versionName = providers.gradleProperty("appVersionName").orElse("1.5.5").get()
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        manifestPlaceholders["appAuthRedirectScheme"] = "com.liteagent.mobile.unused"
         vectorDrawables {
             useSupportLibrary = true
         }
@@ -74,6 +75,7 @@ android {
 }
 
 dependencies {
+    implementation("net.openid:appauth:0.11.1")
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
 

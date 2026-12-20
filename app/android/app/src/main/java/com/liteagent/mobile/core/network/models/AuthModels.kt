@@ -86,3 +86,33 @@ data class LogoutResponse(
     @SerializedName("message") val message: String? = null,
     @SerializedName("error") val error: String? = null
 )
+
+data class PasskeyStatusResponse(
+    @SerializedName("enabled") val enabled: Boolean = false,
+    @SerializedName("mode") val mode: String = "",
+    @SerializedName("android_enabled") val androidEnabled: Boolean? = null,
+    @SerializedName("password_login_enabled") val passwordLoginEnabled: Boolean = true
+) {
+    val isAndroidPasskeyAvailable: Boolean
+        get() = enabled && (androidEnabled ?: (mode == "full"))
+}
+
+data class PocketIdStartRequest(
+    @SerializedName("challenge") val challenge: String
+)
+
+data class PocketIdStartResponse(
+    @SerializedName("clientId") val clientId: String = "",
+    @SerializedName("authorization") val authorization: String = "",
+    @SerializedName("token") val token: String = "",
+    @SerializedName("nonce") val nonce: String = "",
+    @SerializedName("state") val state: String = "",
+    @SerializedName("maxAge") val maxAge: Int = 300,
+    @SerializedName("error") val error: String? = null
+)
+
+data class PocketIdExchangeRequest(
+    @SerializedName("state") val state: String,
+    @SerializedName("code") val code: String,
+    @SerializedName("verifier") val verifier: String
+)

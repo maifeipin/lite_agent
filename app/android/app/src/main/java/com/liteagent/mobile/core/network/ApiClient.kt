@@ -4,6 +4,8 @@ import com.google.gson.Gson
 import com.liteagent.mobile.core.network.models.*
 import com.liteagent.mobile.core.security.SecureTokenStorage
 import com.liteagent.mobile.core.security.UserSession
+import com.liteagent.mobile.ui.auth.isTrustedPocketIdIdpEndpoint
+import com.liteagent.mobile.ui.auth.isTrustedPocketIdServerUrl
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
@@ -205,6 +207,138 @@ open class ApiClient(
                     parsed?.get("error")?.toString() ?: "登录失败 (${response.code()})"
                 } catch (_: Exception) {
                     "登录失败 (${response.code()})"
+                }
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * 查询服务端 Passkey / Pocket ID 状态以及账号密码登录开关。
+     */
+    open suspend fun getPasskeyStatus(serverUrl: String): Result<PasskeyStatusResponse> {
+        val normalized = ServerUrlNormalizer.normalize(serverUrl)
+        return try {
+            val service = getAuthApiService(normalized)
+            val response = service.getPasskeyStatus()
+            val body = response.body()
+            if (response.isSuccessful && body != null) {
+                Result.success(body)
+            } else {
+                Result.failure(Exception("查询登录方式状态失败 (${response.code()})"))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Pocket ID 授权码登录第一步：提交 PKCE S256 challenge，获取 authorization/token 端点、state、nonce。
+     * 仅允许受信任服务端 (https://mail.maifeipin.com) 与受信任身份提供方 (https://auth.maifeipin.com)。
+     * 走专属无 AuthInterceptor 的认证通道，确保不携带 Authorization / Cookie 头。
+     */
+    open suspend fun startPocketIdLogin(
+        serverUrl: String,
+        codeChallenge: String
+    ): Result<PocketIdStartResponse> {
+        val normalized = ServerUrlNormalizer.normalize(serverUrl)
+        if (!isTrustedPocketIdServerUrl(normalized)) {
+            return Result.failure(Exception("当前服务器不支持 Pocket ID 登录，请使用账号密码登录"))
+        }
+        return try {
+            val service = getAuthApiService(normalized)
+            val response = service.startPocketIdLogin(PocketIdStartRequest(challenge = codeChallenge))
+            val body = response.body()
+            if (response.isSuccessful && body != null) {
+                if (body.clientId.isBlank() ||
+                    body.authorization.isBlank() ||
+                    body.token.isBlank() ||
+                    body.state.isBlank() ||
+                    body.nonce.isBlank()
+                ) {
+                    Result.failure(Exception("服务端返回的 Pocket ID 参数不完整"))
+                } else if (!isTrustedPocketIdIdpEndpoint(body.authorization) ||
+                    !isTrustedPocketIdIdpEndpoint(body.token)
+                ) {
+                    Result.failure(Exception("服务端返回的身份提供方端点不受信任，已拒绝授权"))
+                } else {
+                    Result.success(body)
+                }
+            } else {
+                val errorMsg = try {
+                    val rawErr = response.errorBody()?.string()
+                    val parsed = rawErr?.let { gson.fromJson(it, Map::class.java) }
+                    parsed?.get("error")?.toString()
+                } catch (_: Exception) {
+                    null
+                } ?: when (response.code()) {
+                    404 -> "服务端未开启 Pocket ID 登录"
+                    429 -> "登录请求过多，请稍后重试"
+                    else -> "发起 Pocket ID 登录失败 (${response.code()})"
+                }
+                Result.failure(Exception(errorMsg))
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Pocket ID 授权码登录第二步：提交 state、authorization code 与 PKCE verifier 换取独立短期会话。
+     * 成功后使用 SecureTokenStorage 以仅内存模式 (rememberMe = false) 保存短期会话，不落盘且清除历史持久凭证。
+     */
+    open suspend fun exchangePocketIdLogin(
+        serverUrl: String,
+        state: String,
+        code: String,
+        codeVerifier: String
+    ): Result<LoginResponse> {
+        val normalized = ServerUrlNormalizer.normalize(serverUrl)
+        if (!isTrustedPocketIdServerUrl(normalized)) {
+            return Result.failure(Exception("当前服务器不支持 Pocket ID 登录"))
+        }
+        return try {
+            val service = getAuthApiService(normalized)
+            val response = service.exchangePocketIdLogin(
+                PocketIdExchangeRequest(
+                    state = state,
+                    code = code,
+                    verifier = codeVerifier
+                )
+            )
+            val body = response.body()
+            if (response.isSuccessful && body != null && body.success) {
+                val token = body.effectiveSessionToken
+                val expiresAt = body.effectiveExpiresAt
+                val sessionId = body.sessionId.orEmpty()
+                if (token.isBlank() || sessionId.isBlank() || expiresAt <= 0L) {
+                    return Result.failure(Exception("服务端返回的短期会话凭证无效"))
+                }
+                tokenStorage.saveSession(
+                    serverUrl = normalized,
+                    username = body.username?.trim().orEmpty(),
+                    sessionId = sessionId,
+                    sessionToken = token,
+                    expiresAt = expiresAt,
+                    refreshToken = null,
+                    refreshExpiresAt = 0L,
+                    reviewToken = null,
+                    reviewExpiresAt = 0L,
+                    rememberMe = false
+                )
+                Result.success(body)
+            } else {
+                val errorMsg = try {
+                    val rawErr = response.errorBody()?.string()
+                    val parsed = rawErr?.let { gson.fromJson(it, Map::class.java) }
+                    parsed?.get("error")?.toString()
+                } catch (_: Exception) {
+                    null
+                } ?: when (response.code()) {
+                    403 -> "Pocket ID 授权校验未通过或已过期，请重试"
+                    else -> "Pocket ID 会话换取失败 (${response.code()})"
                 }
                 Result.failure(Exception(errorMsg))
             }

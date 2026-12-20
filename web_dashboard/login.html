@@ -130,6 +130,9 @@
                     if (btnEl && data.mode === 'full') btnEl.textContent = '用手机扫码登录 Dashboard';
                     wrap.hidden = false;
                 }
+                if (data?.password_login_enabled === false) {
+                    form.hidden = true;
+                }
             }).catch(() => {});
         const passkeyErr = new URLSearchParams(location.search).get('passkey');
         if (passkeyErr === 'expired') {
