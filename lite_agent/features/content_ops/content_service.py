@@ -395,10 +395,12 @@ def _smart_deliver(result: dict, force_hedgedoc: bool = False, auto_upload: bool
 
     should_upload = auto_upload and (force_hedgedoc or _force_upload_for(source_url)
                                      or len(markdown) > 2500 or image_count > 0)
+    upload_attempted = False
     if should_upload:
         try:
             hedgedoc_url = result.get('hedgedoc_url', '')
             if not hedgedoc_url:
+                upload_attempted = True
                 hedgedoc_url = _upload_to_hedgedoc(markdown)
                 if hedgedoc_url and source_url:
                     _cache_put(source_url, result, hedgedoc_url=hedgedoc_url)
@@ -420,17 +422,25 @@ def _smart_deliver(result: dict, force_hedgedoc: bool = False, auto_upload: bool
                 lines.append(markdown)
                 return "\n".join(lines)
         except Exception:
-            pass
+            upload_attempted = True
 
-    meta_line = f"📊 全文 {len(markdown)} 字（未达上传阈值，仅返回纯文本）"
+    if upload_attempted:
+        meta_line = f"⚠️ 全文 {len(markdown)} 字（HedgeDoc 上传失败，已降级返回纯文本）"
+    else:
+        meta_line = f"📊 全文 {len(markdown)} 字（未达上传阈值，仅返回纯文本）"
     if source_url:
         meta_line += f" | 📎 [原文链接]({source_url})"
 
     if len(markdown) > 2500:
+        trunc_note = (
+            f"... (全文 {len(markdown)} 字，HedgeDoc 上传失败已截断)"
+            if upload_attempted
+            else f"... (全文 {len(markdown)} 字，已截断)"
+        )
         return (
             f"📄 **{title}**\n\n"
             f"{markdown[:2400]}\n\n"
-            f"... (全文 {len(markdown)} 字，HedgeDoc 上传失败已截断)\n\n"
+            f"{trunc_note}\n\n"
             f"{meta_line}"
         )
     return f"📄 **{title}**\n\n{markdown}\n\n---\n{meta_line}"

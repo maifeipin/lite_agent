@@ -11,10 +11,205 @@ import shlex
 import time
 import sqlite3
 import json
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 
 from lite_agent.core.config_loader import load_config
+
+
+HEDGEDOC_TOKEN_WARN_DAYS = (60, 30, 7)
+
+
+def check_hedgedoc_token_status(
+    config: Optional[Dict[str, Any]] = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """只读检查 HedgeDoc 机器账号 API Token 格式、归属账号与有效期（60 / 30 / 7 天分级告警）。
+
+    通过 hd2.<keyId>.<secret> 的公开 keyId 以 PostgreSQL 只读事务查询 public.api_token，
+    同时校验 Token 所属账号必须与预期机器账号 (hedgedoc.email) 一致；
+    全程不打印、不返回任何 secret，数据库异常仅输出异常类型名以避免凭据泄露。
+    """
+    from lite_agent.core.utils.hedgedoc import (
+        extract_hedgedoc_token_key_id,
+        resolve_hedgedoc_auth_mode,
+    )
+
+    cfg = config if isinstance(config, dict) else (load_config() or {})
+    hc_cfg = cfg.get("hedgedoc", {}) if isinstance(cfg.get("hedgedoc"), dict) else {}
+    if not hc_cfg.get("enabled"):
+        return {"status": "disabled", "message": "HedgeDoc 上传未启用"}
+
+    auth_mode, raw_token, auth_err = resolve_hedgedoc_auth_mode(hc_cfg)
+    if auth_mode == "invalid":
+        return {
+            "status": "error",
+            "message": f"HedgeDoc 鉴权配置错误 ({auth_err}，已阻断上传)",
+        }
+    if auth_mode == "local":
+        return {"status": "not_configured", "message": "未配置 HedgeDoc API Token（仍为旧模式）"}
+    if auth_err:
+        return {
+            "status": "error",
+            "message": f"HedgeDoc {auth_err}（已阻断上传）",
+        }
+
+    machine_username = str(hc_cfg.get("email") or "").strip()
+
+    key_id = extract_hedgedoc_token_key_id(raw_token)
+    if not key_id:
+        return {
+            "status": "error",
+            "message": "HedgeDoc API Token 格式非法（应为 hd2.<11位keyId>.<86位secret>），禁止按用户名退化放行",
+        }
+
+    if not machine_username:
+        return {
+            "status": "error",
+            "key_id": key_id,
+            "message": "未配置预期机器账号 (hedgedoc.email)，无法核验 API Token 所属账号一致性",
+        }
+
+    notes_cfg = cfg.get("hedgedoc_notes", {}) if isinstance(cfg.get("hedgedoc_notes"), dict) else {}
+    dsn = str(notes_cfg.get("dsn") or os.environ.get("HEDGEDOC_DB_DSN") or "").strip()
+    host = str(notes_cfg.get("host") or os.environ.get("HEDGEDOC_DB_HOST") or "").strip()
+    if not dsn and not host:
+        return {
+            "status": "unknown",
+            "key_id": key_id,
+            "message": "已配置 API Token，但未配置 hedgedoc_notes 只读库连接，无法核查归属与有效期",
+        }
+
+    conn = None
+    try:
+        import psycopg2
+
+        connect_timeout = int(notes_cfg.get("connect_timeout") or 5)
+        if dsn:
+            conn = psycopg2.connect(
+                dsn,
+                connect_timeout=connect_timeout,
+                options="-c default_transaction_read_only=on",
+            )
+        else:
+            conn = psycopg2.connect(
+                host=host,
+                port=int(notes_cfg.get("port") or os.environ.get("HEDGEDOC_DB_PORT") or 5432),
+                dbname=str(notes_cfg.get("database") or os.environ.get("HEDGEDOC_DB_NAME") or "hedgedoc").strip(),
+                user=str(notes_cfg.get("user") or os.environ.get("HEDGEDOC_DB_USER") or "hedgedoc").strip(),
+                password=str(notes_cfg.get("password") or os.environ.get("HEDGEDOC_DB_PASSWORD") or "").strip(),
+                connect_timeout=connect_timeout,
+                options="-c default_transaction_read_only=on",
+            )
+        conn.set_session(readonly=True, autocommit=True)
+
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT t.id, t.label, t.valid_until, t.last_used_at, u.username
+                FROM api_token t
+                INNER JOIN "user" u ON u.id = t.user_id
+                WHERE t.id = %s
+                LIMIT 1
+                """,
+                (key_id,),
+            )
+            row = cur.fetchone()
+
+        if not row:
+            return {
+                "status": "not_found",
+                "key_id": key_id,
+                "message": f"HedgeDoc 数据库中未找到对应 API Token (keyId={key_id})，可能已吊销或过期被清理",
+            }
+
+        db_key_id, label, valid_until, last_used_at, username = row
+        actual_username = str(username or "").strip()
+        if actual_username.lower() != machine_username.lower():
+            return {
+                "status": "error",
+                "key_id": str(db_key_id),
+                "label": str(label or ""),
+                "username": actual_username,
+                "expected_username": machine_username,
+                "message": (
+                    f"HedgeDoc 机器 Token ({label}, keyId={db_key_id}) 所属账号 ({actual_username or 'empty'}) "
+                    f"与预期机器账号 ({machine_username}) 不一致，存在权限错配风险"
+                ),
+            }
+
+        if valid_until is None:
+            return {
+                "status": "error",
+                "key_id": str(db_key_id),
+                "message": f"HedgeDoc API Token ({db_key_id}) 缺少 valid_until 字段",
+            }
+        if valid_until.tzinfo is None:
+            valid_until_utc = valid_until.replace(tzinfo=timezone.utc)
+        else:
+            valid_until_utc = valid_until.astimezone(timezone.utc)
+
+        now_utc = (
+            now.astimezone(timezone.utc)
+            if (now is not None and now.tzinfo is not None)
+            else (now.replace(tzinfo=timezone.utc) if now is not None else datetime.now(timezone.utc))
+        )
+        days_left = (valid_until_utc - now_utc).total_seconds() / 86400.0
+        valid_until_iso = valid_until_utc.strftime("%Y-%m-%d")
+
+        if days_left <= 0:
+            status = "expired"
+            msg = (
+                f"HedgeDoc 机器 Token ({label}, keyId={db_key_id}, user={actual_username}) "
+                f"已于 {valid_until_iso} 过期，请立即按维护窗口SOP轮换"
+            )
+        elif days_left <= HEDGEDOC_TOKEN_WARN_DAYS[2]:
+            status = "warn_7d"
+            msg = (
+                f"HedgeDoc 机器 Token ({label}, keyId={db_key_id}) 仅剩 {days_left:.1f} 天"
+                f"（到期 {valid_until_iso}，<=7天紧急提醒），请立即安排轮换"
+            )
+        elif days_left <= HEDGEDOC_TOKEN_WARN_DAYS[1]:
+            status = "warn_30d"
+            msg = (
+                f"HedgeDoc 机器 Token ({label}, keyId={db_key_id}) 剩余 {days_left:.1f} 天"
+                f"（到期 {valid_until_iso}，<=30天提醒），请近期安排轮换"
+            )
+        elif days_left <= HEDGEDOC_TOKEN_WARN_DAYS[0]:
+            status = "warn_60d"
+            msg = (
+                f"HedgeDoc 机器 Token ({label}, keyId={db_key_id}) 剩余 {days_left:.1f} 天"
+                f"（到期 {valid_until_iso}，<=60天预警）"
+            )
+        else:
+            status = "ok"
+            msg = (
+                f"HedgeDoc 机器 Token ({label}, keyId={db_key_id}) 有效，"
+                f"剩余 {int(days_left)} 天（到期 {valid_until_iso}）"
+            )
+
+        return {
+            "status": status,
+            "key_id": str(db_key_id),
+            "label": str(label or ""),
+            "username": actual_username,
+            "valid_until": valid_until_utc.isoformat(),
+            "days_left": round(days_left, 2),
+            "last_used_at": last_used_at.isoformat() if hasattr(last_used_at, "isoformat") else None,
+            "message": msg,
+        }
+    except Exception as e:
+        return {
+            "status": "error",
+            "key_id": key_id,
+            "message": f"检查 HedgeDoc API Token 有效期失败 ({type(e).__name__})",
+        }
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def ops_sys_status(detail: bool = False) -> str:
@@ -504,6 +699,20 @@ def get_health_report() -> str:
 
     except Exception as e:
         report.append(f"💾 **数据备份**: ⚠️ 检查失败 ({str(e)})")
+
+    # 6.6 HedgeDoc 机器 API Token 状态检查（独立于 backup_status.json，异常不中断巡检）
+    try:
+        hd_tok = check_hedgedoc_token_status()
+        hd_st = hd_tok.get("status")
+        hd_msg = hd_tok.get("message") or ""
+        if hd_st == "ok":
+            report.append(f"📝 **HedgeDoc 机器 Token**: ✅ {hd_msg}")
+        elif hd_st in ("warn_60d", "warn_30d", "warn_7d", "unknown"):
+            report.append(f"📝 **HedgeDoc 机器 Token**: ⚠️ {hd_msg}")
+        elif hd_st in ("expired", "not_found", "error"):
+            report.append(f"📝 **HedgeDoc 机器 Token**: ❌ {hd_msg}")
+    except Exception as e:
+        report.append(f"📝 **HedgeDoc 机器 Token**: ⚠️ 巡检异常 ({type(e).__name__})")
 
     # 7. 技能模块加载状态
     try:

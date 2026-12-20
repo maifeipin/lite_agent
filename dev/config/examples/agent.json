@@ -392,12 +392,13 @@
         "postgres_db": "webmusic"
     },
     "hedgedoc": {
-        "_comment": "密码经 ${HEDGEDOC_PASSWORD} 从 .env 注入；config.json 内明文旧值不会生效，改密码请改 .env。上传的笔记强制仅该账号可见",
+        "_comment": "推荐通过独立机器账号 API Token (${HEDGEDOC_API_TOKEN}) 走 /api/v2/notes 上传（与 Pocket ID OIDC 解耦，无需本地密码登录）。配置 api_token 后严禁降级密码登录；上传后默认 owner-only 并转交 owner 账号",
         "enabled": true,
         "internal_url": "http://127.0.0.1:3031",
         "public_url": "https://md.maifeipin.com",
+        "api_token": "${HEDGEDOC_API_TOKEN}",
         "email": "liteagent@maifeipin.com",
-        "password": "${HEDGEDOC_PASSWORD}"
+        "owner": "bot2@bot.com"
     },
     "rssadapter": {
         "url": "http://100.103.70.97:5216",
