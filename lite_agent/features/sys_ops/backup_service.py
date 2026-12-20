@@ -67,6 +67,15 @@ _BDPAN_INTER_FILE_DELAY_SEC = 2.0
 _BDPAN_AUTH_WARN_DAYS = 5
 _HEDGEDOC_UPLOADS_STATE_FILENAME = "hedgedoc_uploads_state.json"
 _BDPAN_AUTH_ALERT_STATE_FILENAME = "bdpan_auth_alert_state.json"
+_BDPAN_UPLOADED_REGISTRY_FILENAME = "bdpan_uploaded_files.json"
+
+# HedgeDoc 恢复链本地/远端保留默认参数（支持环境变量覆盖）
+_HEDGEDOC_UPLOADS_DEFAULT_LOCAL_KEEP_CHAINS = 2
+_HEDGEDOC_UPLOADS_DEFAULT_MIN_FREE_GB = 10.0
+_HEDGEDOC_REMOTE_DEFAULT_RETENTION_DAYS = 90
+_HEDGEDOC_REMOTE_MIN_KEEP_CHAINS = 3
+_HEDGEDOC_REMOTE_MIN_KEEP_DB = 7
+_HEDGEDOC_PENDING_FULL_MAX_AGE_DAYS = 7
 
 
 def _get_bdpan_chunk_size_bytes() -> int:
@@ -79,6 +88,36 @@ def _get_bdpan_chunk_size_bytes() -> int:
         except ValueError:
             pass
     return _BDPAN_DEFAULT_CHUNK_SIZE_MB * 1024 * 1024
+
+
+def _get_hedgedoc_local_keep_chains() -> int:
+    raw = os.environ.get("HEDGEDOC_UPLOADS_LOCAL_KEEP_CHAINS")
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return _HEDGEDOC_UPLOADS_DEFAULT_LOCAL_KEEP_CHAINS
+
+
+def _get_hedgedoc_min_free_gb() -> float:
+    raw = os.environ.get("HEDGEDOC_UPLOADS_MIN_FREE_GB")
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return _HEDGEDOC_UPLOADS_DEFAULT_MIN_FREE_GB
+
+
+def _get_hedgedoc_remote_retention_days() -> int:
+    raw = os.environ.get("HEDGEDOC_REMOTE_RETENTION_DAYS")
+    if raw:
+        try:
+            return max(7, int(raw))
+        except ValueError:
+            pass
+    return _HEDGEDOC_REMOTE_DEFAULT_RETENTION_DAYS
 
 _DEFAULT_BACKUP_PASSPHRASE_ENV = "BACKUP_CONFIG_PASSPHRASE"
 _DEFAULT_VW_CONTAINER = os.environ.get("VAULTWARDEN_CONTAINER_NAME") or "vaultwarden"
@@ -714,22 +753,256 @@ _HEDGEDOC_DB_CONTAINER = "hedgedoc_database_1"
 _HEDGEDOC_UPLOADS_VOLUME = "hedgedoc_hedgedoc_uploads"
 _HEDGEDOC_UPLOADS_META_FILE = "hedgedoc_uploads_meta.json"
 _HEDGEDOC_UPLOADS_UNCHANGED_MARKER = "hedgedoc_uploads_unchanged.marker"
+_HEDGEDOC_UPLOADS_DELETE_ONLY_MARKER = "hedgedoc_uploads_delete_only.marker"
+_HEDGEDOC_UPLOADS_PENDING_RETRY_MARKER = "hedgedoc_uploads_pending_retry.marker"
+
+
+def _parse_hedgedoc_uploads_archive_name(fname: str) -> Optional[Tuple[str, str, Optional[int]]]:
+    """解析 HedgeDoc uploads 归档文件名，返回 (kind='full'|'diff', batch_id, part_num_or_None)。"""
+    import re
+    m_full = re.match(r"^hedgedoc_uploads_(\d{8}_\d{6})\.zip(?:\.part_(\d+))?$", fname)
+    if m_full:
+        part_num = int(m_full.group(2)) if m_full.group(2) else None
+        return "full", m_full.group(1), part_num
+    m_diff = re.match(r"^hedgedoc_uploads_diff_(\d{8}_\d{6})\.zip(?:\.part_(\d+))?$", fname)
+    if m_diff:
+        part_num = int(m_diff.group(2)) if m_diff.group(2) else None
+        return "diff", m_diff.group(1), part_num
+    return None
+
+
+def _parse_hedgedoc_db_archive_name(fname: str) -> Optional[str]:
+    """解析标准 HedgeDoc 数据库每日全量归档名，返回 batch_id（不匹配手工/历史 hedgedoc_full_*）。"""
+    import re
+    m = re.match(r"^hedgedoc_db_(\d{8}_\d{6})\.zip$", fname)
+    return m.group(1) if m else None
+
+
+def _parse_batch_timestamp(batch_id: str) -> Optional[datetime]:
+    if not batch_id:
+        return None
+    try:
+        return datetime.strptime(str(batch_id), "%Y%m%d_%H%M%S")
+    except ValueError:
+        return None
 
 
 def _get_hedgedoc_uploads_state_path(base_dir: Optional[str] = None) -> str:
     return os.path.join(base_dir or _BASE_DIR, "data", _HEDGEDOC_UPLOADS_STATE_FILENAME)
 
 
+def _validate_inventory_entries(files_obj: Any, field_name: str, state_file: str) -> None:
+    """强校验 files / pending.files 的内部条目结构（键为非空路径，值为含非负整 size 与整 mtime 的对象）。"""
+    if not isinstance(files_obj, dict):
+        raise RuntimeError(f"hedgedoc uploads 状态文件字段 {field_name} 必须为对象 ({state_file})")
+    for k, v in files_obj.items():
+        if not isinstance(k, str) or not k or not isinstance(v, dict):
+            raise RuntimeError(f"hedgedoc uploads 状态文件 {field_name} 条目非法 ({state_file})")
+        if isinstance(v.get("size"), bool) or not isinstance(v.get("size"), int) or v.get("size") < 0:
+            raise RuntimeError(f"hedgedoc uploads 状态文件 {field_name}[{k}].size 非法 ({state_file})")
+        if isinstance(v.get("mtime"), bool) or not isinstance(v.get("mtime"), int):
+            raise RuntimeError(f"hedgedoc uploads 状态文件 {field_name}[{k}].mtime 非法 ({state_file})")
+
+
+def _validate_hedgedoc_uploads_state(data: Any, state_file: str) -> Dict[str, Any]:
+    """强校验 HedgeDoc uploads 状态文件内部关键字段结构，防止畸形字段（如 pending:[] 或畸形 pending.files）静默绕过校验。"""
+    if not isinstance(data, dict):
+        raise RuntimeError(f"hedgedoc uploads 状态文件格式非法 ({state_file}): 根节点必须为 JSON 对象")
+
+    for str_key in ("baseline_batch_id", "last_batch_id", "last_mode"):
+        if str_key in data and data[str_key] is not None:
+            if not isinstance(data[str_key], str):
+                raise RuntimeError(f"hedgedoc uploads 状态文件字段 {str_key} 类型非法 ({state_file})")
+
+    if "files" in data and data["files"] is not None:
+        _validate_inventory_entries(data["files"], "files", state_file)
+
+    if "chains" in data and data["chains"] is not None:
+        chains_obj = data["chains"]
+        if not isinstance(chains_obj, list):
+            raise RuntimeError(f"hedgedoc uploads 状态文件字段 chains 必须为数组 ({state_file})")
+        for idx, c in enumerate(chains_obj):
+            if not isinstance(c, dict):
+                raise RuntimeError(f"hedgedoc uploads 状态文件 chains[{idx}] 必须为对象 ({state_file})")
+            b_id = c.get("baseline_batch_id")
+            if not isinstance(b_id, str) or not b_id.strip():
+                raise RuntimeError(f"hedgedoc uploads 状态文件 chains[{idx}].baseline_batch_id 非法 ({state_file})")
+            if "full_archives" in c and c["full_archives"] is not None:
+                fa = c["full_archives"]
+                if not isinstance(fa, list) or not all(isinstance(x, str) and x.strip() for x in fa):
+                    raise RuntimeError(f"hedgedoc uploads 状态文件 chains[{idx}].full_archives 非法 ({state_file})")
+            if "diffs" in c and c["diffs"] is not None:
+                diffs = c["diffs"]
+                if not isinstance(diffs, list):
+                    raise RuntimeError(f"hedgedoc uploads 状态文件 chains[{idx}].diffs 必须为数组 ({state_file})")
+                for d_idx, d in enumerate(diffs):
+                    if not isinstance(d, dict) or not isinstance(d.get("batch_id"), str) or not d["batch_id"].strip():
+                        raise RuntimeError(f"hedgedoc uploads 状态文件 chains[{idx}].diffs[{d_idx}] 非法 ({state_file})")
+                    if "archive_names" in d and d["archive_names"] is not None:
+                        an = d["archive_names"]
+                        if not isinstance(an, list) or not all(isinstance(x, str) and x.strip() for x in an):
+                            raise RuntimeError(
+                                f"hedgedoc uploads 状态文件 chains[{idx}].diffs[{d_idx}].archive_names 非法 ({state_file})"
+                            )
+
+    if "pending" in data:
+        pending = data["pending"]
+        if not isinstance(pending, dict):
+            raise RuntimeError(f"hedgedoc uploads 状态文件字段 pending 必须为对象 ({state_file})")
+        p_bid = pending.get("batch_id")
+        if not isinstance(p_bid, str) or not p_bid.strip():
+            raise RuntimeError(f"hedgedoc uploads 状态文件 pending.batch_id 缺失或非法 ({state_file})")
+        p_mode = pending.get("mode")
+        if p_mode not in ("full", "diff", "unchanged"):
+            raise RuntimeError(f"hedgedoc uploads 状态文件 pending.mode 非法: {p_mode!r} ({state_file})")
+        for p_str_key in ("baseline_batch_id", "parent_batch_id"):
+            if p_str_key in pending and pending[p_str_key] is not None:
+                if not isinstance(pending[p_str_key], str):
+                    raise RuntimeError(f"hedgedoc uploads 状态文件 pending.{p_str_key} 类型非法 ({state_file})")
+        p_archives = pending.get("archive_names")
+        if not isinstance(p_archives, list) or not all(isinstance(x, str) and x.strip() for x in p_archives):
+            raise RuntimeError(f"hedgedoc uploads 状态文件 pending.archive_names 必须为非空字符串数组 ({state_file})")
+        if p_mode in ("full", "diff") and not p_archives:
+            raise RuntimeError(f"hedgedoc uploads 状态文件 pending({p_mode}) 缺少 archive_names ({state_file})")
+        if "files" in pending and pending["files"] is not None:
+            _validate_inventory_entries(pending["files"], "pending.files", state_file)
+        if "deleted_files" in pending and pending["deleted_files"] is not None:
+            df = pending["deleted_files"]
+            if not isinstance(df, list) or not all(isinstance(x, str) for x in df):
+                raise RuntimeError(f"hedgedoc uploads 状态文件 pending.deleted_files 必须为字符串数组 ({state_file})")
+
+    return data
+
+
 def _load_hedgedoc_uploads_state(state_file: str) -> Dict[str, Any]:
+    """读取并强校验 HedgeDoc uploads 状态文件；文件不存在返回 {}，损坏/结构非法时 Fail-Closed 抛异常。"""
     import json
-    if not state_file or not os.path.exists(state_file):
+    if not state_file or not os.path.lexists(state_file):
         return {}
     try:
         with open(state_file, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
+    except Exception as e:
+        raise RuntimeError(f"hedgedoc uploads 状态文件损坏或不可读 ({state_file}): {e}") from e
+    return _validate_hedgedoc_uploads_state(data, state_file)
+
+
+def _discover_hedgedoc_uploads_local_files(backup_dir: Optional[str]) -> Dict[str, Dict[str, List[str]]]:
+    """扫描本地 backup_dir 中的 hedgedoc_uploads 全量与增量归档，按 batch_id 分组并排序。"""
+    full_by_batch: Dict[str, List[str]] = {}
+    diff_by_batch: Dict[str, List[str]] = {}
+    if not backup_dir or not os.path.isdir(backup_dir):
+        return {"full": full_by_batch, "diff": diff_by_batch}
+    for fname in sorted(os.listdir(backup_dir)):
+        fpath = os.path.join(backup_dir, fname)
+        if not os.path.isfile(fpath):
+            continue
+        parsed = _parse_hedgedoc_uploads_archive_name(fname)
+        if not parsed:
+            continue
+        kind, batch_id, _ = parsed
+        bucket = full_by_batch if kind == "full" else diff_by_batch
+        bucket.setdefault(batch_id, []).append(fname)
+    return {"full": full_by_batch, "diff": diff_by_batch}
+
+
+def _read_diff_manifest_from_single_zip(zip_path: str) -> Optional[Dict[str, Any]]:
+    import json
+    import zipfile
+    if not os.path.isfile(zip_path) or not zip_path.endswith(".zip"):
+        return None
+    try:
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            if "diff_manifest.json" not in zf.namelist():
+                return None
+            data = json.loads(zf.read("diff_manifest.json").decode("utf-8"))
+            return data if isinstance(data, dict) else None
     except Exception:
-        return {}
+        return None
+
+
+def _normalize_hedgedoc_uploads_chains(
+    state: Dict[str, Any],
+    backup_dir: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """规范化恢复链列表；兼容从旧版 v1 状态文件平滑迁移（自动识别本地基线全量分卷与增量）。"""
+    local_groups = _discover_hedgedoc_uploads_local_files(backup_dir)
+    raw_chains = state.get("chains")
+    chains_by_base: Dict[str, Dict[str, Any]] = {}
+
+    if isinstance(raw_chains, list):
+        for item in raw_chains:
+            if not isinstance(item, dict):
+                continue
+            b_id = str(item.get("baseline_batch_id") or "").strip()
+            if not b_id:
+                continue
+            full_archives = [str(n) for n in (item.get("full_archives") or []) if n]
+            if not full_archives and b_id in local_groups["full"]:
+                full_archives = list(local_groups["full"][b_id])
+            diffs_norm: List[Dict[str, Any]] = []
+            seen_diff_ids = set()
+            for d in (item.get("diffs") or []):
+                if not isinstance(d, dict):
+                    continue
+                d_id = str(d.get("batch_id") or "").strip()
+                if not d_id or d_id in seen_diff_ids:
+                    continue
+                seen_diff_ids.add(d_id)
+                diffs_norm.append(
+                    {
+                        "batch_id": d_id,
+                        "parent_batch_id": d.get("parent_batch_id"),
+                        "archive_names": [str(n) for n in (d.get("archive_names") or []) if n],
+                        "changed_count": int(d.get("changed_count") or 0),
+                        "deleted_count": int(d.get("deleted_count") or 0),
+                        "deleted_files": list(d.get("deleted_files") or []),
+                        "committed_at": d.get("committed_at"),
+                    }
+                )
+            diffs_norm.sort(key=lambda x: x["batch_id"])
+            chains_by_base[b_id] = {
+                "baseline_batch_id": b_id,
+                "created_at": item.get("created_at"),
+                "full_archives": sorted(set(full_archives)),
+                "diffs": diffs_norm,
+            }
+
+    # 兼容旧版 v1 状态：尚未记录 chains 字段时，根据 baseline_batch_id 与本地目录自动补齐基线链
+    active_base = str(state.get("baseline_batch_id") or "").strip()
+    if active_base and active_base not in chains_by_base:
+        full_archives = list(local_groups["full"].get(active_base, []))
+        discovered_diffs: List[Dict[str, Any]] = []
+        last_batch_id = str(state.get("last_batch_id") or "")
+        for d_id, d_names in sorted(local_groups["diff"].items()):
+            manifest = None
+            if backup_dir and len(d_names) == 1 and d_names[0].endswith(".zip"):
+                manifest = _read_diff_manifest_from_single_zip(os.path.join(backup_dir, d_names[0]))
+            belongs = False
+            if isinstance(manifest, dict) and manifest.get("baseline_batch_id"):
+                belongs = str(manifest.get("baseline_batch_id")) == active_base
+            elif d_id > active_base and (not last_batch_id or d_id <= last_batch_id):
+                belongs = True
+            if belongs:
+                discovered_diffs.append(
+                    {
+                        "batch_id": d_id,
+                        "parent_batch_id": (manifest or {}).get("parent_batch_id"),
+                        "archive_names": list(d_names),
+                        "changed_count": int((manifest or {}).get("changed_count") or 0),
+                        "deleted_count": len((manifest or {}).get("deleted_files") or []),
+                        "deleted_files": list((manifest or {}).get("deleted_files") or []),
+                        "committed_at": state.get("updated_at"),
+                    }
+                )
+        chains_by_base[active_base] = {
+            "baseline_batch_id": active_base,
+            "created_at": state.get("updated_at"),
+            "full_archives": full_archives,
+            "diffs": discovered_diffs,
+        }
+
+    return [chains_by_base[k] for k in sorted(chains_by_base.keys())]
 
 
 def _save_hedgedoc_uploads_pending(
@@ -741,27 +1014,54 @@ def _save_hedgedoc_uploads_pending(
     archive_names: List[str],
     changed_count: int,
     deleted_files: List[str],
+    baseline_batch_id: Optional[str] = None,
+    parent_batch_id: Optional[str] = None,
 ) -> None:
     """将本次待上传的 uploads 清单暂存到 pending 字段；绝不提前覆盖已确认同步的 files 基线。"""
     state = _load_hedgedoc_uploads_state(state_file)
     state["pending"] = {
         "batch_id": batch_id,
         "mode": mode,
+        "baseline_batch_id": baseline_batch_id if baseline_batch_id is not None else (
+            batch_id if mode == "full" else state.get("baseline_batch_id")
+        ),
+        "parent_batch_id": parent_batch_id if parent_batch_id is not None else (
+            None if mode == "full" else (state.get("last_batch_id") or state.get("baseline_batch_id"))
+        ),
         "files": inventory,
         "archive_names": list(archive_names),
         "changed_count": int(changed_count),
         "deleted_files": list(deleted_files),
         "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
+    _validate_hedgedoc_uploads_state(state, state_file)
     _write_json_atomic(state_file, state)
+
+
+def _clear_hedgedoc_uploads_pending(
+    state_file: str,
+    *,
+    modes: Tuple[str, ...] = ("diff",),
+) -> bool:
+    """清理已失效的 pending 记录（例如卷状态回退至与已提交基线一致时，清理旧 diff pending）。"""
+    state = _load_hedgedoc_uploads_state(state_file)
+    pending = state.get("pending")
+    if not isinstance(pending, dict):
+        return False
+    if str(pending.get("mode") or "") not in modes:
+        return False
+    state.pop("pending", None)
+    _write_json_atomic(state_file, state)
+    return True
 
 
 def _commit_hedgedoc_uploads_state(
     state_file: str,
     *,
     uploaded_or_skipped_names: Optional[set] = None,
+    backup_dir: Optional[str] = None,
 ) -> bool:
-    """仅当 pending 对应的全部归档/分卷均已成功上传或已存在跳过时，正式推进已确认基线。"""
+    """仅当 pending 对应的全部归档/分卷均已成功上传或已存在跳过时，正式推进已确认基线与恢复链记录。"""
     state = _load_hedgedoc_uploads_state(state_file)
     pending = state.get("pending")
     if not isinstance(pending, dict):
@@ -774,17 +1074,198 @@ def _commit_hedgedoc_uploads_state(
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     mode = str(pending.get("mode") or "full")
     batch_id = str(pending.get("batch_id") or "")
+    deleted_files = list(pending.get("deleted_files") or [])
+    chains = _normalize_hedgedoc_uploads_chains(state, backup_dir=backup_dir)
+    chains_by_base = {c["baseline_batch_id"]: c for c in chains}
+
+    if mode == "full":
+        baseline_id = batch_id
+        chains_by_base[baseline_id] = {
+            "baseline_batch_id": baseline_id,
+            "created_at": now_str,
+            "full_archives": sorted(set(pending_archives)),
+            "diffs": [],
+        }
+    elif mode == "diff":
+        baseline_id = str(pending.get("baseline_batch_id") or state.get("baseline_batch_id") or batch_id)
+        chain = chains_by_base.get(baseline_id)
+        if chain is None:
+            local_full = _discover_hedgedoc_uploads_local_files(backup_dir)["full"].get(baseline_id, [])
+            chain = {
+                "baseline_batch_id": baseline_id,
+                "created_at": state.get("updated_at") or now_str,
+                "full_archives": list(local_full),
+                "diffs": [],
+            }
+            chains_by_base[baseline_id] = chain
+        diffs = [d for d in (chain.get("diffs") or []) if d.get("batch_id") != batch_id]
+        diffs.append(
+            {
+                "batch_id": batch_id,
+                "parent_batch_id": pending.get("parent_batch_id") or state.get("last_batch_id") or baseline_id,
+                "archive_names": sorted(set(pending_archives)),
+                "changed_count": int(pending.get("changed_count") or 0),
+                "deleted_count": len(deleted_files),
+                "deleted_files": deleted_files,
+                "committed_at": now_str,
+            }
+        )
+        diffs.sort(key=lambda x: str(x.get("batch_id") or ""))
+        chain["diffs"] = diffs
+    else:
+        baseline_id = str(state.get("baseline_batch_id") or batch_id)
+
+    ordered_chains = [chains_by_base[k] for k in sorted(chains_by_base.keys())][-12:]
+    pending_files = pending.get("files")
+    if not isinstance(pending_files, dict):
+        raise RuntimeError(f"hedgedoc uploads pending 缺少合法的 files 清单，拒绝提交 ({state_file})")
     new_state = {
-        "baseline_batch_id": batch_id if mode == "full" or not state.get("baseline_batch_id") else state.get("baseline_batch_id"),
+        "schema_version": 2,
+        "baseline_batch_id": baseline_id or None,
         "last_mode": mode,
         "last_batch_id": batch_id,
         "last_changed_count": int(pending.get("changed_count") or 0),
-        "last_deleted_count": len(pending.get("deleted_files") or []),
-        "files": pending.get("files") if isinstance(pending.get("files"), dict) else {},
+        "last_deleted_count": len(deleted_files),
+        "files": pending_files,
+        "chains": ordered_chains,
         "updated_at": now_str,
     }
+    _validate_hedgedoc_uploads_state(new_state, state_file)
     _write_json_atomic(state_file, new_state)
     return True
+
+
+def _prune_hedgedoc_uploads_archives(
+    backup_dir: str,
+    state_file: str,
+    *,
+    protected_files: Optional[set] = None,
+    keep_chains: Optional[int] = None,
+    min_free_gb: Optional[float] = None,
+) -> Dict[str, Any]:
+    """按完整恢复链（1 个全量基线 + 其后续全部增量）清理本地旧 hedgedoc_uploads 归档。
+
+    安全铁律：
+    - 严禁孤立删除基线全量包或链中任意中间增量；
+    - 未提交的 pending 全量包不顶替既有已提交恢复链；
+    - 本地默认保留最近 2 套完整恢复链；当可用磁盘空间低于阈值且已有 >=2 套完整链时，自动降级为保留 1 套完整链。
+    """
+    import shutil
+
+    if not backup_dir or not os.path.isdir(backup_dir):
+        return {"kept": [], "deleted": [], "effective_keep_chains": 1}
+
+    local_files = sorted(
+        fn for fn in os.listdir(backup_dir)
+        if fn.startswith("hedgedoc_uploads_") and os.path.isfile(os.path.join(backup_dir, fn))
+    )
+    if not local_files:
+        return {"kept": [], "deleted": [], "effective_keep_chains": 1}
+
+    local_set = set(local_files)
+    target_keep = max(1, int(keep_chains) if keep_chains is not None else _get_hedgedoc_local_keep_chains())
+    free_threshold_gb = float(min_free_gb) if min_free_gb is not None else _get_hedgedoc_min_free_gb()
+    try:
+        state = _load_hedgedoc_uploads_state(state_file)
+    except Exception as e:
+        print(f"  [hedgedoc_uploads] 状态文件不可读，中止本地清理以防误删活跃链: {e}")
+        return {"kept": local_files, "deleted": [], "effective_keep_chains": target_keep, "error": str(e)}
+    chains = _normalize_hedgedoc_uploads_chains(state, backup_dir=backup_dir)
+
+    def _chain_all_files(chain: Dict[str, Any]) -> List[str]:
+        names = list(chain.get("full_archives") or [])
+        for d in (chain.get("diffs") or []):
+            names.extend(d.get("archive_names") or [])
+        return [str(n) for n in names if n]
+
+    def _is_chain_locally_complete(chain: Dict[str, Any]) -> bool:
+        full_names = [str(n) for n in (chain.get("full_archives") or []) if n]
+        if not full_names or not all(n in local_set for n in full_names):
+            return False
+        for d in (chain.get("diffs") or []):
+            d_names = [str(n) for n in (d.get("archive_names") or []) if n]
+            if d_names and not all(n in local_set for n in d_names):
+                return False
+        return True
+
+    complete_chains = [c for c in chains if _is_chain_locally_complete(c)]
+    effective_keep = target_keep
+    if free_threshold_gb > 0 and len(complete_chains) > 1:
+        try:
+            free_gb = shutil.disk_usage(backup_dir).free / (1024 ** 3)
+            if free_gb < free_threshold_gb:
+                effective_keep = 1
+        except Exception:
+            pass
+
+    keep_names: set = set(protected_files or set())
+    kept_chain_ids: set = set()
+
+    # 1. 保留最新 effective_keep 套本地完整的已提交恢复链
+    for c in complete_chains[-effective_keep:]:
+        kept_chain_ids.add(c["baseline_batch_id"])
+        keep_names.update(_chain_all_files(c))
+
+    # 2. 当前活跃基线链（baseline_batch_id）无论如何必须完整保留
+    active_base = str(state.get("baseline_batch_id") or "").strip()
+    if active_base:
+        for c in chains:
+            if c["baseline_batch_id"] == active_base:
+                kept_chain_ids.add(active_base)
+                keep_names.update(_chain_all_files(c))
+                break
+
+    # 3. 保留当前 pending 批次及其所依赖的基线恢复链（未提交全量不替换已提交链）
+    pending = state.get("pending")
+    if isinstance(pending, dict):
+        pending_archives = [str(n) for n in (pending.get("archive_names") or []) if n]
+        keep_names.update(pending_archives)
+        p_base = str(pending.get("baseline_batch_id") or "").strip()
+        if p_base and str(pending.get("mode") or "") == "diff":
+            for c in chains:
+                if c["baseline_batch_id"] == p_base:
+                    kept_chain_ids.add(p_base)
+                    keep_names.update(_chain_all_files(c))
+                    break
+
+    # 4. 兜底保护：若 state 为空或尚未登记任何有效链，但本地存在文件，则按本地目录时间戳保留最新链
+    if not kept_chain_ids and not (isinstance(pending, dict) and pending.get("archive_names")):
+        groups = _discover_hedgedoc_uploads_local_files(backup_dir)
+        full_ids = sorted(groups["full"].keys())
+        if full_ids:
+            keep_full_ids = full_ids[-effective_keep:]
+            oldest_kept = keep_full_ids[0]
+            for fid in keep_full_ids:
+                keep_names.update(groups["full"][fid])
+            for did, dfiles in groups["diff"].items():
+                if did >= oldest_kept:
+                    keep_names.update(dfiles)
+        else:
+            # 没有任何全量基线时不盲删，全部保留待人工核查
+            keep_names.update(local_set)
+
+    # 5. 二次安全兜底：如果任意被保护 diff（如 manifest 引用）落在某条链上，必须保住该链完整文件
+    for c in chains:
+        c_files = set(_chain_all_files(c))
+        if c_files & keep_names:
+            keep_names.update(c_files)
+
+    deleted: List[str] = []
+    for fname in local_files:
+        if fname in keep_names:
+            continue
+        fpath = os.path.join(backup_dir, fname)
+        try:
+            os.remove(fpath)
+            deleted.append(fname)
+        except Exception as e:
+            print(f"  [hedgedoc_uploads] failed to prune {fname}: {e}")
+
+    return {
+        "kept": sorted(local_set - set(deleted)),
+        "deleted": deleted,
+        "effective_keep_chains": effective_keep,
+    }
 
 
 def _compute_uploads_diff(
@@ -900,16 +1381,53 @@ def _split_file_if_large(file_path: str, chunk_size_bytes: Optional[int] = None)
         raise
 
 
-def _backup_hedgedoc(include_uploads: bool = True) -> list:
-    """备份 HedgeDoc：数据库 pg_dump + 可选 uploads 差异/基线卷打包 + docker-compose.yml，返回临时文件路径列表"""
+def _has_active_pending_full_upload(
+    state: Dict[str, Any],
+    backup_dir: str,
+    now_dt: datetime,
+) -> bool:
+    """检查是否存在未上传完且本地分卷仍齐全的近期 full pending，避免次日重复打包 2.4GB。"""
+    pending = state.get("pending")
+    if not isinstance(pending, dict) or str(pending.get("mode") or "") != "full":
+        return False
+    archive_names = [str(n) for n in (pending.get("archive_names") or []) if n]
+    if not archive_names:
+        return False
+    created_raw = str(pending.get("created_at") or "").strip()
+    if created_raw:
+        try:
+            created_dt = datetime.strptime(created_raw, "%Y-%m-%d %H:%M:%S")
+            if (now_dt - created_dt).total_seconds() > _HEDGEDOC_PENDING_FULL_MAX_AGE_DAYS * 86400:
+                return False
+        except ValueError:
+            pass
+    for fname in archive_names:
+        fpath = os.path.join(backup_dir, fname)
+        if not (os.path.isfile(fpath) and os.path.getsize(fpath) > 0):
+            return False
+    return True
+
+
+def _backup_hedgedoc(
+    include_uploads: bool = True,
+    *,
+    force_full: bool = False,
+    now: Optional[datetime] = None,
+    base_dir: Optional[str] = None,
+    backup_dir: Optional[str] = None,
+) -> list:
+    """备份 HedgeDoc：每日数据库 pg_dump + uploads（每月 1 日全量基线 / 其余日期每日增量）+ docker-compose.yml。"""
     import json
     import tempfile
     import shutil
 
     tmp_dir = tempfile.mkdtemp(prefix="hedgedoc_backup_")
     results = []
+    now_dt = now or datetime.now()
+    eff_base_dir = base_dir or _BASE_DIR
+    eff_backup_dir = backup_dir or os.path.join(eff_base_dir, "backup")
 
-    # 1. 数据库 pg_dump（非空才计入成功）
+    # 1. 数据库 pg_dump（每日全量，非空才计入成功）
     try:
         db_dump = os.path.join(tmp_dir, "hedgedoc_db.sql")
         with open(db_dump, "w") as f:
@@ -933,119 +1451,185 @@ def _backup_hedgedoc(include_uploads: bool = True) -> list:
     except Exception as e:
         print(f"  [hedgedoc] DB dump failed: {e}")
 
-    # 2. uploads 卷差异/全量打包（按需执行，非空才计入成功）
+    # 2. uploads 卷：每月 1 日全量基线 + 其余日期每日增量（无变更不打包不上传；仅删除也产出删除清单增量）
     if include_uploads:
         try:
-            state_file = _get_hedgedoc_uploads_state_path()
+            state_file = _get_hedgedoc_uploads_state_path(eff_base_dir)
             state = _load_hedgedoc_uploads_state(state_file)
-            synced_files = state.get("files") if isinstance(state.get("files"), dict) else {}
-            current_inventory = _scan_hedgedoc_uploads_inventory()
+            meta_path = os.path.join(tmp_dir, _HEDGEDOC_UPLOADS_META_FILE)
 
-            if current_inventory is not None and synced_files:
-                changed_files, deleted_files = _compute_uploads_diff(current_inventory, synced_files)
-                meta_path = os.path.join(tmp_dir, _HEDGEDOC_UPLOADS_META_FILE)
-                if not changed_files:
-                    marker_path = os.path.join(tmp_dir, _HEDGEDOC_UPLOADS_UNCHANGED_MARKER)
-                    with open(marker_path, "w", encoding="utf-8") as mf:
-                        mf.write("unchanged\n")
-                    with open(meta_path, "w", encoding="utf-8") as jf:
-                        json.dump(
-                            {
-                                "mode": "unchanged",
-                                "baseline_batch_id": state.get("baseline_batch_id"),
-                                "changed_count": 0,
-                                "deleted_files": deleted_files,
-                                "total_files": len(current_inventory),
-                                "inventory": current_inventory,
-                            },
-                            jf,
-                            ensure_ascii=False,
-                        )
-                    results.extend([marker_path, meta_path])
-                    print(f"  [hedgedoc] uploads diff: 0 changed, {len(deleted_files)} deleted (skipped archive)")
-                else:
-                    diff_list_path = os.path.join(tmp_dir, "diff_files.txt")
-                    with open(diff_list_path, "w", encoding="utf-8") as lf:
-                        for rel in changed_files:
-                            lf.write(rel + "\n")
-                    uploads_diff_tar = os.path.join(tmp_dir, "hedgedoc_uploads_diff.tar.gz")
+            if not force_full and _has_active_pending_full_upload(state, eff_backup_dir, now_dt):
+                pending = state["pending"]
+                marker_path = os.path.join(tmp_dir, _HEDGEDOC_UPLOADS_PENDING_RETRY_MARKER)
+                with open(marker_path, "w", encoding="utf-8") as mf:
+                    mf.write("pending_retry\n")
+                with open(meta_path, "w", encoding="utf-8") as jf:
+                    json.dump(
+                        {
+                            "mode": "pending_retry",
+                            "pending_batch_id": pending.get("batch_id"),
+                            "archive_names": pending.get("archive_names") or [],
+                        },
+                        jf,
+                        ensure_ascii=False,
+                    )
+                results.extend([marker_path, meta_path])
+                print(
+                    f"  [hedgedoc] uploads pending full batch {pending.get('batch_id')} "
+                    f"retained for failed-part retry ({len(pending.get('archive_names') or [])} parts)"
+                )
+            else:
+                synced_files = state.get("files") if isinstance(state.get("files"), dict) else {}
+                baseline_batch_id = str(state.get("baseline_batch_id") or "").strip()
+                today_prefix = now_dt.strftime("%Y%m%d")
+                already_full_today = bool(baseline_batch_id and baseline_batch_id.startswith(today_prefix))
+                is_first_of_month = now_dt.day == 1
+                want_full = bool(
+                    force_full
+                    or (not synced_files)
+                    or (not baseline_batch_id)
+                    or (is_first_of_month and not already_full_today)
+                )
+
+                current_inventory = _scan_hedgedoc_uploads_inventory()
+                if current_inventory is None:
+                    print("  [hedgedoc] uploads backup aborted: inventory scan failed")
+                elif want_full:
+                    uploads_tar = os.path.join(tmp_dir, "hedgedoc_uploads.tar.gz")
                     subprocess.run(
                         [
                             "docker", "run", "--rm",
                             "-v", f"{_HEDGEDOC_UPLOADS_VOLUME}:/data:ro",
                             "-v", f"{tmp_dir}:/backup",
                             "postgres:13-alpine",
-                            "tar", "-czf", "/backup/hedgedoc_uploads_diff.tar.gz",
-                            "-C", "/data", "-T", "/backup/diff_files.txt",
+                            "tar", "-czf", "/backup/hedgedoc_uploads.tar.gz", "-C", "/data", ".",
                         ],
                         capture_output=True,
                         timeout=600,
                         check=True,
                     )
-                    if os.path.isfile(uploads_diff_tar) and os.path.getsize(uploads_diff_tar) > 0:
-                        with open(meta_path, "w", encoding="utf-8") as jf:
-                            json.dump(
-                                {
-                                    "mode": "diff",
-                                    "baseline_batch_id": state.get("baseline_batch_id"),
-                                    "changed_count": len(changed_files),
-                                    "changed_files": changed_files,
-                                    "deleted_files": deleted_files,
-                                    "total_files": len(current_inventory),
-                                    "inventory": current_inventory,
-                                },
-                                jf,
-                                ensure_ascii=False,
-                            )
-                        results.extend([uploads_diff_tar, meta_path])
-                        print(
-                            f"  [hedgedoc] uploads diff: {len(changed_files)} changed, "
-                            f"{os.path.getsize(uploads_diff_tar) // 1024} KB"
-                        )
-                    else:
-                        try:
-                            os.remove(uploads_diff_tar)
-                        except Exception:
-                            pass
-                        print("  [hedgedoc] uploads diff backup failed: empty archive")
-            else:
-                # 首次建立基线（或扫描降级）：执行全量打包
-                uploads_tar = os.path.join(tmp_dir, "hedgedoc_uploads.tar.gz")
-                subprocess.run(
-                    ["docker", "run", "--rm",
-                     "-v", f"{_HEDGEDOC_UPLOADS_VOLUME}:/data:ro",
-                     "-v", f"{tmp_dir}:/backup",
-                     "postgres:13-alpine",
-                     "tar", "czf", "/backup/hedgedoc_uploads.tar.gz", "/data"],
-                    capture_output=True,
-                    timeout=600,
-                    check=True
-                )
-                if os.path.isfile(uploads_tar) and os.path.getsize(uploads_tar) > 0:
-                    results.append(uploads_tar)
-                    if current_inventory is not None:
-                        meta_path = os.path.join(tmp_dir, _HEDGEDOC_UPLOADS_META_FILE)
+                    if os.path.isfile(uploads_tar) and os.path.getsize(uploads_tar) > 0:
                         with open(meta_path, "w", encoding="utf-8") as jf:
                             json.dump(
                                 {
                                     "mode": "full",
+                                    "tar_layout": "relative",
                                     "baseline_batch_id": None,
+                                    "parent_batch_id": None,
                                     "changed_count": len(current_inventory),
                                     "deleted_files": [],
+                                    "deleted_count": 0,
                                     "total_files": len(current_inventory),
                                     "inventory": current_inventory,
                                 },
                                 jf,
                                 ensure_ascii=False,
                             )
-                        results.append(meta_path)
-                    print(f"  [hedgedoc] uploads full baseline: {os.path.getsize(uploads_tar) // (1024*1024)} MB")
+                        results.extend([uploads_tar, meta_path])
+                        print(f"  [hedgedoc] uploads full baseline: {os.path.getsize(uploads_tar) // (1024 * 1024)} MB")
+                    else:
+                        try:
+                            os.remove(uploads_tar)
+                        except Exception:
+                            pass
+                        print("  [hedgedoc] uploads full backup failed: empty archive")
                 else:
-                    try:
-                        os.remove(uploads_tar)
-                    except Exception:
-                        pass
-                    print("  [hedgedoc] uploads backup failed: empty archive")
+                    changed_files, deleted_files = _compute_uploads_diff(current_inventory, synced_files)
+                    parent_batch_id = state.get("last_batch_id") or baseline_batch_id
+                    if not changed_files and not deleted_files:
+                        marker_path = os.path.join(tmp_dir, _HEDGEDOC_UPLOADS_UNCHANGED_MARKER)
+                        with open(marker_path, "w", encoding="utf-8") as mf:
+                            mf.write("unchanged\n")
+                        with open(meta_path, "w", encoding="utf-8") as jf:
+                            json.dump(
+                                {
+                                    "mode": "unchanged",
+                                    "baseline_batch_id": baseline_batch_id,
+                                    "parent_batch_id": parent_batch_id,
+                                    "changed_count": 0,
+                                    "deleted_files": [],
+                                    "deleted_count": 0,
+                                    "total_files": len(current_inventory),
+                                    "inventory": current_inventory,
+                                },
+                                jf,
+                                ensure_ascii=False,
+                            )
+                        results.extend([marker_path, meta_path])
+                        print("  [hedgedoc] uploads diff: 0 changed, 0 deleted (skipped archive)")
+                    elif not changed_files and deleted_files:
+                        marker_path = os.path.join(tmp_dir, _HEDGEDOC_UPLOADS_DELETE_ONLY_MARKER)
+                        with open(marker_path, "w", encoding="utf-8") as mf:
+                            mf.write("delete_only\n")
+                        with open(meta_path, "w", encoding="utf-8") as jf:
+                            json.dump(
+                                {
+                                    "mode": "diff",
+                                    "has_tar": False,
+                                    "tar_layout": "relative",
+                                    "baseline_batch_id": baseline_batch_id,
+                                    "parent_batch_id": parent_batch_id,
+                                    "changed_count": 0,
+                                    "changed_files": [],
+                                    "deleted_files": deleted_files,
+                                    "deleted_count": len(deleted_files),
+                                    "total_files": len(current_inventory),
+                                    "inventory": current_inventory,
+                                },
+                                jf,
+                                ensure_ascii=False,
+                            )
+                        results.extend([marker_path, meta_path])
+                        print(f"  [hedgedoc] uploads diff: 0 changed, {len(deleted_files)} deleted (manifest-only diff)")
+                    else:
+                        diff_list_path = os.path.join(tmp_dir, "diff_files.txt")
+                        with open(diff_list_path, "w", encoding="utf-8") as lf:
+                            for rel in changed_files:
+                                lf.write(f"./{rel}\n")
+                        uploads_diff_tar = os.path.join(tmp_dir, "hedgedoc_uploads_diff.tar.gz")
+                        subprocess.run(
+                            [
+                                "docker", "run", "--rm",
+                                "-v", f"{_HEDGEDOC_UPLOADS_VOLUME}:/data:ro",
+                                "-v", f"{tmp_dir}:/backup",
+                                "postgres:13-alpine",
+                                "tar", "-czf", "/backup/hedgedoc_uploads_diff.tar.gz",
+                                "-C", "/data", "-T", "/backup/diff_files.txt",
+                            ],
+                            capture_output=True,
+                            timeout=600,
+                            check=True,
+                        )
+                        if os.path.isfile(uploads_diff_tar) and os.path.getsize(uploads_diff_tar) > 0:
+                            with open(meta_path, "w", encoding="utf-8") as jf:
+                                json.dump(
+                                    {
+                                        "mode": "diff",
+                                        "has_tar": True,
+                                        "tar_layout": "relative",
+                                        "baseline_batch_id": baseline_batch_id,
+                                        "parent_batch_id": parent_batch_id,
+                                        "changed_count": len(changed_files),
+                                        "changed_files": changed_files,
+                                        "deleted_files": deleted_files,
+                                        "deleted_count": len(deleted_files),
+                                        "total_files": len(current_inventory),
+                                        "inventory": current_inventory,
+                                    },
+                                    jf,
+                                    ensure_ascii=False,
+                                )
+                            results.extend([uploads_diff_tar, meta_path])
+                            print(
+                                f"  [hedgedoc] uploads diff: {len(changed_files)} changed, "
+                                f"{len(deleted_files)} deleted, {os.path.getsize(uploads_diff_tar) // 1024} KB"
+                            )
+                        else:
+                            try:
+                                os.remove(uploads_diff_tar)
+                            except Exception:
+                                pass
+                            print("  [hedgedoc] uploads diff backup failed: empty archive")
         except Exception as e:
             print(f"  [hedgedoc] uploads backup failed: {e}")
 
@@ -1062,6 +1646,430 @@ def _backup_hedgedoc(include_uploads: bool = True) -> list:
             pass
 
     return results
+
+
+def _normalize_safe_relpath(raw_path: str) -> Optional[str]:
+    """校验并规范化相对路径，拒绝绝对路径、父目录穿越(..)及空路径。"""
+    import posixpath
+    if not raw_path or "\x00" in raw_path:
+        return None
+    s = str(raw_path).replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    if s in ("", "."):
+        return ""
+    if s.startswith("/"):
+        return None
+    parts = [p for p in s.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    norm = posixpath.normpath("/".join(parts))
+    if norm in ("", ".", "..") or norm.startswith("../") or norm.startswith("/"):
+        return None
+    return norm
+
+
+def _reassemble_archive_group(
+    archive_dir: str,
+    group: Dict[str, Any],
+    tmp_dir: str,
+    label: str,
+) -> str:
+    """将单文件 zip 或有序 .part_001..NNN 分卷校验连续性并重组为可解压 zip。"""
+    single = group.get("single")
+    if single:
+        return os.path.join(archive_dir, single)
+
+    parts_map: Dict[int, str] = group.get("parts") or {}
+    if not parts_map:
+        raise ValueError(f"empty archive group for {label}")
+    max_part = max(parts_map.keys())
+    ordered_parts: List[str] = []
+    for idx in range(1, max_part + 1):
+        if idx not in parts_map:
+            raise ValueError(f"incomplete multipart archive for {label}: missing part_{idx:03d}")
+        ordered_parts.append(os.path.join(archive_dir, parts_map[idx]))
+
+    out_zip = os.path.join(tmp_dir, f"reassembled_{label}.zip")
+    buf_size = 4 * 1024 * 1024
+    with open(out_zip, "wb") as dst:
+        for p in ordered_parts:
+            with open(p, "rb") as src:
+                while True:
+                    chunk = src.read(buf_size)
+                    if not chunk:
+                        break
+                    dst.write(chunk)
+    return out_zip
+
+
+def _safe_extract_zip(zip_path: str, dest_dir: str) -> None:
+    """安全解压外层备份 zip：校验路径规范且拒绝绝对路径、父目录穿越与符号链接。"""
+    import shutil
+    import zipfile
+
+    dest_real = os.path.realpath(dest_dir)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            mode = (info.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise ValueError(f"forbidden symlink entry in zip: {info.filename}")
+            rel = _normalize_safe_relpath(info.filename)
+            if rel is None:
+                raise ValueError(f"unsafe zip member path: {info.filename}")
+            if not rel:
+                continue
+            out_path = os.path.join(dest_dir, *rel.split("/"))
+            parent_real = os.path.realpath(os.path.dirname(out_path))
+            if parent_real != dest_real and not parent_real.startswith(dest_real + os.sep):
+                raise ValueError(f"zip extraction escapes dest_dir: {info.filename}")
+            if info.is_dir():
+                os.makedirs(out_path, exist_ok=True)
+            else:
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                with zf.open(info, "r") as src_f, open(out_path, "wb") as dst_f:
+                    shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+
+
+def _safe_extract_uploads_tar(
+    tar_path: str,
+    dest_dir: str,
+    *,
+    allow_legacy_data_prefix: bool = False,
+) -> int:
+    """安全解压 uploads tar.gz：拒绝符号链接/硬链接/设备文件与路径穿越，兼容旧版 /data 前缀。"""
+    import shutil
+    import tarfile
+
+    dest_real = os.path.realpath(dest_dir)
+    extracted_files = 0
+    with tarfile.open(tar_path, "r:*") as tf:
+        members = tf.getmembers()
+        strip_data_prefix = False
+        if allow_legacy_data_prefix and members:
+            non_empty = []
+            for m in members:
+                rel = _normalize_safe_relpath(m.name)
+                if rel is None:
+                    raise ValueError(f"unsafe tar member path: {m.name}")
+                if rel:
+                    non_empty.append(rel)
+            if non_empty and all(p == "data" or p.startswith("data/") for p in non_empty):
+                strip_data_prefix = True
+
+        for member in members:
+            if member.issym() or member.islnk() or member.isdev() or member.isfifo():
+                raise ValueError(f"forbidden tar member type: {member.name}")
+            rel = _normalize_safe_relpath(member.name)
+            if rel is None:
+                raise ValueError(f"unsafe tar member path: {member.name}")
+            if strip_data_prefix:
+                if rel == "data":
+                    continue
+                if rel.startswith("data/"):
+                    rel = rel[len("data/"):]
+            if not rel:
+                continue
+
+            out_path = os.path.join(dest_dir, *rel.split("/"))
+            out_real = os.path.realpath(os.path.dirname(out_path))
+            if out_real != dest_real and not out_real.startswith(dest_real + os.sep):
+                raise ValueError(f"tar extraction escapes target_dir: {member.name}")
+
+            if member.isdir():
+                os.makedirs(out_path, exist_ok=True)
+            elif member.isfile():
+                os.makedirs(os.path.dirname(out_path), exist_ok=True)
+                src_f = tf.extractfile(member)
+                if src_f is None:
+                    continue
+                with src_f, open(out_path, "wb") as dst_f:
+                    shutil.copyfileobj(src_f, dst_f, length=1024 * 1024)
+                try:
+                    os.utime(out_path, (member.mtime, member.mtime))
+                except Exception:
+                    pass
+                extracted_files += 1
+    return extracted_files
+
+
+def _apply_hedgedoc_deleted_files(dest_dir: str, deleted_files: List[str]) -> int:
+    """按增量 diff_manifest.json 中的 deleted_files 同步删除目标目录中的对应旧文件（防路径穿越）。"""
+    dest_real = os.path.realpath(dest_dir)
+    removed = 0
+    for raw_rel in (deleted_files or []):
+        rel = _normalize_safe_relpath(str(raw_rel))
+        if not rel:
+            raise ValueError(f"unsafe deleted_files entry: {raw_rel!r}")
+        candidate = os.path.join(dest_dir, *rel.split("/"))
+        parent_real = os.path.realpath(os.path.dirname(candidate))
+        if parent_real != dest_real and not parent_real.startswith(dest_real + os.sep):
+            raise ValueError(f"deleted_files path escapes target_dir: {raw_rel!r}")
+        if os.path.islink(candidate):
+            raise ValueError(f"refusing to follow symlink during deletion: {raw_rel!r}")
+        if os.path.isfile(candidate):
+            os.remove(candidate)
+            removed += 1
+            cur_dir = os.path.dirname(candidate)
+            while os.path.realpath(cur_dir) != dest_real and os.path.realpath(cur_dir).startswith(dest_real + os.sep):
+                try:
+                    if not os.listdir(cur_dir):
+                        os.rmdir(cur_dir)
+                        cur_dir = os.path.dirname(cur_dir)
+                    else:
+                        break
+                except OSError:
+                    break
+    return removed
+
+
+def restore_hedgedoc_uploads_chain(
+    archive_dir: str,
+    target_dir: str,
+    *,
+    baseline_batch_id: Optional[str] = None,
+    up_to_batch_id: Optional[str] = None,
+    overwrite: bool = False,
+) -> Dict[str, Any]:
+    """从全量基线（支持多卷重组）+ 有序增量链（含删除清单回放）恢复 HedgeDoc uploads 目录。
+
+    Fail-Closed：分卷缺失、链条断裂、路径穿越或归档损坏一律中止返回 ok=False。
+    """
+    import json
+    import shutil
+    import tempfile
+
+    if not archive_dir or not os.path.isdir(archive_dir):
+        return {"ok": False, "error": f"archive_dir not found: {archive_dir}"}
+
+    if os.path.exists(target_dir):
+        if not os.path.isdir(target_dir):
+            return {"ok": False, "error": f"target_dir is not a directory: {target_dir}"}
+        if os.listdir(target_dir) and not overwrite:
+            return {"ok": False, "error": f"target_dir is non-empty: {target_dir} (pass overwrite=True or use an empty directory)"}
+
+    full_groups: Dict[str, Dict[str, Any]] = {}
+    diff_groups: Dict[str, Dict[str, Any]] = {}
+    for fname in sorted(os.listdir(archive_dir)):
+        fpath = os.path.join(archive_dir, fname)
+        if not os.path.isfile(fpath):
+            continue
+        parsed = _parse_hedgedoc_uploads_archive_name(fname)
+        if not parsed:
+            continue
+        kind, b_id, part_num = parsed
+        bucket = full_groups if kind == "full" else diff_groups
+        grp = bucket.setdefault(b_id, {"single": None, "parts": {}})
+        if part_num is None:
+            grp["single"] = fname
+        else:
+            grp["parts"][part_num] = fname
+
+    full_ids = sorted(full_groups.keys())
+    if not full_ids:
+        return {"ok": False, "error": f"no full baseline archive found in {archive_dir}"}
+
+    if baseline_batch_id:
+        if baseline_batch_id not in full_groups:
+            return {"ok": False, "error": f"requested baseline_batch_id not found: {baseline_batch_id}"}
+        selected_baseline = baseline_batch_id
+    elif up_to_batch_id:
+        candidates = [b for b in full_ids if b <= up_to_batch_id]
+        if not candidates:
+            return {"ok": False, "error": f"no full baseline <= {up_to_batch_id} found in {archive_dir}"}
+        selected_baseline = candidates[-1]
+    else:
+        selected_baseline = full_ids[-1]
+
+    next_full_ids = [b for b in full_ids if b > selected_baseline]
+    next_full_boundary = next_full_ids[0] if next_full_ids else None
+
+    tmp_root = tempfile.mkdtemp(prefix="hedgedoc_restore_")
+    stage_dir = os.path.join(tmp_root, "restored")
+    os.makedirs(stage_dir, exist_ok=True)
+    preserve_tmp_on_rollback_failure = False
+    try:
+        # 1. 重组并解压全量基线
+        full_zip = _reassemble_archive_group(archive_dir, full_groups[selected_baseline], tmp_root, f"full_{selected_baseline}")
+        full_extract = os.path.join(tmp_root, f"unzip_full_{selected_baseline}")
+        os.makedirs(full_extract, exist_ok=True)
+        _safe_extract_zip(full_zip, full_extract)
+
+        full_tar = os.path.join(full_extract, "hedgedoc_uploads.tar.gz")
+        if not os.path.isfile(full_tar):
+            return {"ok": False, "error": f"hedgedoc_uploads.tar.gz missing inside full baseline {selected_baseline}"}
+
+        full_manifest: Dict[str, Any] = {}
+        full_manifest_path = os.path.join(full_extract, "diff_manifest.json")
+        if os.path.isfile(full_manifest_path):
+            with open(full_manifest_path, "r", encoding="utf-8") as mf:
+                loaded = json.load(mf)
+            if isinstance(loaded, dict):
+                full_manifest = loaded
+
+        allow_legacy_prefix = full_manifest.get("tar_layout") != "relative"
+        _safe_extract_uploads_tar(full_tar, stage_dir, allow_legacy_data_prefix=allow_legacy_prefix)
+        expected_total_files = full_manifest.get("total_files")
+
+        # 2. 发现并校验属于该基线的全部增量包
+        chain_diffs: List[Tuple[str, str, Dict[str, Any]]] = []
+        for diff_id in sorted(diff_groups.keys()):
+            if diff_id < selected_baseline:
+                continue
+            if up_to_batch_id and diff_id > up_to_batch_id:
+                continue
+            diff_zip = _reassemble_archive_group(archive_dir, diff_groups[diff_id], tmp_root, f"diff_{diff_id}")
+            diff_extract = os.path.join(tmp_root, f"unzip_diff_{diff_id}")
+            os.makedirs(diff_extract, exist_ok=True)
+            _safe_extract_zip(diff_zip, diff_extract)
+            d_manifest_path = os.path.join(diff_extract, "diff_manifest.json")
+            if not os.path.isfile(d_manifest_path):
+                return {"ok": False, "error": f"diff_manifest.json missing in diff archive {diff_id}"}
+            with open(d_manifest_path, "r", encoding="utf-8") as mf:
+                d_manifest = json.load(mf)
+            if not isinstance(d_manifest, dict):
+                return {"ok": False, "error": f"invalid diff_manifest.json in diff archive {diff_id}"}
+
+            declared_base = str(d_manifest.get("baseline_batch_id") or "").strip()
+            if not declared_base:
+                return {"ok": False, "error": f"diff archive {diff_id} missing required baseline_batch_id"}
+            if declared_base != selected_baseline:
+                continue
+
+            chain_diffs.append((diff_id, diff_extract, d_manifest))
+
+        # 3. 强校验增量链连续性（每个增量包必须显式声明 parent_batch_id 且与前序节点严丝合缝）
+        expected_parent = selected_baseline
+        for diff_id, _, d_manifest in chain_diffs:
+            declared_parent = str(d_manifest.get("parent_batch_id") or "").strip()
+            if not declared_parent:
+                return {
+                    "ok": False,
+                    "error": f"diff archive {diff_id} missing required parent_batch_id",
+                }
+            if declared_parent != expected_parent:
+                return {
+                    "ok": False,
+                    "error": (
+                        f"broken recovery chain at diff {diff_id}: "
+                        f"expected parent_batch_id={expected_parent}, got {declared_parent}"
+                    ),
+                }
+            expected_parent = diff_id
+
+        # 4. 顺序应用每个增量包（先解压新增/修改文件，再同步删除 deleted_files；缺失必要增量 tar 一律 Fail-Closed）
+        applied_diffs: List[str] = []
+        deleted_applied_total = 0
+        for diff_id, diff_extract, d_manifest in chain_diffs:
+            diff_tar = os.path.join(diff_extract, "hedgedoc_uploads_diff.tar.gz")
+            has_tar_flag = d_manifest.get("has_tar")
+            changed_count = int(d_manifest.get("changed_count") or 0)
+            if changed_count > 0 and has_tar_flag is False:
+                return {
+                    "ok": False,
+                    "error": f"inconsistent diff_manifest in diff archive {diff_id}: changed_count={changed_count} but has_tar is false",
+                }
+            if os.path.isfile(diff_tar):
+                _safe_extract_uploads_tar(diff_tar, stage_dir, allow_legacy_data_prefix=False)
+            elif has_tar_flag is False and changed_count == 0:
+                pass
+            else:
+                return {"ok": False, "error": f"hedgedoc_uploads_diff.tar.gz missing in diff archive {diff_id}"}
+
+            deleted_list = d_manifest.get("deleted_files") or []
+            deleted_applied_total += _apply_hedgedoc_deleted_files(stage_dir, deleted_list)
+            applied_diffs.append(diff_id)
+            if d_manifest.get("total_files") is not None:
+                expected_total_files = d_manifest.get("total_files")
+
+        # 5. 先在隔离 stage_dir 完成全部完整性校验（包括文件总数校验），严禁校验前清空或改写 target_dir
+        restored_count = 0
+        for _, _, fnames in os.walk(stage_dir):
+            restored_count += len(fnames)
+
+        if expected_total_files is not None and int(expected_total_files) != restored_count:
+            return {
+                "ok": False,
+                "error": f"restored file count mismatch: expected {expected_total_files}, got {restored_count}",
+                "baseline_batch_id": selected_baseline,
+                "applied_diffs": applied_diffs,
+                "restored_files_count": restored_count,
+                "expected_total_files": int(expected_total_files),
+                "deleted_applied_count": deleted_applied_total,
+                "target_dir": os.path.abspath(target_dir),
+            }
+
+        # 6. 全部校验通过后再落盘到 target_dir（暂存旧文件与移入新文件全部纳入同一回滚保护，失败绝不丢失原文件）
+        os.makedirs(target_dir, exist_ok=True)
+        prev_backup_dir = os.path.join(tmp_root, "prev_target_backup")
+        moved_prev_items: List[str] = []
+        moved_new_items: List[str] = []
+        current_new_item: Optional[str] = None
+
+        try:
+            if overwrite:
+                existing_items = sorted(os.listdir(target_dir))
+                if existing_items:
+                    os.makedirs(prev_backup_dir, exist_ok=True)
+                    for item in existing_items:
+                        shutil.move(os.path.join(target_dir, item), os.path.join(prev_backup_dir, item))
+                        moved_prev_items.append(item)
+
+            for item in sorted(os.listdir(stage_dir)):
+                current_new_item = item
+                shutil.move(os.path.join(stage_dir, item), os.path.join(target_dir, item))
+                moved_new_items.append(item)
+                current_new_item = None
+        except Exception as move_err:
+            # 仅清理本次实际已移入（或正移入半成品）的新条目，绝不误删尚未移出的原 target_dir 文件
+            cleanup_new = list(moved_new_items)
+            if current_new_item and current_new_item not in cleanup_new:
+                cleanup_new.append(current_new_item)
+            for item in cleanup_new:
+                if item in moved_prev_items:
+                    # 同名新条目已覆盖位置，清理后再由 prev_backup_dir 恢复旧条目
+                    pass
+                p = os.path.join(target_dir, item)
+                if os.path.lexists(p):
+                    if os.path.isdir(p) and not os.path.islink(p):
+                        shutil.rmtree(p, ignore_errors=True)
+                    else:
+                        try:
+                            os.remove(p)
+                        except Exception:
+                            pass
+
+            rollback_errors: List[str] = []
+            for item in moved_prev_items:
+                src_prev = os.path.join(prev_backup_dir, item)
+                dst_prev = os.path.join(target_dir, item)
+                if os.path.lexists(src_prev):
+                    try:
+                        shutil.move(src_prev, dst_prev)
+                    except Exception as rb_err:
+                        rollback_errors.append(f"{item}: {rb_err}")
+            if rollback_errors:
+                preserve_tmp_on_rollback_failure = True
+                raise RuntimeError(
+                    f"restore move failed ({move_err}); rollback incomplete ({'; '.join(rollback_errors)}); "
+                    f"original files preserved at {prev_backup_dir}"
+                ) from move_err
+            raise
+
+        return {
+            "ok": True,
+            "baseline_batch_id": selected_baseline,
+            "applied_diffs": applied_diffs,
+            "restored_files_count": restored_count,
+            "expected_total_files": int(expected_total_files) if expected_total_files is not None else None,
+            "deleted_applied_count": deleted_applied_total,
+            "target_dir": os.path.abspath(target_dir),
+        }
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+    finally:
+        if not preserve_tmp_on_rollback_failure:
+            shutil.rmtree(tmp_root, ignore_errors=True)
 
 
 def _collect_latest_manifest_referenced_files(backup_dir: str) -> set:
@@ -1681,6 +2689,618 @@ def _notify_bdpan_auth_expiring(
         return False
 
 
+def _get_bdpan_uploaded_registry_path(base_dir: Optional[str] = None) -> str:
+    """定位百度网盘已上传分卷/归档去重清单路径（测试环境下跟随 _BDPAN_SYNC_LOG / _BASE_DIR 隔离）。"""
+    if base_dir:
+        return os.path.join(base_dir, "data", _BDPAN_UPLOADED_REGISTRY_FILENAME)
+    default_log = os.path.join(PROJECT_ROOT, "data", "bdpan_sync.log")
+    if _BDPAN_SYNC_LOG != default_log:
+        return os.path.join(os.path.dirname(_BDPAN_SYNC_LOG), _BDPAN_UPLOADED_REGISTRY_FILENAME)
+    return os.path.join(_BASE_DIR, "data", _BDPAN_UPLOADED_REGISTRY_FILENAME)
+
+
+def _load_bdpan_uploaded_registry(registry_file: str) -> Dict[str, Any]:
+    """读取并强校验已上传去重清单；文件不存在返回空清单，损坏或内部结构非法时 Fail-Closed 抛异常。"""
+    import json
+    if not registry_file or not os.path.lexists(registry_file):
+        return {"schema_version": 1, "files": {}}
+    try:
+        with open(registry_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception as e:
+        raise RuntimeError(f"bdpan 已上传清单损坏或不可读 ({registry_file}): {e}") from e
+    if not isinstance(data, dict) or not isinstance(data.get("files"), dict):
+        raise RuntimeError(f"bdpan 已上传清单格式非法 ({registry_file}): 缺少有效的 files 对象")
+    for k, entry in data["files"].items():
+        if not isinstance(k, str) or not k or not isinstance(entry, dict):
+            raise RuntimeError(f"bdpan 已上传清单条目非法 ({registry_file}): key={k!r}")
+        sz = entry.get("size_bytes")
+        sha = entry.get("sha256")
+        if isinstance(sz, bool) or not isinstance(sz, int) or sz <= 0:
+            raise RuntimeError(f"bdpan 已上传清单 size_bytes 非法 ({registry_file}): key={k!r}")
+        if not isinstance(sha, str) or not sha.strip():
+            raise RuntimeError(f"bdpan 已上传清单 sha256 非法 ({registry_file}): key={k!r}")
+    return data
+
+
+def _save_bdpan_uploaded_registry(registry_file: str, registry: Dict[str, Any]) -> None:
+    payload = {
+        "schema_version": 1,
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "files": registry.get("files") if isinstance(registry.get("files"), dict) else {},
+    }
+    _write_json_atomic(registry_file, payload)
+
+
+def _lookup_bdpan_uploaded_status(
+    registry: Dict[str, Any],
+    remote_path: str,
+    local_path: str,
+    *,
+    file_size: Optional[int] = None,
+    precomputed_sha256: Optional[str] = None,
+) -> Tuple[str, Optional[str]]:
+    """查询本地文件在持久化去重清单中的三态结果：'matched' | 'mismatch' | 'absent'。
+
+    当清单中已有记录但 size_bytes 或 sha256 不一致时明确返回 'mismatch'，
+    下游绝不允许再走远端同名等长补登或把 already_exists 误判为成功。
+    """
+    files_map = registry.get("files") if isinstance(registry.get("files"), dict) else {}
+    if remote_path not in files_map:
+        return "absent", precomputed_sha256
+    entry = files_map.get(remote_path)
+    if not isinstance(entry, dict):
+        return "mismatch", precomputed_sha256
+    actual_size = int(file_size) if file_size is not None else os.path.getsize(local_path)
+    if actual_size <= 0 or int(entry.get("size_bytes", -1)) != actual_size:
+        return "mismatch", precomputed_sha256
+    expected_sha = str(entry.get("sha256") or "").strip().lower()
+    if not expected_sha:
+        return "mismatch", precomputed_sha256
+    actual_sha = (precomputed_sha256 or _sha256_file(local_path)).lower()
+    if actual_sha == expected_sha:
+        return "matched", actual_sha
+    return "mismatch", actual_sha
+
+
+def _is_file_recorded_uploaded(
+    registry: Dict[str, Any],
+    remote_path: str,
+    local_path: str,
+    *,
+    file_size: Optional[int] = None,
+    precomputed_sha256: Optional[str] = None,
+) -> Tuple[bool, Optional[str]]:
+    """校验本地文件是否已在持久化清单中（remote_path + size_bytes + sha256 三重一致才跳过）。"""
+    status, sha = _lookup_bdpan_uploaded_status(
+        registry,
+        remote_path,
+        local_path,
+        file_size=file_size,
+        precomputed_sha256=precomputed_sha256,
+    )
+    return status == "matched", sha
+
+
+def _record_bdpan_uploaded_file(
+    registry_file: str,
+    registry: Dict[str, Any],
+    *,
+    remote_path: str,
+    local_path: str,
+    file_size: int,
+    sha256: str,
+    source: str = "upload",
+) -> None:
+    """单个归档/分卷成功落盘后立即原子持久化，确保中途失败后下次仅重试失败分卷。"""
+    files_map = registry.setdefault("files", {})
+    try:
+        mtime = int(os.path.getmtime(local_path))
+    except OSError:
+        mtime = 0
+    files_map[remote_path] = {
+        "filename": os.path.basename(local_path),
+        "remote_path": remote_path,
+        "size_bytes": int(file_size),
+        "sha256": sha256.lower(),
+        "mtime": mtime,
+        "uploaded_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "source": source,
+    }
+    try:
+        _save_bdpan_uploaded_registry(registry_file, registry)
+    except Exception as e:
+        print(f"  [bdpan] warning: failed to persist upload registry: {e}")
+
+
+def _prune_bdpan_uploaded_registry(
+    registry_file: str,
+    registry: Dict[str, Any],
+    *,
+    backup_dir: str,
+    max_age_days: int = 180,
+) -> None:
+    """清理已超过保留期且本地不再存在的陈旧去重记录，避免清单无限膨胀。"""
+    files_map = registry.get("files")
+    if not isinstance(files_map, dict) or not files_map:
+        return
+    local_names = set()
+    if backup_dir and os.path.isdir(backup_dir):
+        for _, _, names in os.walk(backup_dir):
+            local_names.update(names)
+    cutoff = datetime.now() - timedelta(days=max_age_days)
+    removed = False
+    for key in list(files_map.keys()):
+        entry = files_map.get(key)
+        if not isinstance(entry, dict):
+            files_map.pop(key, None)
+            removed = True
+            continue
+        fname = str(entry.get("filename") or os.path.basename(key))
+        if fname in local_names:
+            continue
+        up_raw = str(entry.get("uploaded_at") or "").strip()
+        try:
+            up_dt = datetime.strptime(up_raw, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            up_dt = None
+        if up_dt is not None and up_dt < cutoff:
+            files_map.pop(key, None)
+            removed = True
+    if removed:
+        try:
+            _save_bdpan_uploaded_registry(registry_file, registry)
+        except Exception:
+            pass
+
+
+def _is_bdpan_error_dict(obj: Dict[str, Any]) -> bool:
+    """判断 JSON 对象是否包含百度网盘/CLI 错误码或错误信息字段。"""
+    return (
+        ("error_code" in obj and obj.get("error_code") not in (None, 0, "0"))
+        or ("errno" in obj and obj.get("errno") not in (None, 0, "0"))
+        or ("code" in obj and obj.get("code") not in (None, 0, "0"))
+        or bool(obj.get("error"))
+        or bool(obj.get("errmsg"))
+        or bool(obj.get("error_msg"))
+    )
+
+
+def _validate_bdpan_ls_item(item: Any, remote_subdir: str) -> Tuple[Optional[str], bool, Optional[str]]:
+    """逐条强校验 bdpan ls --json 列表项：校验非错误对象、isdir 类型、非空文件名及非负整 size。
+
+    返回 (filename_or_None, is_dir, error_msg_or_None)；任一字段无法识别即阻断整页查询。
+    """
+    if not isinstance(item, dict):
+        return None, False, f"bdpan ls {remote_subdir} --json 列表包含非对象条目"
+    if _is_bdpan_error_dict(item):
+        return None, False, f"bdpan ls {remote_subdir} --json 列表包含错误条目"
+
+    isdir_raw = item.get("isdir")
+    if isinstance(isdir_raw, bool):
+        is_dir = isdir_raw
+    elif isinstance(isdir_raw, int) and isdir_raw in (0, 1):
+        is_dir = bool(isdir_raw)
+    else:
+        return None, False, f"bdpan ls {remote_subdir} --json 条目缺少合法 isdir 字段"
+
+    sf_raw = item.get("server_filename")
+    path_raw = item.get("path")
+    if sf_raw is not None and not isinstance(sf_raw, str):
+        return None, False, f"bdpan ls {remote_subdir} --json 条目 server_filename 类型非法"
+    if path_raw is not None and not isinstance(path_raw, str):
+        return None, False, f"bdpan ls {remote_subdir} --json 条目 path 类型非法"
+
+    fname = (sf_raw or "").strip()
+    if not fname and path_raw:
+        fname = os.path.basename(path_raw.rstrip("/")).strip()
+    if not fname:
+        return None, False, f"bdpan ls {remote_subdir} --json 条目缺少有效文件名"
+
+    size_raw = item.get("size")
+    if not is_dir:
+        if isinstance(size_raw, bool) or not isinstance(size_raw, int) or size_raw < 0:
+            return None, False, f"bdpan ls {remote_subdir} --json 文件条目 {fname} 缺少合法 size 字段"
+    elif size_raw is not None:
+        if isinstance(size_raw, bool) or not isinstance(size_raw, int) or size_raw < 0:
+            return None, False, f"bdpan ls {remote_subdir} --json 目录条目 {fname} size 字段非法"
+
+    return fname, is_dir, None
+
+
+def _list_bdpan_remote_files(
+    bdpan: str,
+    remote_subdir: str,
+    *,
+    max_retries: int = 2,
+) -> Tuple[bool, Optional[Dict[str, Dict[str, Any]]], Optional[str]]:
+    """用 bdpan ls --json 分页查询远端目录完整文件列表，返回 (ok, files_map, error_msg)。
+
+    Fail-Closed：超时、非零退出、非 JSON 输出、错误对象、畸形列表项或分页截断时一律返回 (False, None, err)，
+    调用方严禁在远端目录状态未知时盲传。
+    """
+    import json
+
+    result_map: Dict[str, Dict[str, Any]] = {}
+    start = 0
+    limit = 1000
+    max_pages = 10
+
+    for page_idx in range(max_pages):
+        page_parsed = None
+        page_entries: Optional[List[Tuple[str, bool, Dict[str, Any]]]] = None
+        last_err = ""
+        for attempt in range(max(0, int(max_retries)) + 1):
+            try:
+                res = subprocess.run(
+                    [bdpan, "ls", remote_subdir, "--json", "--start", str(start), "--limit", str(limit)],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            except subprocess.TimeoutExpired:
+                last_err = f"bdpan ls {remote_subdir} 超时 (30s)"
+            except Exception as e:
+                last_err = f"bdpan ls {remote_subdir} 异常: {e}"
+            else:
+                if res.returncode != 0:
+                    err = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()[:200]
+                    last_err = f"bdpan ls {remote_subdir} 失败: {err}"
+                else:
+                    raw = (res.stdout or "").strip()
+                    if not raw:
+                        last_err = f"bdpan ls {remote_subdir} --json 返回空输出"
+                    else:
+                        try:
+                            parsed = json.loads(raw)
+                        except Exception as je:
+                            last_err = f"bdpan ls {remote_subdir} --json 输出非合法 JSON: {je}"
+                        else:
+                            if parsed is None:
+                                if raw == "null":
+                                    page_parsed = []
+                                else:
+                                    last_err = f"bdpan ls {remote_subdir} --json 返回非预期空对象"
+                            elif isinstance(parsed, dict):
+                                if _is_bdpan_error_dict(parsed):
+                                    last_err = f"bdpan ls {remote_subdir} --json 返回错误对象: {raw[:200]}"
+                                elif "files" in parsed and isinstance(parsed["files"], list):
+                                    page_parsed = parsed["files"]
+                                elif "list" in parsed and isinstance(parsed["list"], list):
+                                    page_parsed = parsed["list"]
+                                else:
+                                    last_err = f"bdpan ls {remote_subdir} --json 对象缺少合法的 files/list 数组字段"
+                            elif isinstance(parsed, list):
+                                page_parsed = parsed
+                            else:
+                                last_err = f"bdpan ls {remote_subdir} --json 根节点类型非法"
+
+                            if page_parsed is not None:
+                                validated: List[Tuple[str, bool, Dict[str, Any]]] = []
+                                for it in page_parsed:
+                                    fname, is_dir, item_err = _validate_bdpan_ls_item(it, remote_subdir)
+                                    if item_err is not None or fname is None:
+                                        last_err = item_err or f"bdpan ls {remote_subdir} --json 列表项非法"
+                                        validated = []
+                                        page_parsed = None
+                                        break
+                                    validated.append((fname, is_dir, it))
+                                if page_parsed is not None:
+                                    page_entries = validated
+            if page_parsed is not None and page_entries is not None:
+                break
+            if attempt < max_retries:
+                wait_sec = _compute_retry_backoff(attempt, last_err)
+                time.sleep(wait_sec)
+
+        if page_parsed is None or page_entries is None:
+            return False, None, last_err or f"bdpan ls {remote_subdir} 失败"
+
+        for fname, is_dir, item in page_entries:
+            if not is_dir:
+                result_map[fname] = item
+
+        if len(page_parsed) < limit:
+            return True, result_map, None
+        start += len(page_parsed)
+        if page_idx == max_pages - 1:
+            return False, None, f"bdpan ls {remote_subdir} 超过最大分页上限 ({max_pages * limit})，目录清单不完整"
+
+    return True, result_map, None
+
+
+def _prune_remote_hedgedoc_backups(
+    bdpan: str,
+    *,
+    state_file: str,
+    registry_file: Optional[str] = None,
+    registry: Optional[Dict[str, Any]] = None,
+    retention_days: Optional[int] = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """按 3 个月（默认 90 天）及完整恢复链策略清理网盘 lite-agent/hedgedoc 过期备份。
+
+    安全红线：
+    - DRILL_MODE 或 HEDGEDOC_REMOTE_PRUNE_ENABLED=0 严格跳过；
+    - 仅处理标准命名的 hedgedoc_db_* / hedgedoc_uploads_* / hedgedoc_uploads_diff_*，绝不误删手工 hedgedoc_full_*；
+    - 至少保留最近 3 套完整 uploads 恢复链 + 当前活跃基线/pending 链 + 最近 7 份数据库备份；
+    - 整链内只要任一增量仍在 90 天保留期内，整条链（含其更早的全量基线）全部保留。
+    """
+    from lite_agent.core.constants import is_drill_mode
+
+    if is_drill_mode() or os.environ.get("HEDGEDOC_REMOTE_PRUNE_ENABLED", "1") == "0":
+        return {"skipped": True, "deleted": []}
+
+    remote_subdir = "lite-agent/hedgedoc"
+    ok_ls, remote_files, ls_err = _list_bdpan_remote_files(bdpan, remote_subdir)
+    if not ok_ls or remote_files is None:
+        return {"skipped": True, "deleted": [], "error": ls_err}
+
+    now_dt = now or datetime.now()
+    days = int(retention_days) if retention_days is not None else _get_hedgedoc_remote_retention_days()
+    cutoff = now_dt - timedelta(days=days)
+
+    try:
+        state = _load_hedgedoc_uploads_state(state_file)
+    except Exception as e:
+        print(f"  [bdpan] 状态文件损坏或不可读，中止远端清理以防误删活跃链: {e}")
+        return {"skipped": True, "deleted": [], "error": str(e)}
+    protected_names = set()
+    active_base = str(state.get("baseline_batch_id") or "").strip()
+    pending = state.get("pending")
+    if isinstance(pending, dict):
+        protected_names.update(str(n) for n in (pending.get("archive_names") or []) if n)
+    for c in _normalize_hedgedoc_uploads_chains(state):
+        if c["baseline_batch_id"] == active_base:
+            protected_names.update(str(n) for n in (c.get("full_archives") or []) if n)
+            for d in (c.get("diffs") or []):
+                protected_names.update(str(n) for n in (d.get("archive_names") or []) if n)
+
+    db_entries: List[Tuple[datetime, str]] = []
+    full_groups: Dict[str, List[str]] = {}
+    diff_groups: Dict[str, List[str]] = {}
+
+    for fname in sorted(remote_files.keys()):
+        db_bid = _parse_hedgedoc_db_archive_name(fname)
+        if db_bid:
+            ts = _parse_batch_timestamp(db_bid)
+            if ts is not None:
+                db_entries.append((ts, fname))
+            continue
+        parsed = _parse_hedgedoc_uploads_archive_name(fname)
+        if parsed:
+            kind, bid, _ = parsed
+            if kind == "full":
+                full_groups.setdefault(bid, []).append(fname)
+            else:
+                diff_groups.setdefault(bid, []).append(fname)
+
+    to_delete: List[str] = []
+
+    # 1. DB 备份：保留最近 _HEDGEDOC_REMOTE_MIN_KEEP_DB 份以及 cutoff 之后的全部备份
+    db_entries.sort(key=lambda x: x[0])
+    keep_db_tail = set(fn for _, fn in db_entries[-_HEDGEDOC_REMOTE_MIN_KEEP_DB:])
+    for ts, fname in db_entries:
+        if fname in keep_db_tail or fname in protected_names:
+            continue
+        if ts < cutoff:
+            to_delete.append(fname)
+
+    # 2. Uploads 恢复链：三态判定（complete / ambiguous / broken）
+    #    - complete：可计入最近 3 套保留名额并替代更老基线；
+    #    - ambiguous（未登记多卷末卷恰好等于分卷大小）：不计入替代名额，且在无 >=3 套更新 complete 链前绝不误删；
+    #    - broken（缺中间卷/0字节/本地权威 chains 缺件）：不计入保留名额，超过 90 天且不受保护时可清理。
+    chunk_limit = _get_bdpan_chunk_size_bytes()
+    committed_chains_by_base = {c["baseline_batch_id"]: c for c in _normalize_hedgedoc_uploads_chains(state)}
+    pending_batch_id = str((pending or {}).get("batch_id") or "").strip() if isinstance(pending, dict) else ""
+
+    def _classify_remote_group(
+        fnames: List[str],
+        *,
+        expected_names: Optional[List[str]] = None,
+    ) -> str:
+        if not fnames:
+            return "broken"
+        if expected_names:
+            if not all(n in remote_files for n in expected_names):
+                return "broken"
+        singles: List[str] = []
+        parts_map: Dict[int, str] = {}
+        for fn in fnames:
+            item = remote_files.get(fn)
+            try:
+                sz = int((item or {}).get("size", 0))
+            except (TypeError, ValueError):
+                sz = 0
+            if sz <= 0:
+                return "broken"
+            parsed_fn = _parse_hedgedoc_uploads_archive_name(fn)
+            if not parsed_fn:
+                return "broken"
+            _, _, pnum = parsed_fn
+            if pnum is None:
+                singles.append(fn)
+            else:
+                parts_map[pnum] = fn
+        if singles:
+            return "complete"
+        if not parts_map:
+            return "broken"
+        max_part = max(parts_map.keys())
+        if any(idx not in parts_map for idx in range(1, max_part + 1)):
+            return "broken"
+        if expected_names:
+            return "complete"
+        try:
+            first_size = int((remote_files.get(parts_map[1]) or {}).get("size", 0))
+            last_size = int((remote_files.get(parts_map[max_part]) or {}).get("size", 0))
+        except (TypeError, ValueError):
+            return "broken"
+        if max_part == 1:
+            # 规则 1：未经本地权威 chains 清单确认的孤立首卷（part_001）绝不计为完整链，防止挤掉有效历史基线
+            return "ambiguous"
+        # 多卷历史归档以自身 part_001 尺寸为基准（兼容历史分卷阈值变更）：末卷严格小于首卷可确认为完整，否则标为存疑
+        if last_size < first_size:
+            return "complete"
+        return "ambiguous"
+
+    full_ids = sorted(full_groups.keys())
+    full_status_map: Dict[str, str] = {}
+    for fid in full_ids:
+        if fid == pending_batch_id:
+            full_status_map[fid] = "pending"
+            continue
+        known_chain = committed_chains_by_base.get(fid)
+        expected_full = [str(n) for n in (known_chain.get("full_archives") or []) if n] if known_chain else None
+        full_status_map[fid] = _classify_remote_group(full_groups[fid], expected_names=expected_full)
+
+    # 先按本地权威 chains 映射 diff 归属，再对历史 diff 归属到最近一条非残缺（complete/ambiguous）的 full 基线
+    authoritative_diff_owner: Dict[str, str] = {}
+    for b_id, chain_obj in committed_chains_by_base.items():
+        for d in (chain_obj.get("diffs") or []):
+            d_id = str(d.get("batch_id") or "").strip()
+            if d_id:
+                authoritative_diff_owner[d_id] = b_id
+
+    eligible_full_ids = [fid for fid in full_ids if full_status_map.get(fid) in ("complete", "ambiguous")]
+    chain_members: Dict[str, List[Tuple[datetime, str]]] = {}
+    chain_diff_ids: Dict[str, List[str]] = {}
+    orphan_diffs: List[Tuple[datetime, str]] = []
+
+    for fid in full_ids:
+        f_ts = _parse_batch_timestamp(fid)
+        if f_ts is None:
+            continue
+        chain_members[fid] = [(f_ts, fn) for fn in full_groups[fid]]
+        chain_diff_ids[fid] = []
+
+    for did, dfnames in sorted(diff_groups.items()):
+        d_ts = _parse_batch_timestamp(did)
+        if d_ts is None:
+            continue
+        owner = authoritative_diff_owner.get(did)
+        if owner not in chain_members:
+            owner = None
+            for fid in eligible_full_ids:
+                if fid <= did:
+                    owner = fid
+                else:
+                    break
+        if owner is not None and owner in chain_members:
+            chain_diff_ids[owner].append(did)
+            for fn in dfnames:
+                chain_members[owner].append((d_ts, fn))
+        else:
+            for fn in dfnames:
+                orphan_diffs.append((d_ts, fn))
+
+    def _classify_remote_chain(fid: str) -> str:
+        st = full_status_map.get(fid, "broken")
+        if st in ("broken", "pending"):
+            return st
+        known_chain = committed_chains_by_base.get(fid)
+        expected_diffs_by_id: Dict[str, List[str]] = {}
+        if known_chain:
+            for d in (known_chain.get("diffs") or []):
+                d_id = str(d.get("batch_id") or "").strip()
+                d_names = [str(n) for n in (d.get("archive_names") or []) if n]
+                if d_id and d_names:
+                    expected_diffs_by_id[d_id] = d_names
+                    if not all(n in remote_files for n in d_names):
+                        return "broken"
+        for did in chain_diff_ids.get(fid, []):
+            d_st = _classify_remote_group(diff_groups.get(did, []), expected_names=expected_diffs_by_id.get(did))
+            if d_st == "broken":
+                return "broken"
+            if d_st == "ambiguous" and st == "complete":
+                st = "ambiguous"
+        return st
+
+    ordered_chain_ids = sorted(chain_members.keys())
+    chain_status_map = {fid: _classify_remote_chain(fid) for fid in ordered_chain_ids}
+    complete_chain_ids = [fid for fid in ordered_chain_ids if chain_status_map[fid] == "complete"]
+    keep_tail_chains = set(complete_chain_ids[-_HEDGEDOC_REMOTE_MIN_KEEP_CHAINS:])
+    for fid in ordered_chain_ids:
+        members = chain_members[fid]
+        member_names = [fn for _, fn in members]
+        latest_ts = max(ts for ts, _ in members)
+        c_status = chain_status_map[fid]
+        newer_complete_count = sum(1 for cid in complete_chain_ids if cid > fid)
+        if (
+            fid in keep_tail_chains
+            or fid == active_base
+            or c_status == "pending"
+            or latest_ts >= cutoff
+            or (set(member_names) & protected_names)
+            or (c_status == "ambiguous" and newer_complete_count < _HEDGEDOC_REMOTE_MIN_KEEP_CHAINS)
+        ):
+            continue
+        to_delete.extend(member_names)
+
+    for d_ts, fn in orphan_diffs:
+        if fn not in protected_names and d_ts < cutoff:
+            to_delete.append(fn)
+
+    deleted: List[str] = []
+    registry_dirty = False
+    chunk_size = 20
+
+    def _mark_deleted(fname: str) -> None:
+        nonlocal registry_dirty
+        remote_path = f"{remote_subdir}/{fname}"
+        deleted.append(fname)
+        if isinstance(registry, dict) and isinstance(registry.get("files"), dict):
+            if remote_path in registry["files"]:
+                registry["files"].pop(remote_path, None)
+                registry_dirty = True
+
+    for idx in range(0, len(to_delete), chunk_size):
+        batch = to_delete[idx:idx + chunk_size]
+        remote_paths = [f"{remote_subdir}/{fname}" for fname in batch]
+        batch_ok = False
+        try:
+            rm_res = subprocess.run(
+                [bdpan, "rm", "-f", *remote_paths],
+                capture_output=True,
+                text=True,
+                timeout=90,
+            )
+            if rm_res.returncode == 0:
+                batch_ok = True
+                for fname in batch:
+                    _mark_deleted(fname)
+                print(f"  [bdpan] 批量清理远端过期 HedgeDoc 备份 {len(batch)} 个")
+        except Exception as e:
+            print(f"  [bdpan] 批量清理远端备份异常，回退逐个清理: {e}")
+
+        if not batch_ok:
+            for fname in batch:
+                remote_path = f"{remote_subdir}/{fname}"
+                try:
+                    rm_res = subprocess.run(
+                        [bdpan, "rm", "-f", remote_path],
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    if rm_res.returncode == 0:
+                        _mark_deleted(fname)
+                        print(f"  [bdpan] 清理远端过期 HedgeDoc 备份: {remote_path}")
+                    else:
+                        err = (rm_res.stderr or rm_res.stdout or f"exit {rm_res.returncode}").strip()[:150]
+                        print(f"  [bdpan] 清理远端备份失败 ({remote_path}): {err}")
+                except Exception as e:
+                    print(f"  [bdpan] 清理远端备份异常 ({remote_path}): {e}")
+
+    if registry_dirty and registry_file and isinstance(registry, dict):
+        try:
+            _save_bdpan_uploaded_registry(registry_file, registry)
+        except Exception:
+            pass
+
+    return {"skipped": False, "deleted": deleted}
+
+
 def _list_existing_bdpan_subdirs(bdpan: str) -> Optional[set]:
     """用 1 次 bdpan ls lite-agent 获取远端已存在子目录集合，避免每次同步盲调 9 次 mkdir 触发限流。"""
     try:
@@ -1703,7 +3323,7 @@ def _list_existing_bdpan_subdirs(bdpan: str) -> Optional[set]:
 
 
 def _bdpan_sync_dir(backup_dir: str) -> Tuple[bool, str]:
-    """用 bdpan CLI 按分类上传备份归档/分卷到百度网盘，返回 (success: bool, detail: str)"""
+    """用 bdpan CLI 按分类上传备份归档/分卷到百度网盘，已上传分卷永久跳过，仅重试失败分卷。"""
     from lite_agent.core.constants import is_drill_mode
     if is_drill_mode():
         return False, "🧪 [DRILL_MODE] 已拦截云端备份上传 (bdpan)"
@@ -1741,7 +3361,23 @@ def _bdpan_sync_dir(backup_dir: str) -> Tuple[bool, str]:
                 return f"lite-agent/{category}"
         return _BDPAN_REMOTE_DIR
 
-    # 按需建目录：仅用 1 次 ls 探测已存在子目录，只对本次实际需要且缺失的目录调用 mkdir
+    # 加载持久化已上传分卷/归档去重清单（清单损坏时 Fail-Closed 中止同步，绝不退化为空清单）
+    registry_file = _get_bdpan_uploaded_registry_path()
+    try:
+        uploaded_registry = _load_bdpan_uploaded_registry(registry_file)
+    except Exception as e:
+        err_detail = f"已上传去重清单损坏或不可读，中止同步: {e}"
+        try:
+            os.makedirs(os.path.dirname(_BDPAN_SYNC_LOG), exist_ok=True)
+            with open(_BDPAN_SYNC_LOG, "a", encoding="utf-8") as lf:
+                ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                lf.write(f"[{ts}] FAILED: {err_detail}\n")
+        except Exception:
+            pass
+        return False, err_detail
+    remote_files_cache: Dict[str, Tuple[bool, Optional[Dict[str, Dict[str, Any]]], Optional[str]]] = {}
+
+    # 按需建目录：仅对存在未登记待上传文件的远端目录探测并补建，避免无谓 API 调用
     needed_subdirs = sorted({_resolve_remote_subdir(rel) for _, rel in (non_manifest_files + manifest_files)})
     existing_subdirs = _list_existing_bdpan_subdirs(bdpan) if needed_subdirs else set()
     for subdir in needed_subdirs:
@@ -1768,10 +3404,69 @@ def _bdpan_sync_dir(backup_dir: str) -> Tuple[bool, str]:
 
         remote_subdir = _resolve_remote_subdir(relative_name)
         remote_path = f"{remote_subdir}/{fname}"
+
+        # 去重第 1 关：本地持久化清单（remote_path + size_bytes + sha256 三重校验，永久跳过已传分卷）
+        registry_status, cached_sha = _lookup_bdpan_uploaded_status(
+            uploaded_registry,
+            remote_path,
+            fpath,
+            file_size=file_size,
+        )
+        if registry_status == "matched":
+            skipped.append(fname)
+            succeeded_names.add(fname)
+            print(f"  [bdpan] 跳过已上传: {fname} -> {remote_subdir}/")
+            return
+        if registry_status == "mismatch":
+            err_msg = "本地文件大小或 SHA-256 与已上传清单不一致，拒绝跳过、补登或覆盖远端归档"
+            failed.append((fname, err_msg))
+            print(f"  [bdpan] 校验失败 ({fname}): {err_msg}")
+            return
+
+        # 去重第 2 关：仅对清单中从未登记（absent）的文件执行远端精准存在性核验
+        #   - 远端目录查询失败（超时/504/非JSON/截断）-> Fail-Closed 禁止盲传；
+        #   - 远端同名且大小一致 -> 计算本地 SHA-256 补登并跳过；
+        #   - 远端已存在同名但大小不一致 -> Fail-Closed 拒绝上传（防 bdpan 自动重命名成 xxx(1) 并错误登记原名成功）。
+        if registry_status == "absent":
+            if remote_subdir not in remote_files_cache:
+                remote_files_cache[remote_subdir] = _list_bdpan_remote_files(bdpan, remote_subdir)
+            ok_ls, remote_dir_map, ls_err = remote_files_cache[remote_subdir]
+            if not ok_ls or remote_dir_map is None:
+                err_msg = f"远端目录查询失败，禁止盲传 ({ls_err or 'unknown error'})"
+                failed.append((fname, err_msg))
+                print(f"  [bdpan] 中止上传 ({fname}): {err_msg}")
+                return
+            if fname in remote_dir_map:
+                remote_item = remote_dir_map[fname]
+                try:
+                    remote_size = int(remote_item.get("size", -1))
+                except (TypeError, ValueError):
+                    remote_size = -1
+                if remote_size == file_size:
+                    file_sha = cached_sha or _sha256_file(fpath)
+                    _record_bdpan_uploaded_file(
+                        registry_file,
+                        uploaded_registry,
+                        remote_path=remote_path,
+                        local_path=fpath,
+                        file_size=file_size,
+                        sha256=file_sha,
+                        source="remote_exists",
+                    )
+                    skipped.append(fname)
+                    succeeded_names.add(fname)
+                    print(f"  [bdpan] 远端已存在且大小一致，补登清单并跳过: {fname} -> {remote_subdir}/")
+                    return
+                err_msg = f"远端已存在同名文件但大小不一致 (remote={remote_size}, local={file_size})，拒绝自动重命名上传或覆盖"
+                failed.append((fname, err_msg))
+                print(f"  [bdpan] 远端冲突 ({fname}): {err_msg}")
+                return
+
         # 未分卷的超巨型遗留文件只尝试 1 次，避免反复重传打爆带宽；常规/分卷文件最多重试 2 次
         max_retries = 0 if file_size > large_file_limit else 2
         file_uploaded = False
         last_err = ""
+        upload_source = "upload"
         for attempt in range(max_retries + 1):
             try:
                 result = subprocess.run(
@@ -1783,13 +3478,15 @@ def _bdpan_sync_dir(backup_dir: str) -> Tuple[bool, str]:
                     succeeded_names.add(fname)
                     print(f"  [bdpan] 上传 {fname} -> {remote_subdir}/: 成功")
                     file_uploaded = True
+                    upload_source = "upload"
                     break
                 else:
                     err = result.stderr or result.stdout or f"exit code {result.returncode}"
-                    if _is_remote_file_already_exists_error(err):
+                    if registry_status == "absent" and _is_remote_file_already_exists_error(err):
                         skipped.append(fname)
                         succeeded_names.add(fname)
                         file_uploaded = True
+                        upload_source = "already_exists"
                         break
                     last_err = err.strip()[:200]
                     print(f"  [bdpan] 上传 {fname} 失败 (尝试 {attempt + 1}/{max_retries + 1}): {last_err}")
@@ -1804,30 +3501,103 @@ def _bdpan_sync_dir(backup_dir: str) -> Tuple[bool, str]:
                 wait_sec = _compute_retry_backoff(attempt, last_err)
                 print(f"  [bdpan] {fname} 退避等待 {wait_sec:.0f}s 后重试...")
                 time.sleep(wait_sec)
+                # 重试前重新查询远端目录：若前次超时/504 实际已入盘且等长，直接确认成功避免重复上传；若查询失败或大小冲突则中止盲传
+                ok_recheck, fresh_map, recheck_err = _list_bdpan_remote_files(bdpan, remote_subdir, max_retries=0)
+                if not ok_recheck or fresh_map is None:
+                    last_err = f"重试前远端目录查询失败，禁止盲传 ({recheck_err or 'unknown error'})"
+                    print(f"  [bdpan] 中止重试 ({fname}): {last_err}")
+                    break
+                remote_files_cache[remote_subdir] = (True, fresh_map, None)
+                if fname in fresh_map:
+                    try:
+                        fresh_size = int(fresh_map[fname].get("size", -1))
+                    except (TypeError, ValueError):
+                        fresh_size = -1
+                    if fresh_size == file_size:
+                        uploads.append(f"{remote_subdir}/{fname}")
+                        succeeded_names.add(fname)
+                        file_uploaded = True
+                        upload_source = "remote_confirmed_after_retry"
+                        print(f"  [bdpan] 重试前复核确认 {fname} 已入盘且大小一致，跳过重复上传")
+                        break
+                    last_err = f"重试前发现远端已存在同名文件但大小不一致 (remote={fresh_size}, local={file_size})，拒绝重试"
+                    print(f"  [bdpan] 中止重试 ({fname}): {last_err}")
+                    break
 
-        if not file_uploaded:
+        if file_uploaded:
+            file_sha = cached_sha or _sha256_file(fpath)
+            _record_bdpan_uploaded_file(
+                registry_file,
+                uploaded_registry,
+                remote_path=remote_path,
+                local_path=fpath,
+                file_size=file_size,
+                sha256=file_sha,
+                source=upload_source,
+            )
+            if delay_after and _BDPAN_INTER_FILE_DELAY_SEC > 0:
+                time.sleep(_BDPAN_INTER_FILE_DELAY_SEC)
+        else:
             failed.append((fname, last_err))
-        elif delay_after and _BDPAN_INTER_FILE_DELAY_SEC > 0:
-            time.sleep(_BDPAN_INTER_FILE_DELAY_SEC)
 
     # 1. 先上传全部业务归档、分卷与加密配置包
     for idx, (fpath, relative_name) in enumerate(non_manifest_files):
         _upload_one(fpath, relative_name, delay_after=(idx < total_non_manifest - 1))
 
-    # 2. 若本次 hedgedoc_uploads 全部归档/分卷均已成功落盘，正式推进差异基线状态
+    # 2. 若存在 hedgedoc_uploads pending，必须全部分卷均已成功落盘且状态提交无异常，否则阻断 manifest 发布与远端清理
+    state_file = _get_hedgedoc_uploads_state_path()
     try:
-        state_file = _get_hedgedoc_uploads_state_path()
-        if _commit_hedgedoc_uploads_state(state_file, uploaded_or_skipped_names=succeeded_names):
-            print("  [hedgedoc] uploads 差异同步基线已确认提交")
+        hd_state = _load_hedgedoc_uploads_state(state_file)
+        if "pending" in hd_state:
+            hd_pending = hd_state.get("pending")
+            if not isinstance(hd_pending, dict):
+                raise RuntimeError("pending 字段结构非法（非对象）")
+            pending_archives = [str(n) for n in (hd_pending.get("archive_names") or []) if n]
+            missing_pending = [n for n in pending_archives if n not in succeeded_names]
+            if missing_pending:
+                failed_names = {n for n, _ in failed}
+                unaccounted = [n for n in missing_pending if n not in failed_names]
+                if unaccounted:
+                    failed.append(
+                        (
+                            "hedgedoc_uploads_pending",
+                            f"pending 归档缺失或未完成上传，阻断发布: {', '.join(unaccounted)}",
+                        )
+                    )
+                print(f"  [hedgedoc] pending 归档不完整，暂不提交基线: {', '.join(missing_pending)}")
+            else:
+                committed = _commit_hedgedoc_uploads_state(
+                    state_file,
+                    uploaded_or_skipped_names=succeeded_names,
+                    backup_dir=backup_dir,
+                )
+                if committed:
+                    print("  [hedgedoc] uploads 差异同步基线与恢复链已确认提交")
+                else:
+                    failed.append(("hedgedoc_uploads_state", "uploads 状态提交未完成 (返回 False)"))
     except Exception as e:
+        failed.append(("hedgedoc_uploads_state", f"uploads 状态提交异常: {e}"))
         print(f"  [hedgedoc] uploads 状态提交异常: {e}")
 
-    # 3. 仅当全部归档上传成功时，最后发布 manifest 清单（原子整批发布）
+    # 3. 仅当全部归档上传成功且状态提交无异常时，最后发布 manifest 清单（原子整批发布）
     if not failed:
         for idx, (fpath, relative_name) in enumerate(manifest_files):
             _upload_one(fpath, relative_name, delay_after=(idx < len(manifest_files) - 1))
     elif manifest_files:
-        print("  [bdpan] 存在归档上传失败，暂缓发布 manifest 清单以防止远端出现半批状态")
+        print("  [bdpan] 存在归档上传失败或状态未提交，暂缓发布 manifest 清单以防止远端出现半批状态")
+
+    # 4. 整批同步（含 manifest 与状态提交）零失败后，才执行网盘 3 个月过期清理（fail-soft）与去重清单裁剪
+    if not failed:
+        try:
+            _prune_remote_hedgedoc_backups(
+                bdpan,
+                state_file=state_file,
+                registry_file=registry_file,
+                registry=uploaded_registry,
+            )
+        except Exception as e:
+            print(f"  [bdpan] 远端 HedgeDoc 过期清理异常（忽略不影响本次同步）: {e}")
+        _prune_bdpan_uploaded_registry(registry_file, uploaded_registry, backup_dir=backup_dir)
 
     try:
         os.makedirs(os.path.dirname(_BDPAN_SYNC_LOG), exist_ok=True)
@@ -2284,15 +4054,17 @@ def do_backup() -> str:
                 pass
         print(f"Meilisearch dump backup failed: {e}")
 
-    # E. HedgeDoc（拆分为 db + uploads 两个独立 zip，并分别记录状态与最近成功时间）
+    # E. HedgeDoc（数据库每日全量；uploads 每月 1 日全量基线 + 其余日期每日增量 + 恢复链保护）
+    hedgedoc_uploads_should_prune = False
     try:
-        is_monday = datetime.today().weekday() == 0
-        hedgedoc_files = _backup_hedgedoc(include_uploads=is_monday)
+        hedgedoc_files = _backup_hedgedoc(include_uploads=True)
         db_dump = None
         uploads_tar = None
         uploads_diff_tar = None
         uploads_meta_file = None
         uploads_unchanged = False
+        uploads_delete_only = False
+        uploads_pending_retry = False
         compose_file = None
         for hf in (hedgedoc_files or []):
             basename = os.path.basename(hf)
@@ -2306,6 +4078,10 @@ def do_backup() -> str:
                 uploads_meta_file = hf
             elif basename == _HEDGEDOC_UPLOADS_UNCHANGED_MARKER and os.path.isfile(hf):
                 uploads_unchanged = True
+            elif basename == _HEDGEDOC_UPLOADS_DELETE_ONLY_MARKER and os.path.isfile(hf):
+                uploads_delete_only = True
+            elif basename == _HEDGEDOC_UPLOADS_PENDING_RETRY_MARKER and os.path.isfile(hf):
+                uploads_pending_retry = True
             elif basename == "docker-compose.yml" and os.path.isfile(hf):
                 compose_file = hf
 
@@ -2340,7 +4116,7 @@ def do_backup() -> str:
             checklist["hedgedoc_db"] = "Failed (db dump missing)"
             hedgedoc_status["db"]["status"] = "Failed (db dump missing)"
 
-        # E2. hedgedoc_uploads：支持差异备份 + 超阈值（400MB）自动分卷
+        # E2. hedgedoc_uploads：每月 1 日全量基线 + 每日增量（含仅删除清单）+ 400MB 自动分卷 + 恢复链保护
         uploads_meta: Dict[str, Any] = {}
         if uploads_meta_file:
             try:
@@ -2351,95 +4127,103 @@ def do_backup() -> str:
             except Exception:
                 uploads_meta = {}
 
-        if is_monday:
-            if uploads_unchanged:
-                checklist["hedgedoc_uploads"] = "Skipped (no changes)"
-                hedgedoc_status["uploads"]["status"] = "Skipped (no changes)"
-                hedgedoc_status["uploads"]["mode"] = "unchanged"
-                hedgedoc_status["uploads"]["changed_count"] = 0
+        if uploads_pending_retry:
+            checklist["hedgedoc_uploads"] = "Skipped (pending full upload retry)"
+            hedgedoc_status["uploads"]["status"] = "Skipped (pending full upload retry)"
+            hedgedoc_status["uploads"]["mode"] = "pending_retry"
+            hedgedoc_status["uploads"]["pending_batch_id"] = uploads_meta.get("pending_batch_id")
+            hedgedoc_uploads_should_prune = True
+        elif uploads_unchanged:
+            checklist["hedgedoc_uploads"] = "Skipped (no changes)"
+            hedgedoc_status["uploads"]["status"] = "Skipped (no changes)"
+            hedgedoc_status["uploads"]["mode"] = "unchanged"
+            hedgedoc_status["uploads"]["changed_count"] = 0
+            hedgedoc_status["uploads"]["deleted_count"] = 0
+            try:
+                _clear_hedgedoc_uploads_pending(_get_hedgedoc_uploads_state_path(base_dir), modes=("diff",))
+            except Exception:
+                pass
+            hedgedoc_uploads_should_prune = True
+        elif uploads_diff_tar or uploads_tar or uploads_delete_only:
+            is_diff_mode = bool(uploads_diff_tar or uploads_delete_only)
+            src_tar = uploads_diff_tar if uploads_diff_tar else (uploads_tar if uploads_tar else None)
+            tar_arcname = "hedgedoc_uploads_diff.tar.gz" if is_diff_mode else "hedgedoc_uploads.tar.gz"
+            zip_name = (
+                f"hedgedoc_uploads_diff_{timestamp}.zip"
+                if is_diff_mode
+                else f"hedgedoc_uploads_{timestamp}.zip"
+            )
+            zip_path = os.path.join(backup_dir, zip_name)
+            try:
+                tree_dir = tempfile.mkdtemp(prefix="backup_hd_uploads_")
+                if src_tar:
+                    _safe_symlink(src_tar, os.path.join(tree_dir, tar_arcname))
+                resolved_baseline = (
+                    uploads_meta.get("baseline_batch_id")
+                    if is_diff_mode
+                    else timestamp
+                )
+                diff_manifest = {
+                    "schema_version": 2,
+                    "batch_id": timestamp,
+                    "mode": "diff" if is_diff_mode else "full",
+                    "baseline_batch_id": resolved_baseline,
+                    "parent_batch_id": uploads_meta.get("parent_batch_id") if is_diff_mode else None,
+                    "has_tar": bool(src_tar),
+                    "tar_layout": uploads_meta.get("tar_layout", "relative"),
+                    "changed_count": int(uploads_meta.get("changed_count") or 0),
+                    "deleted_count": len(uploads_meta.get("deleted_files") or []),
+                    "deleted_files": list(uploads_meta.get("deleted_files") or []),
+                    "total_files": uploads_meta.get("total_files"),
+                }
+                with open(os.path.join(tree_dir, "diff_manifest.json"), "w", encoding="utf-8") as dmf:
+                    json.dump(diff_manifest, dmf, ensure_ascii=False, indent=2)
+                subprocess.run(["zip", "-r", zip_path, "."], cwd=tree_dir, check=True, capture_output=True, timeout=300)
+                if not (os.path.isfile(zip_path) and os.path.getsize(zip_path) > 0):
+                    raise RuntimeError("generated hedgedoc_uploads zip is empty")
+                archive_paths = _split_file_if_large(zip_path)
+                archive_names = [os.path.basename(p) for p in archive_paths]
+                size_mb = sum(os.path.getsize(p) for p in archive_paths) / (1024 * 1024)
+                total_size_mb += size_mb
+                for ap in archive_paths:
+                    backup_files.append((ap, "hedgedoc_uploads"))
+                checklist["hedgedoc_uploads"] = "OK"
+                hedgedoc_status["uploads"] = {
+                    "status": "OK",
+                    "last_ok_time": now_str,
+                    "mode": "diff" if is_diff_mode else "full",
+                    "baseline_batch_id": resolved_baseline,
+                    "changed_count": int(uploads_meta.get("changed_count") or 0),
+                    "deleted_count": len(uploads_meta.get("deleted_files") or []),
+                    "parts": len(archive_paths),
+                }
                 if isinstance(uploads_meta.get("inventory"), dict):
+                    _save_hedgedoc_uploads_pending(
+                        _get_hedgedoc_uploads_state_path(base_dir),
+                        batch_id=timestamp,
+                        mode="diff" if is_diff_mode else "full",
+                        inventory=uploads_meta["inventory"],
+                        archive_names=archive_names,
+                        changed_count=int(uploads_meta.get("changed_count") or 0),
+                        deleted_files=uploads_meta.get("deleted_files") or [],
+                        baseline_batch_id=resolved_baseline,
+                        parent_batch_id=uploads_meta.get("parent_batch_id") if is_diff_mode else None,
+                    )
+                # 严禁使用 naive 前缀清理！统一交由恢复链清理器按完整恢复链单位保护与淘汰
+                hedgedoc_uploads_should_prune = True
+                shutil.rmtree(tree_dir, ignore_errors=True)
+            except Exception as e:
+                if os.path.exists(zip_path):
                     try:
-                        state_file = _get_hedgedoc_uploads_state_path(base_dir)
-                        _save_hedgedoc_uploads_pending(
-                            state_file,
-                            batch_id=timestamp,
-                            mode="unchanged",
-                            inventory=uploads_meta["inventory"],
-                            archive_names=[],
-                            changed_count=0,
-                            deleted_files=uploads_meta.get("deleted_files") or [],
-                        )
-                        _commit_hedgedoc_uploads_state(state_file)
+                        os.remove(zip_path)
                     except Exception:
                         pass
-            elif uploads_diff_tar or uploads_tar:
-                is_diff_mode = bool(uploads_diff_tar)
-                src_tar = uploads_diff_tar if is_diff_mode else uploads_tar
-                tar_arcname = "hedgedoc_uploads_diff.tar.gz" if is_diff_mode else "hedgedoc_uploads.tar.gz"
-                zip_name = (
-                    f"hedgedoc_uploads_diff_{timestamp}.zip"
-                    if is_diff_mode
-                    else f"hedgedoc_uploads_{timestamp}.zip"
-                )
-                zip_path = os.path.join(backup_dir, zip_name)
-                try:
-                    tree_dir = tempfile.mkdtemp(prefix="backup_hd_uploads_")
-                    _safe_symlink(src_tar, os.path.join(tree_dir, tar_arcname))
-                    if uploads_meta:
-                        diff_manifest = {
-                            "batch_id": timestamp,
-                            "mode": uploads_meta.get("mode", "diff" if is_diff_mode else "full"),
-                            "baseline_batch_id": uploads_meta.get("baseline_batch_id"),
-                            "changed_count": uploads_meta.get("changed_count"),
-                            "deleted_files": uploads_meta.get("deleted_files") or [],
-                            "total_files": uploads_meta.get("total_files"),
-                        }
-                        with open(os.path.join(tree_dir, "diff_manifest.json"), "w", encoding="utf-8") as dmf:
-                            json.dump(diff_manifest, dmf, ensure_ascii=False, indent=2)
-                    subprocess.run(["zip", "-r", zip_path, "."], cwd=tree_dir, check=True, capture_output=True, timeout=300)
-                    if not (os.path.isfile(zip_path) and os.path.getsize(zip_path) > 0):
-                        raise RuntimeError("generated hedgedoc_uploads zip is empty")
-                    archive_paths = _split_file_if_large(zip_path)
-                    archive_names = [os.path.basename(p) for p in archive_paths]
-                    size_mb = sum(os.path.getsize(p) for p in archive_paths) / (1024 * 1024)
-                    total_size_mb += size_mb
-                    for ap in archive_paths:
-                        backup_files.append((ap, "hedgedoc_uploads"))
-                    checklist["hedgedoc_uploads"] = "OK"
-                    hedgedoc_status["uploads"] = {
-                        "status": "OK",
-                        "last_ok_time": now_str,
-                        "mode": "diff" if is_diff_mode else "full",
-                        "changed_count": uploads_meta.get("changed_count"),
-                        "parts": len(archive_paths),
-                    }
-                    if isinstance(uploads_meta.get("inventory"), dict):
-                        _save_hedgedoc_uploads_pending(
-                            _get_hedgedoc_uploads_state_path(base_dir),
-                            batch_id=timestamp,
-                            mode="diff" if is_diff_mode else "full",
-                            inventory=uploads_meta["inventory"],
-                            archive_names=archive_names,
-                            changed_count=int(uploads_meta.get("changed_count") or 0),
-                            deleted_files=uploads_meta.get("deleted_files") or [],
-                        )
-                    pending_prunes.append((("hedgedoc_uploads_",), set(archive_names)))
-                    shutil.rmtree(tree_dir, ignore_errors=True)
-                except Exception as e:
-                    if os.path.exists(zip_path):
-                        try:
-                            os.remove(zip_path)
-                        except Exception:
-                            pass
-                    checklist["hedgedoc_uploads"] = "Failed"
-                    hedgedoc_status["uploads"]["status"] = "Failed"
-                    print(f"  [hedgedoc_uploads] zip failed: {e}")
-            else:
-                checklist["hedgedoc_uploads"] = "Failed (uploads missing)"
-                hedgedoc_status["uploads"]["status"] = "Failed (uploads missing)"
+                checklist["hedgedoc_uploads"] = "Failed"
+                hedgedoc_status["uploads"]["status"] = "Failed"
+                print(f"  [hedgedoc_uploads] zip failed: {e}")
         else:
-            checklist["hedgedoc_uploads"] = "Skipped (scheduled Monday)"
-            hedgedoc_status["uploads"]["status"] = "Skipped (scheduled Monday)"
+            checklist["hedgedoc_uploads"] = "Failed (uploads missing)"
+            hedgedoc_status["uploads"]["status"] = "Failed (uploads missing)"
 
         # 汇总兼容字段 checklist["hedgedoc"]
         if checklist["hedgedoc_db"] == "OK":
@@ -2566,6 +4350,12 @@ def do_backup() -> str:
             set(keep_names) | protected_manifest_files,
             min_age_seconds=min_age_sec,
         )
+    if hedgedoc_uploads_should_prune:
+        _prune_hedgedoc_uploads_archives(
+            backup_dir,
+            _get_hedgedoc_uploads_state_path(base_dir),
+            protected_files=protected_manifest_files,
+        )
 
     has_abnormal = any(
         not (str(v) == "OK" or str(v).startswith("Skipped"))
@@ -2673,6 +4463,7 @@ def do_backup_and_sync() -> str:
 __all__ = [
     "do_backup",
     "do_backup_and_sync",
+    "restore_hedgedoc_uploads_chain",
     "_bdpan_sync_dir",
     "check_bdpan_auth_status",
     "_notify_backup_upload_failure",
@@ -2680,6 +4471,10 @@ __all__ = [
     "_split_file_if_large",
     "_compute_uploads_diff",
     "_commit_hedgedoc_uploads_state",
+    "_prune_hedgedoc_uploads_archives",
+    "_prune_remote_hedgedoc_backups",
+    "_load_bdpan_uploaded_registry",
+    "_get_bdpan_uploaded_registry_path",
     "_compute_retry_backoff",
     "_backup_vaultwarden",
     "_backup_vaultwarden_bundle",
@@ -2690,3 +4485,34 @@ __all__ = [
     "_backup_halo",
     "_backup_hedgedoc",
 ]
+
+
+def _cli_main(argv: Optional[List[str]] = None) -> int:
+    import argparse
+    import json
+
+    parser = argparse.ArgumentParser(description="Lite Agent backup & HedgeDoc uploads restore CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_restore = sub.add_parser("restore-hedgedoc-uploads", help="从全量基线与增量链还原 HedgeDoc uploads")
+    p_restore.add_argument("--archive-dir", required=True, help="包含 hedgedoc_uploads_* 归档的目录")
+    p_restore.add_argument("--target-dir", required=True, help="还原目标目录（默认须为空）")
+    p_restore.add_argument("--baseline-batch-id", default=None, help="指定全量基线 batch_id")
+    p_restore.add_argument("--up-to-batch-id", default=None, help="按时间点恢复至指定 batch_id（含）")
+    p_restore.add_argument("--overwrite", action="store_true", help="允许清空非空目标目录后还原")
+
+    args = parser.parse_args(argv)
+    if args.cmd == "restore-hedgedoc-uploads":
+        res = restore_hedgedoc_uploads_chain(
+            args.archive_dir,
+            args.target_dir,
+            baseline_batch_id=args.baseline_batch_id,
+            up_to_batch_id=args.up_to_batch_id,
+            overwrite=args.overwrite,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0 if res.get("ok") else 1
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(_cli_main())

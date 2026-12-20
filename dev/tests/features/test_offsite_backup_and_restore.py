@@ -187,6 +187,8 @@ def test_bdpan_sync_publishes_manifest_last_and_skips_when_archive_fails(monkeyp
     uploaded_order = []
 
     def _fake_run_ok(cmd, **kwargs):
+        if len(cmd) >= 2 and cmd[1] == "ls" and "--json" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
         if len(cmd) >= 4 and cmd[1] == "upload":
             uploaded_order.append(Path(cmd[2]).name)
         return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
@@ -201,10 +203,18 @@ def test_bdpan_sync_publishes_manifest_last_and_skips_when_archive_fails(monkeyp
         "config_enc_20261209_210000.tar.gz.enc",
     }
 
-    # 当任一归档失败时，绝不上传 manifest
+    # 当任一归档失败时，绝不上传 manifest（使用独立新批次与去重日志目录，避免命中上一场景的已上传去重清单）
+    backup_dir_fail = tmp_path / "backup_fail"
+    backup_dir_fail.mkdir()
+    (backup_dir_fail / "data_20261209_220000.zip").write_bytes(b"core-2")
+    (backup_dir_fail / "vaultwarden_20261209_220000.zip").write_bytes(b"vw-2")
+    (backup_dir_fail / "config_enc_20261209_220000.tar.gz.enc").write_bytes(b"enc-2")
+    (backup_dir_fail / "manifest_20261209_220000.json").write_text('{"batch_id":"20261209_220000"}', encoding="utf-8")
     uploaded_fail = []
 
     def _fake_run_fail(cmd, **kwargs):
+        if len(cmd) >= 2 and cmd[1] == "ls" and "--json" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, stdout="[]", stderr="")
         if len(cmd) >= 4 and cmd[1] == "upload":
             name = Path(cmd[2]).name
             uploaded_fail.append(name)
@@ -214,9 +224,9 @@ def test_bdpan_sync_publishes_manifest_last_and_skips_when_archive_fails(monkeyp
 
     monkeypatch.setattr(backup_service.subprocess, "run", _fake_run_fail)
     monkeypatch.setattr(backup_service.time, "sleep", lambda _s: None)
-    ok2, _ = backup_service._bdpan_sync_dir(str(backup_dir))
+    ok2, _ = backup_service._bdpan_sync_dir(str(backup_dir_fail))
     assert ok2 is False
-    assert "manifest_20261209_210000.json" not in uploaded_fail
+    assert "manifest_20261209_220000.json" not in uploaded_fail
 
 
 def test_vaultwarden_stop_failure_aborts_without_online_fallback(monkeypatch, tmp_path: Path):
@@ -531,6 +541,8 @@ def test_bdpan_sync_rejects_not_exist_error_blocks_manifest_and_alerts_once(tmp_
     upload_targets = []
 
     def _fake_run(cmd, **kwargs):
+        if cmd[1] == "ls" and "--json" in cmd:
+            return types.SimpleNamespace(returncode=0, stdout="[]", stderr="")
         if cmd[1] == "upload":
             upload_targets.append(os.path.basename(cmd[2]))
             return types.SimpleNamespace(returncode=1, stdout="", stderr="remote directory does not exist")
@@ -590,6 +602,8 @@ def test_bdpan_sync_rejects_not_exist_error_blocks_manifest_and_alerts_once(tmp_
     upload_targets_ok = []
 
     def _fake_run_exists(cmd, **kwargs):
+        if cmd[1] == "ls" and "--json" in cmd:
+            return types.SimpleNamespace(returncode=0, stdout="[]", stderr="")
         if cmd[1] == "upload":
             fname = os.path.basename(cmd[2])
             upload_targets_ok.append(fname)

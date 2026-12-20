@@ -1,22 +1,35 @@
 """Sys Ops 备份与云同步单测 (features.sys_ops.backup_service)。"""
+import io
 import json
 import os
 import sqlite3
+import tarfile
 import tempfile
 import unittest
 import subprocess
+import zipfile
 from datetime import datetime as real_datetime
 from unittest.mock import patch, MagicMock
 from lite_agent.features.sys_ops.backup_service import (
+    _HEDGEDOC_UPLOADS_DELETE_ONLY_MARKER,
+    _HEDGEDOC_UPLOADS_META_FILE,
+    _HEDGEDOC_UPLOADS_PENDING_RETRY_MARKER,
+    _HEDGEDOC_UPLOADS_UNCHANGED_MARKER,
+    _backup_hedgedoc,
     _bdpan_sync_dir,
+    _cli_main,
     _commit_hedgedoc_uploads_state,
     _compute_retry_backoff,
     _compute_uploads_diff,
     _create_meili_dump,
     _clean_meili_dumps_after_archive,
+    _get_bdpan_uploaded_registry_path,
     _is_excluded_core_entry,
+    _load_bdpan_uploaded_registry,
     _load_hedgedoc_uploads_state,
     _notify_bdpan_auth_expiring,
+    _prune_hedgedoc_uploads_archives,
+    _prune_remote_hedgedoc_backups,
     _save_hedgedoc_uploads_pending,
     _snapshot_sqlite_db,
     _split_file_if_large,
@@ -25,6 +38,7 @@ from lite_agent.features.sys_ops.backup_service import (
     check_bdpan_auth_status,
     do_backup,
     do_backup_and_sync,
+    restore_hedgedoc_uploads_chain,
 )
 
 
@@ -40,6 +54,11 @@ class TestSysOpsBackup(unittest.TestCase):
             def fake_subprocess_run(cmd, **kwargs):
                 nonlocal upload_calls
                 mock_res = MagicMock()
+                if "ls" in cmd and "--json" in cmd:
+                    mock_res.returncode = 0
+                    mock_res.stdout = "[]"
+                    mock_res.stderr = ""
+                    return mock_res
                 if "mkdir" in cmd:
                     mock_res.returncode = 0
                     return mock_res
@@ -373,17 +392,27 @@ class TestSysOpsBackup(unittest.TestCase):
             self.assertEqual(saved1["hedgedoc_status"]["db"]["last_ok_time"], "2026-11-27 03:00:00")
             self.assertEqual(saved1["hedgedoc_status"]["uploads"]["last_ok_time"], "2026-11-23 03:00:00")
 
-            # Case 2: 非周一且成功拿到非空 hedgedoc_db.sql -> hedgedoc_db OK，hedgedoc_uploads Skipped 并保留周一时间
+            # Case 2: 非每月 1 日且成功拿到非空 hedgedoc_db.sql，uploads 无变更 -> hedgedoc_db OK，hedgedoc_uploads Skipped (no changes) 并保留上次成功时间
             hd_tmp2 = os.path.join(tmp_root, "hedgedoc_backup_case2")
             os.makedirs(hd_tmp2, exist_ok=True)
             db_sql = os.path.join(hd_tmp2, "hedgedoc_db.sql")
             with open(db_sql, "w", encoding="utf-8") as f:
                 f.write("-- pg_dump content\n")
+            unchanged_marker = os.path.join(hd_tmp2, _HEDGEDOC_UPLOADS_UNCHANGED_MARKER)
+            with open(unchanged_marker, "w", encoding="utf-8") as f:
+                f.write("unchanged\n")
+            meta_json = os.path.join(hd_tmp2, _HEDGEDOC_UPLOADS_META_FILE)
+            with open(meta_json, "w", encoding="utf-8") as f:
+                json.dump({"mode": "unchanged", "changed_count": 0, "deleted_files": []}, f)
 
             class FakeTuesday(real_datetime):
                 @classmethod
+                def now(cls, tz=None):
+                    return cls(2026, 11, 24, 3, 0, 0)
+
+                @classmethod
                 def today(cls):
-                    return cls(2026, 11, 24, 3, 0, 0)  # Tuesday
+                    return cls(2026, 11, 24, 3, 0, 0)
 
             with patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_root), \
                  patch("lite_agent.features.sys_ops.backup_service._BILLING_DIR", os.path.join(tmp_root, "no_billing")), \
@@ -393,16 +422,16 @@ class TestSysOpsBackup(unittest.TestCase):
                  patch("lite_agent.features.sys_ops.backup_service._backup_vaultwarden", return_value=None), \
                  patch("lite_agent.features.sys_ops.backup_service._backup_mongodb", return_value=None), \
                  patch("lite_agent.features.sys_ops.backup_service._backup_halo", return_value=None), \
-                 patch("lite_agent.features.sys_ops.backup_service._backup_hedgedoc", return_value=[db_sql]) as mock_hd:
+                 patch("lite_agent.features.sys_ops.backup_service._backup_hedgedoc", return_value=[db_sql, unchanged_marker, meta_json]) as mock_hd:
                 report2 = do_backup()
 
-            mock_hd.assert_called_once_with(include_uploads=False)
+            mock_hd.assert_called_once_with(include_uploads=True)
             self.assertIn("hedgedoc_db: ✅ OK", report2)
-            self.assertIn("hedgedoc_uploads: ✅ Skipped (scheduled Monday)", report2)
+            self.assertIn("hedgedoc_uploads: ✅ Skipped (no changes)", report2)
             self.assertTrue(report2.startswith("⚠️"))
             saved2 = json.loads(open(status_file, "r", encoding="utf-8").read())
             self.assertEqual(saved2["hedgedoc_status"]["db"]["status"], "OK")
-            self.assertEqual(saved2["hedgedoc_status"]["uploads"]["status"], "Skipped (scheduled Monday)")
+            self.assertEqual(saved2["hedgedoc_status"]["uploads"]["status"], "Skipped (no changes)")
             self.assertEqual(saved2["hedgedoc_status"]["uploads"]["last_ok_time"], "2026-11-23 03:00:00")
 
     def test_do_backup_preserves_previous_archive_on_zip_failure_and_degraded_core(self):
@@ -785,7 +814,9 @@ class TestSysOpsBackup(unittest.TestCase):
                 res = MagicMock()
                 res.returncode = 0
                 res.stderr = ""
-                if cmd[1] == "ls":
+                if cmd[1] == "ls" and "--json" in cmd:
+                    res.stdout = "[]"
+                elif cmd[1] == "ls":
                     res.stdout = "目录 0 B 2026-12-13 hedgedoc\n"
                 elif cmd[1] == "upload":
                     uploaded_remote_paths.append(cmd[3])
@@ -834,7 +865,11 @@ class TestSysOpsBackup(unittest.TestCase):
             def fake_run(cmd, **kwargs):
                 nonlocal attempts
                 res = MagicMock()
-                if cmd[1] == "ls":
+                if cmd[1] == "ls" and "--json" in cmd:
+                    res.returncode = 0
+                    res.stdout = "[]"
+                    res.stderr = ""
+                elif cmd[1] == "ls":
                     res.returncode = 0
                     res.stdout = "目录 0 B halo\n目录 0 B data\n"
                     res.stderr = ""
@@ -907,3 +942,1826 @@ class TestSysOpsBackup(unittest.TestCase):
                  patch.dict(os.environ, {"DRILL_MODE": "1"}, clear=False):
                 self.assertFalse(_notify_bdpan_auth_expiring(info_warn, alert_state_file=os.path.join(tmp_dir, "a2.json")))
                 self.assertEqual(mock_send2.call_count, 0)
+
+    def test_hedgedoc_monthly_full_on_first_day_and_daily_diff_and_delete_only(self):
+        """验证 HedgeDoc uploads 每月 1 日全量、同日重跑不重复全量、非 1 日增量/无变更跳过/仅删除产出清单包"""
+        with tempfile.TemporaryDirectory() as tmp_root:
+            data_dir = os.path.join(tmp_root, "data")
+            backup_dir = os.path.join(tmp_root, "backup")
+            os.makedirs(data_dir, exist_ok=True)
+            os.makedirs(backup_dir, exist_ok=True)
+            state_file = os.path.join(data_dir, "hedgedoc_uploads_state.json")
+
+            inv_dec = {"a.png": {"size": 100, "mtime": 1000}, "b.png": {"size": 200, "mtime": 1000}}
+            with open(state_file, "w", encoding="utf-8") as sf:
+                json.dump(
+                    {
+                        "baseline_batch_id": "20261214_030000",
+                        "last_mode": "full",
+                        "last_batch_id": "20261214_030000",
+                        "files": inv_dec,
+                    },
+                    sf,
+                )
+
+            docker_tar_calls = []
+
+            def fake_run(cmd, **kwargs):
+                res = MagicMock()
+                res.returncode = 0
+                res.stderr = ""
+                res.stdout = ""
+                if "pg_dump" in cmd:
+                    stdout = kwargs.get("stdout")
+                    if stdout:
+                        stdout.write("-- sql\n")
+                elif "tar" in cmd:
+                    docker_tar_calls.append(cmd)
+                    # 提取挂载的 tmp_dir 并写入对应 tar.gz
+                    tmp_mount = next(c.split(":")[0] for c in cmd if ":/backup" in c)
+                    tar_name = "hedgedoc_uploads_diff.tar.gz" if "hedgedoc_uploads_diff.tar.gz" in " ".join(cmd) else "hedgedoc_uploads.tar.gz"
+                    with open(os.path.join(tmp_mount, tar_name), "wb") as tf:
+                        tf.write(b"fake-tar-bytes")
+                return res
+
+            # 1) 每月 1 日 (2027-01-01)：即便已有上月基线，仍触发全量基线打包，且使用 -C /data .
+            with patch("lite_agent.features.sys_ops.backup_service._scan_hedgedoc_uploads_inventory", return_value=inv_dec), \
+                 patch("lite_agent.features.sys_ops.backup_service.subprocess.run", side_effect=fake_run), \
+                 patch("lite_agent.features.sys_ops.backup_service._HEDGEDOC_COMPOSE", os.path.join(tmp_root, "no_compose")):
+                res_jan1 = _backup_hedgedoc(include_uploads=True, now=real_datetime(2027, 1, 1, 3, 0, 0), base_dir=tmp_root, backup_dir=backup_dir)
+
+            basenames_1 = {os.path.basename(p) for p in res_jan1}
+            self.assertIn("hedgedoc_uploads.tar.gz", basenames_1)
+            self.assertIn("hedgedoc_db.sql", basenames_1)
+            self.assertIn("-C", docker_tar_calls[-1])
+            meta_1 = json.loads(open(next(p for p in res_jan1 if p.endswith(_HEDGEDOC_UPLOADS_META_FILE)), "r", encoding="utf-8").read())
+            self.assertEqual(meta_1["mode"], "full")
+            self.assertEqual(meta_1["tar_layout"], "relative")
+
+            # 模拟 Jan 1 全量已提交
+            _save_hedgedoc_uploads_pending(
+                state_file,
+                batch_id="20270101_030000",
+                mode="full",
+                inventory=inv_dec,
+                archive_names=["hedgedoc_uploads_20270101_030000.zip"],
+                changed_count=2,
+                deleted_files=[],
+            )
+            self.assertTrue(_commit_hedgedoc_uploads_state(state_file, uploaded_or_skipped_names={"hedgedoc_uploads_20270101_030000.zip"}))
+
+            # 2) 同日 (2027-01-01 14:00) 再次运行且无变更 -> 不重复全量，返回 unchanged 跳过打包
+            docker_tar_calls.clear()
+            with patch("lite_agent.features.sys_ops.backup_service._scan_hedgedoc_uploads_inventory", return_value=inv_dec), \
+                 patch("lite_agent.features.sys_ops.backup_service.subprocess.run", side_effect=fake_run), \
+                 patch("lite_agent.features.sys_ops.backup_service._HEDGEDOC_COMPOSE", os.path.join(tmp_root, "no_compose")):
+                res_same_day = _backup_hedgedoc(include_uploads=True, now=real_datetime(2027, 1, 1, 14, 0, 0), base_dir=tmp_root, backup_dir=backup_dir)
+            self.assertEqual(docker_tar_calls, [])
+            self.assertIn(_HEDGEDOC_UPLOADS_UNCHANGED_MARKER, {os.path.basename(p) for p in res_same_day})
+
+            # 3) 次日 (2027-01-02) 新增 1 个文件 -> 触发增量打包并携带 baseline/parent_batch_id
+            inv_jan2 = {**inv_dec, "c.jpg": {"size": 300, "mtime": 2000}}
+            with patch("lite_agent.features.sys_ops.backup_service._scan_hedgedoc_uploads_inventory", return_value=inv_jan2), \
+                 patch("lite_agent.features.sys_ops.backup_service.subprocess.run", side_effect=fake_run), \
+                 patch("lite_agent.features.sys_ops.backup_service._HEDGEDOC_COMPOSE", os.path.join(tmp_root, "no_compose")):
+                res_jan2 = _backup_hedgedoc(include_uploads=True, now=real_datetime(2027, 1, 2, 3, 0, 0), base_dir=tmp_root, backup_dir=backup_dir)
+            self.assertIn("hedgedoc_uploads_diff.tar.gz", {os.path.basename(p) for p in res_jan2})
+            meta_2 = json.loads(open(next(p for p in res_jan2 if p.endswith(_HEDGEDOC_UPLOADS_META_FILE)), "r", encoding="utf-8").read())
+            self.assertEqual(meta_2["mode"], "diff")
+            self.assertEqual(meta_2["baseline_batch_id"], "20270101_030000")
+            self.assertEqual(meta_2["parent_batch_id"], "20270101_030000")
+            self.assertEqual(meta_2["changed_files"], ["c.jpg"])
+
+            # 4) 仅删除文件（0 新增/修改，1 删除）-> 不调用 docker tar，但产出 delete_only 标记与删除清单
+            docker_tar_calls.clear()
+            inv_del_only = {"a.png": {"size": 100, "mtime": 1000}}
+            with patch("lite_agent.features.sys_ops.backup_service._scan_hedgedoc_uploads_inventory", return_value=inv_del_only), \
+                 patch("lite_agent.features.sys_ops.backup_service.subprocess.run", side_effect=fake_run), \
+                 patch("lite_agent.features.sys_ops.backup_service._HEDGEDOC_COMPOSE", os.path.join(tmp_root, "no_compose")):
+                res_del = _backup_hedgedoc(include_uploads=True, now=real_datetime(2027, 1, 3, 3, 0, 0), base_dir=tmp_root, backup_dir=backup_dir)
+            self.assertEqual(docker_tar_calls, [])
+            self.assertIn(_HEDGEDOC_UPLOADS_DELETE_ONLY_MARKER, {os.path.basename(p) for p in res_del})
+            meta_del = json.loads(open(next(p for p in res_del if p.endswith(_HEDGEDOC_UPLOADS_META_FILE)), "r", encoding="utf-8").read())
+            self.assertEqual(meta_del["mode"], "diff")
+            self.assertFalse(meta_del["has_tar"])
+            self.assertEqual(meta_del["deleted_files"], ["b.png"])
+
+    def test_bdpan_sync_dedup_skips_uploaded_parts_and_retries_only_failed_parts(self):
+        """验证持久化去重清单：已传分卷永久跳过、仅重试失败分卷、内容篡改时拒绝跳过"""
+        with tempfile.TemporaryDirectory() as tmp_root:
+            data_dir = os.path.join(tmp_root, "data")
+            backup_dir = os.path.join(tmp_root, "backup")
+            os.makedirs(data_dir, exist_ok=True)
+            os.makedirs(backup_dir, exist_ok=True)
+
+            p1 = os.path.join(backup_dir, "hedgedoc_uploads_20261214_030000.zip.part_001")
+            p2 = os.path.join(backup_dir, "hedgedoc_uploads_20261214_030000.zip.part_002")
+            p3 = os.path.join(backup_dir, "hedgedoc_uploads_20261214_030000.zip.part_003")
+            mf = os.path.join(backup_dir, "manifest_20261214_030000.json")
+            for p, content in ((p1, b"PART1-DATA"), (p2, b"PART2-DATA"), (p3, b"PART3-DATA"), (mf, b'{"batch_id":"20261214_030000"}')):
+                with open(p, "wb") as f:
+                    f.write(content)
+
+            state_file = os.path.join(data_dir, "hedgedoc_uploads_state.json")
+            _save_hedgedoc_uploads_pending(
+                state_file,
+                batch_id="20261214_030000",
+                mode="full",
+                inventory={"x.png": {"size": 30, "mtime": 100}},
+                archive_names=[os.path.basename(p1), os.path.basename(p2), os.path.basename(p3)],
+                changed_count=1,
+                deleted_files=[],
+            )
+
+            # Run 1: part_001 与 part_003 成功，part_002 失败
+            run1_uploads = []
+
+            def fake_run1(cmd, **kwargs):
+                res = MagicMock()
+                res.stdout = ""
+                res.stderr = ""
+                if cmd[1] == "ls" and "--json" in cmd:
+                    res.returncode = 0
+                    res.stdout = "[]"
+                elif cmd[1] == "ls" and len(cmd) == 3:
+                    res.returncode = 0
+                    res.stdout = "目录 0 B hedgedoc\n目录 0 B manifest\n"
+                elif cmd[1] == "upload":
+                    fname = os.path.basename(cmd[2])
+                    run1_uploads.append(fname)
+                    if fname.endswith("part_002"):
+                        res.returncode = 1
+                        res.stderr = "HTTP 504 Gateway Timeout"
+                    else:
+                        res.returncode = 0
+                else:
+                    res.returncode = 1
+                return res
+
+            with patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_root), \
+                 patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", os.path.join(data_dir, "bdpan.log")), \
+                 patch("subprocess.run", side_effect=fake_run1), \
+                 patch("time.sleep", return_value=None), \
+                 patch("shutil.which", return_value="/fake/bdpan"):
+                ok1, detail1 = _bdpan_sync_dir(backup_dir)
+
+            self.assertFalse(ok1)
+            self.assertIn("part_002", detail1)
+            # part_001 和 part_003 已立即落盘至去重清单，但 pending 尚未提交，manifest 未上传
+            reg_path = _get_bdpan_uploaded_registry_path(tmp_root)
+            reg1 = _load_bdpan_uploaded_registry(reg_path)
+            self.assertIn("lite-agent/hedgedoc/hedgedoc_uploads_20261214_030000.zip.part_001", reg1["files"])
+            self.assertIn("lite-agent/hedgedoc/hedgedoc_uploads_20261214_030000.zip.part_003", reg1["files"])
+            self.assertNotIn("lite-agent/hedgedoc/hedgedoc_uploads_20261214_030000.zip.part_002", reg1["files"])
+            self.assertNotIn("manifest_20261214_030000.json", run1_uploads)
+            self.assertIn("pending", _load_hedgedoc_uploads_state(state_file))
+
+            # Run 2: 仅重试失败的 part_002（part_001/part_003 零上传调用！），完成后提交基线并上传 manifest
+            run2_uploads = []
+
+            def fake_run2(cmd, **kwargs):
+                res = MagicMock()
+                res.stdout = ""
+                res.stderr = ""
+                if cmd[1] == "ls" and "--json" in cmd:
+                    res.returncode = 0
+                    res.stdout = "[]"
+                elif cmd[1] == "ls" and len(cmd) == 3:
+                    res.returncode = 0
+                    res.stdout = "目录 0 B hedgedoc\n目录 0 B manifest\n"
+                elif cmd[1] == "upload":
+                    run2_uploads.append(os.path.basename(cmd[2]))
+                    res.returncode = 0
+                else:
+                    res.returncode = 1
+                return res
+
+            with patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_root), \
+                 patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", os.path.join(data_dir, "bdpan.log")), \
+                 patch("subprocess.run", side_effect=fake_run2), \
+                 patch("time.sleep", return_value=None), \
+                 patch("shutil.which", return_value="/fake/bdpan"):
+                ok2, detail2 = _bdpan_sync_dir(backup_dir)
+
+            self.assertTrue(ok2)
+            self.assertEqual(run2_uploads, ["hedgedoc_uploads_20261214_030000.zip.part_002", "manifest_20261214_030000.json"])
+            self.assertIn("跳过 2 个", detail2)
+            st2 = _load_hedgedoc_uploads_state(state_file)
+            self.assertNotIn("pending", st2)
+            self.assertEqual(st2["baseline_batch_id"], "20261214_030000")
+            self.assertEqual(len(st2["chains"]), 1)
+
+            # Run 3: 全部已上传，再次运行应 0 次 upload
+            run3_uploads = []
+            with patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_root), \
+                 patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", os.path.join(data_dir, "bdpan.log")), \
+                 patch("subprocess.run", side_effect=lambda cmd, **kw: (run3_uploads.append(os.path.basename(cmd[2])) if cmd[1] == "upload" else None) or MagicMock(returncode=0 if (cmd[1] == "ls" and len(cmd) == 3) else 1, stdout="hedgedoc manifest" if cmd[1] == "ls" else "", stderr="")), \
+                 patch("time.sleep", return_value=None), \
+                 patch("shutil.which", return_value="/fake/bdpan"):
+                ok3, detail3 = _bdpan_sync_dir(backup_dir)
+            self.assertTrue(ok3)
+            self.assertEqual(run3_uploads, [])
+            self.assertIn("上传 0 个，跳过 4 个", detail3)
+
+            # Run 4: 若本地分卷内容改变（同等大小但 SHA-256 不同），即便远端 ls --json 返回同名等长文件，
+            # 也必须 Fail-Closed 拒绝跳过/补登/覆盖，阻断 manifest 发布与远端清理，且不篡改本地去重清单
+            orig_sha_p1 = _load_bdpan_uploaded_registry(reg_path)["files"][
+                "lite-agent/hedgedoc/hedgedoc_uploads_20261214_030000.zip.part_001"
+            ]["sha256"]
+            with open(p1, "wb") as f:
+                f.write(b"PART1-XATA")
+            run4_uploads = []
+            run4_rm_calls = []
+
+            def fake_run4(cmd, **kwargs):
+                res = MagicMock()
+                res.stderr = ""
+                if cmd[1] == "ls" and "--json" in cmd:
+                    res.returncode = 0
+                    res.stdout = json.dumps(
+                        [
+                            {"server_filename": os.path.basename(p1), "size": len(b"PART1-XATA"), "isdir": False},
+                            {"server_filename": os.path.basename(p2), "size": len(b"PART2-DATA"), "isdir": False},
+                            {"server_filename": os.path.basename(p3), "size": len(b"PART3-DATA"), "isdir": False},
+                        ]
+                    )
+                elif cmd[1] == "ls":
+                    res.returncode = 0
+                    res.stdout = "hedgedoc manifest\n"
+                elif cmd[1] == "upload":
+                    run4_uploads.append(os.path.basename(cmd[2]))
+                    res.returncode = 0
+                    res.stdout = "ok"
+                elif cmd[1] == "rm":
+                    run4_rm_calls.extend(cmd[3:])
+                    res.returncode = 0
+                    res.stdout = "ok"
+                else:
+                    res.returncode = 1
+                    res.stdout = ""
+                return res
+
+            with patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_root), \
+                 patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", os.path.join(data_dir, "bdpan.log")), \
+                 patch("subprocess.run", side_effect=fake_run4), \
+                 patch("time.sleep", return_value=None), \
+                 patch("shutil.which", return_value="/fake/bdpan"):
+                ok4, detail4 = _bdpan_sync_dir(backup_dir)
+            self.assertFalse(ok4)
+            self.assertIn("SHA-256", detail4)
+            self.assertEqual(run4_uploads, [])
+            self.assertEqual(run4_rm_calls, [])
+            # 去重清单仍保留原哈希，未被远端同名等长补登覆写
+            reg4 = _load_bdpan_uploaded_registry(reg_path)
+            self.assertEqual(
+                reg4["files"]["lite-agent/hedgedoc/hedgedoc_uploads_20261214_030000.zip.part_001"]["sha256"],
+                orig_sha_p1,
+            )
+
+    def test_bdpan_sync_remote_precheck_seeds_registry_for_existing_parts(self):
+        """验证首次升级场景：本地尚无去重清单时，通过 bdpan ls --json 识别远端已存在同大小分卷并补登跳过"""
+        with tempfile.TemporaryDirectory() as tmp_root:
+            data_dir = os.path.join(tmp_root, "data")
+            backup_dir = os.path.join(tmp_root, "backup")
+            os.makedirs(data_dir, exist_ok=True)
+            os.makedirs(backup_dir, exist_ok=True)
+
+            p1 = os.path.join(backup_dir, "hedgedoc_uploads_20261214_030000.zip.part_001")
+            p2 = os.path.join(backup_dir, "hedgedoc_uploads_20261214_030000.zip.part_002")
+            db_new = os.path.join(backup_dir, "hedgedoc_db_20261220_030000.zip")
+            with open(p1, "wb") as f:
+                f.write(b"A" * 1024)
+            with open(p2, "wb") as f:
+                f.write(b"B" * 2048)
+            with open(db_new, "wb") as f:
+                f.write(b"DB-DAILY")
+
+            uploaded = []
+
+            def fake_run(cmd, **kwargs):
+                res = MagicMock()
+                res.returncode = 0
+                res.stderr = ""
+                if cmd[1] == "ls" and "--json" in cmd:
+                    res.stdout = json.dumps(
+                        [
+                            {"server_filename": os.path.basename(p1), "size": 1024, "isdir": False},
+                            {"server_filename": os.path.basename(p2), "size": 2048, "isdir": False},
+                        ]
+                    )
+                elif cmd[1] == "ls":
+                    res.stdout = "目录 0 B hedgedoc\n"
+                elif cmd[1] == "upload":
+                    uploaded.append(os.path.basename(cmd[2]))
+                    res.stdout = "ok"
+                else:
+                    res.stdout = ""
+                return res
+
+            with patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_root), \
+                 patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", os.path.join(data_dir, "bdpan.log")), \
+                 patch("subprocess.run", side_effect=fake_run), \
+                 patch("time.sleep", return_value=None), \
+                 patch("shutil.which", return_value="/fake/bdpan"):
+                ok, detail = _bdpan_sync_dir(backup_dir)
+
+            self.assertTrue(ok)
+            self.assertEqual(uploaded, ["hedgedoc_db_20261220_030000.zip"])
+            self.assertIn("上传 1 个，跳过 2 个", detail)
+            reg = _load_bdpan_uploaded_registry(_get_bdpan_uploaded_registry_path(tmp_root))
+            self.assertEqual(reg["files"]["lite-agent/hedgedoc/hedgedoc_uploads_20261214_030000.zip.part_001"]["source"], "remote_exists")
+            self.assertEqual(reg["files"]["lite-agent/hedgedoc/hedgedoc_uploads_20261214_030000.zip.part_002"]["source"], "remote_exists")
+
+    def test_hedgedoc_local_recovery_chain_pruning_and_disk_safeguard(self):
+        """验证恢复链清理：旧版 v1 基线不被新增量误删、保留 2 套完整链、磁盘紧缺降级为 1 套、pending 全量不顶替旧链"""
+        with tempfile.TemporaryDirectory() as tmp_root:
+            data_dir = os.path.join(tmp_root, "data")
+            backup_dir = os.path.join(tmp_root, "backup")
+            os.makedirs(data_dir, exist_ok=True)
+            os.makedirs(backup_dir, exist_ok=True)
+            state_file = os.path.join(data_dir, "hedgedoc_uploads_state.json")
+
+            def _touch(name: str):
+                with open(os.path.join(backup_dir, name), "wb") as f:
+                    f.write(b"archive-data")
+
+            # 场景 A: 兼容旧版 v1 state（无 chains 字段），生成新增量后严禁误删 20261214 全量基线分卷
+            for n in (
+                "hedgedoc_uploads_20261214_030000.zip.part_001",
+                "hedgedoc_uploads_20261214_030000.zip.part_002",
+                "hedgedoc_uploads_diff_20261220_030000.zip",
+            ):
+                _touch(n)
+            with open(state_file, "w", encoding="utf-8") as sf:
+                json.dump(
+                    {
+                        "baseline_batch_id": "20261214_030000",
+                        "last_mode": "full",
+                        "last_batch_id": "20261214_030000",
+                        "files": {"a.png": {"size": 1, "mtime": 1}},
+                        "pending": {
+                            "batch_id": "20261220_030000",
+                            "mode": "diff",
+                            "baseline_batch_id": "20261214_030000",
+                            "archive_names": ["hedgedoc_uploads_diff_20261220_030000.zip"],
+                            "files": {"a.png": {"size": 1, "mtime": 1}, "b.png": {"size": 2, "mtime": 2}},
+                        },
+                    },
+                    sf,
+                )
+            res_a = _prune_hedgedoc_uploads_archives(backup_dir, state_file, keep_chains=2, min_free_gb=0.0)
+            self.assertEqual(res_a["deleted"], [])
+            for n in (
+                "hedgedoc_uploads_20261214_030000.zip.part_001",
+                "hedgedoc_uploads_20261214_030000.zip.part_002",
+                "hedgedoc_uploads_diff_20261220_030000.zip",
+            ):
+                self.assertTrue(os.path.isfile(os.path.join(backup_dir, n)))
+
+            # 场景 B: 3 套已提交完整链 (Oct, Nov, Dec) + 1 个未提交的 Jan 全量 pending
+            for n in (
+                "hedgedoc_uploads_20261001_030000.zip.part_001",
+                "hedgedoc_uploads_diff_20261015_030000.zip",
+                "hedgedoc_uploads_20261101_030000.zip.part_001",
+                "hedgedoc_uploads_diff_20261110_030000.zip",
+                "hedgedoc_uploads_20261201_030000.zip.part_001",
+                "hedgedoc_uploads_diff_20261205_030000.zip",
+                "hedgedoc_uploads_20270101_030000.zip.part_001",
+            ):
+                _touch(n)
+            # 清理场景 A 文件，专注测试 3 链 + pending
+            for n in (
+                "hedgedoc_uploads_20261214_030000.zip.part_001",
+                "hedgedoc_uploads_20261214_030000.zip.part_002",
+                "hedgedoc_uploads_diff_20261220_030000.zip",
+            ):
+                os.remove(os.path.join(backup_dir, n))
+
+            with open(state_file, "w", encoding="utf-8") as sf:
+                json.dump(
+                    {
+                        "schema_version": 2,
+                        "baseline_batch_id": "20261201_030000",
+                        "last_batch_id": "20261205_030000",
+                        "files": {},
+                        "chains": [
+                            {
+                                "baseline_batch_id": "20261001_030000",
+                                "full_archives": ["hedgedoc_uploads_20261001_030000.zip.part_001"],
+                                "diffs": [{"batch_id": "20261015_030000", "archive_names": ["hedgedoc_uploads_diff_20261015_030000.zip"]}],
+                            },
+                            {
+                                "baseline_batch_id": "20261101_030000",
+                                "full_archives": ["hedgedoc_uploads_20261101_030000.zip.part_001"],
+                                "diffs": [{"batch_id": "20261110_030000", "archive_names": ["hedgedoc_uploads_diff_20261110_030000.zip"]}],
+                            },
+                            {
+                                "baseline_batch_id": "20261201_030000",
+                                "full_archives": ["hedgedoc_uploads_20261201_030000.zip.part_001"],
+                                "diffs": [{"batch_id": "20261205_030000", "archive_names": ["hedgedoc_uploads_diff_20261205_030000.zip"]}],
+                            },
+                        ],
+                        "pending": {
+                            "batch_id": "20270101_030000",
+                            "mode": "full",
+                            "baseline_batch_id": "20270101_030000",
+                            "archive_names": ["hedgedoc_uploads_20270101_030000.zip.part_001"],
+                            "files": {},
+                        },
+                    },
+                    sf,
+                )
+
+            # 磁盘充裕 (50GB >= 10GB) -> 整链淘汰 Oct（基线+增量一起删），完整保留 Nov、Dec 与 pending Jan
+            fake_usage_high = MagicMock(free=50 * (1024 ** 3))
+            with patch("shutil.disk_usage", return_value=fake_usage_high):
+                res_b = _prune_hedgedoc_uploads_archives(backup_dir, state_file, keep_chains=2, min_free_gb=10.0)
+            self.assertEqual(
+                set(res_b["deleted"]),
+                {"hedgedoc_uploads_20261001_030000.zip.part_001", "hedgedoc_uploads_diff_20261015_030000.zip"},
+            )
+            self.assertTrue(os.path.isfile(os.path.join(backup_dir, "hedgedoc_uploads_20261101_030000.zip.part_001")))
+            self.assertTrue(os.path.isfile(os.path.join(backup_dir, "hedgedoc_uploads_20261201_030000.zip.part_001")))
+            self.assertTrue(os.path.isfile(os.path.join(backup_dir, "hedgedoc_uploads_20270101_030000.zip.part_001")))
+
+            # 场景 C: 磁盘紧缺 (5GB < 10GB) -> 降级为保留 1 套已提交完整链 (Dec) + pending (Jan)，整链淘汰 Nov
+            fake_usage_low = MagicMock(free=5 * (1024 ** 3))
+            with patch("shutil.disk_usage", return_value=fake_usage_low):
+                res_c = _prune_hedgedoc_uploads_archives(backup_dir, state_file, keep_chains=2, min_free_gb=10.0)
+            self.assertEqual(res_c["effective_keep_chains"], 1)
+            self.assertEqual(
+                set(res_c["deleted"]),
+                {"hedgedoc_uploads_20261101_030000.zip.part_001", "hedgedoc_uploads_diff_20261110_030000.zip"},
+            )
+            self.assertTrue(os.path.isfile(os.path.join(backup_dir, "hedgedoc_uploads_20261201_030000.zip.part_001")))
+            self.assertTrue(os.path.isfile(os.path.join(backup_dir, "hedgedoc_uploads_diff_20261205_030000.zip")))
+            self.assertTrue(os.path.isfile(os.path.join(backup_dir, "hedgedoc_uploads_20270101_030000.zip.part_001")))
+
+            # 场景 D: 未上传完的 pending 全量在次日运行时返回 pending_retry，不重复打包 2.4GB
+            with patch("lite_agent.features.sys_ops.backup_service._HEDGEDOC_COMPOSE", os.path.join(tmp_root, "no_compose")), \
+                 patch("lite_agent.features.sys_ops.backup_service.subprocess.run", side_effect=lambda cmd, **kw: MagicMock(returncode=0)):
+                res_retry = _backup_hedgedoc(include_uploads=True, now=real_datetime(2027, 1, 2, 3, 0, 0), base_dir=tmp_root, backup_dir=backup_dir)
+            self.assertIn(_HEDGEDOC_UPLOADS_PENDING_RETRY_MARKER, {os.path.basename(p) for p in res_retry})
+
+    def test_hedgedoc_remote_three_month_retention_preserves_chains_and_legacy(self):
+        """验证网盘 3 个月保留：删除 >90 天旧 DB 与过期整链，保留含近 90 天增量的整链及手工遗留 hedgedoc_full_*"""
+        with tempfile.TemporaryDirectory() as tmp_root:
+            state_file = os.path.join(tmp_root, "hedgedoc_uploads_state.json")
+            with open(state_file, "w", encoding="utf-8") as sf:
+                json.dump({"baseline_batch_id": "20261201_030000", "chains": []}, sf)
+
+            now_dt = real_datetime(2026, 12, 20, 3, 0, 0)  # cutoff = 2026-09-21
+            remote_items = [
+                # DB: 1 个过期 (>90d) + 7 个保留
+                {"server_filename": "hedgedoc_db_20260815_030000.zip", "size": 100, "isdir": False},
+                {"server_filename": "hedgedoc_db_20261001_030000.zip", "size": 100, "isdir": False},
+                {"server_filename": "hedgedoc_db_20261215_030000.zip", "size": 100, "isdir": False},
+                {"server_filename": "hedgedoc_db_20261216_030000.zip", "size": 100, "isdir": False},
+                {"server_filename": "hedgedoc_db_20261217_030000.zip", "size": 100, "isdir": False},
+                {"server_filename": "hedgedoc_db_20261218_030000.zip", "size": 100, "isdir": False},
+                {"server_filename": "hedgedoc_db_20261219_030000.zip", "size": 100, "isdir": False},
+                {"server_filename": "hedgedoc_db_20261220_030000.zip", "size": 100, "isdir": False},
+                # 链 1 (Aug): 整链均 >90 天且超出最近 3 条完整链 -> 整链删除
+                {"server_filename": "hedgedoc_uploads_20260801_030000.zip.part_001", "size": 400, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20260801_030000.zip.part_002", "size": 100, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_diff_20260810_030000.zip", "size": 50, "isdir": False},
+                # 链 2 (Sep): 全量 >90 天，但增量 2026-09-25 在 90 天内 -> 整链保留（绝不孤立删全量基线！）
+                {"server_filename": "hedgedoc_uploads_20260901_030000.zip.part_001", "size": 400, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20260901_030000.zip.part_002", "size": 100, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_diff_20260925_030000.zip", "size": 50, "isdir": False},
+                # 链 3 (Oct)、链 4 (Nov)、链 5 (Dec): 最近 3 条完整链（多卷末卷 < 首卷）-> 保留
+                {"server_filename": "hedgedoc_uploads_20261001_030000.zip.part_001", "size": 400, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20261001_030000.zip.part_002", "size": 100, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20261101_030000.zip.part_001", "size": 400, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20261101_030000.zip.part_002", "size": 100, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20261201_030000.zip.part_001", "size": 400, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20261201_030000.zip.part_002", "size": 100, "isdir": False},
+                # 历史手工全量 -> 绝不误删
+                {"server_filename": "hedgedoc_full_db_20260808_054004.zip", "size": 100, "isdir": False},
+                {"server_filename": "hedgedoc_full_uploads_20260808_054004_part_aa", "size": 100, "isdir": False},
+            ]
+
+            rm_calls = []
+
+            def fake_run(cmd, **kwargs):
+                res = MagicMock()
+                res.returncode = 0
+                res.stderr = ""
+                if cmd[1] == "ls":
+                    res.stdout = json.dumps(remote_items)
+                elif cmd[1] == "rm":
+                    rm_calls.extend(cmd[3:])
+                    res.stdout = "ok"
+                return res
+
+            with patch.dict(os.environ, {"DRILL_MODE": "0"}, clear=False), \
+                 patch("subprocess.run", side_effect=fake_run):
+                pruned = _prune_remote_hedgedoc_backups("/fake/bdpan", state_file=state_file, retention_days=90, now=now_dt)
+
+            self.assertFalse(pruned["skipped"])
+            self.assertEqual(
+                set(pruned["deleted"]),
+                {
+                    "hedgedoc_db_20260815_030000.zip",
+                    "hedgedoc_uploads_20260801_030000.zip.part_001",
+                    "hedgedoc_uploads_20260801_030000.zip.part_002",
+                    "hedgedoc_uploads_diff_20260810_030000.zip",
+                },
+            )
+            self.assertNotIn("lite-agent/hedgedoc/hedgedoc_uploads_20260901_030000.zip.part_001", rm_calls)
+            self.assertNotIn("lite-agent/hedgedoc/hedgedoc_full_db_20260808_054004.zip", rm_calls)
+
+            # DRILL_MODE=1 严禁执行任何远端 rm
+            rm_calls.clear()
+            with patch.dict(os.environ, {"DRILL_MODE": "1"}, clear=False), \
+                 patch("subprocess.run", side_effect=fake_run):
+                pruned_drill = _prune_remote_hedgedoc_backups("/fake/bdpan", state_file=state_file, retention_days=90, now=now_dt)
+            self.assertTrue(pruned_drill["skipped"])
+            self.assertEqual(rm_calls, [])
+
+    def test_restore_hedgedoc_uploads_chain_multipart_deletions_legacy_and_fail_closed(self):
+        """隔离恢复演练：多卷重组 + 增量覆盖 + 删除清单同步 + 旧版 /data 前缀兼容 + 断链/穿越 Fail-Closed"""
+        with tempfile.TemporaryDirectory() as tmp_root:
+            archive_dir = os.path.join(tmp_root, "archives")
+            os.makedirs(archive_dir, exist_ok=True)
+
+            def _make_tar_bytes(files_map: dict) -> bytes:
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                    for arcname, content in files_map.items():
+                        info = tarfile.TarInfo(name=arcname)
+                        info.size = len(content)
+                        info.mtime = 1700000000
+                        tf.addfile(info, io.BytesIO(content))
+                return buf.getvalue()
+
+            def _make_zip_file(zip_path: str, entries: dict) -> str:
+                with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    for name, data in entries.items():
+                        zf.writestr(name, data)
+                return zip_path
+
+            # 1) 全量基线 20261201_030000（故意模拟旧版 data/ 前缀并切分为多卷）
+            full_tar = _make_tar_bytes(
+                {
+                    "data/a.png": b"A-V1",
+                    "data/b.png": b"B-V1",
+                    "data/sub/c.pdf": b"C-V1",
+                    "data/del1.png": b"DEL1",
+                    "data/del2.png": b"DEL2",
+                }
+            )
+            full_zip = _make_zip_file(
+                os.path.join(archive_dir, "hedgedoc_uploads_20261201_030000.zip"),
+                {
+                    "hedgedoc_uploads.tar.gz": full_tar,
+                    "diff_manifest.json": json.dumps(
+                        {
+                            "batch_id": "20261201_030000",
+                            "mode": "full",
+                            "baseline_batch_id": None,
+                            "changed_count": 5,
+                            "deleted_files": [],
+                            "total_files": 5,
+                        }
+                    ).encode("utf-8"),
+                },
+            )
+            full_parts = _split_file_if_large(full_zip, chunk_size_bytes=max(128, os.path.getsize(full_zip) // 3))
+            self.assertGreaterEqual(len(full_parts), 3)
+
+            # 2) 增量 1 (20261202_030000): 修改 b.png + 新增 d.jpg + 删除 del1.png
+            diff1_tar = _make_tar_bytes({"./b.png": b"B-V2-MODIFIED", "./d.jpg": b"D-NEW"})
+            _make_zip_file(
+                os.path.join(archive_dir, "hedgedoc_uploads_diff_20261202_030000.zip"),
+                {
+                    "hedgedoc_uploads_diff.tar.gz": diff1_tar,
+                    "diff_manifest.json": json.dumps(
+                        {
+                            "schema_version": 2,
+                            "batch_id": "20261202_030000",
+                            "mode": "diff",
+                            "baseline_batch_id": "20261201_030000",
+                            "parent_batch_id": "20261201_030000",
+                            "has_tar": True,
+                            "tar_layout": "relative",
+                            "changed_count": 2,
+                            "deleted_files": ["del1.png"],
+                            "total_files": 5,
+                        }
+                    ).encode("utf-8"),
+                },
+            )
+
+            # 3) 增量 2 (20261203_030000): 仅删除 del2.png 与 sub/c.pdf（无 tar，仅 manifest）
+            _make_zip_file(
+                os.path.join(archive_dir, "hedgedoc_uploads_diff_20261203_030000.zip"),
+                {
+                    "diff_manifest.json": json.dumps(
+                        {
+                            "schema_version": 2,
+                            "batch_id": "20261203_030000",
+                            "mode": "diff",
+                            "baseline_batch_id": "20261201_030000",
+                            "parent_batch_id": "20261202_030000",
+                            "has_tar": False,
+                            "tar_layout": "relative",
+                            "changed_count": 0,
+                            "deleted_files": ["del2.png", "sub/c.pdf"],
+                            "total_files": 3,
+                        }
+                    ).encode("utf-8"),
+                },
+            )
+
+            # 验收 1: 完整恢复到最新（含多卷重组、legacy data/ 去前缀、覆盖修改、删除清单与空目录清理）
+            target_full = os.path.join(tmp_root, "restored_latest")
+            res = restore_hedgedoc_uploads_chain(archive_dir, target_full)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["baseline_batch_id"], "20261201_030000")
+            self.assertEqual(res["applied_diffs"], ["20261202_030000", "20261203_030000"])
+            self.assertEqual(res["restored_files_count"], 3)
+            self.assertEqual(res["deleted_applied_count"], 3)
+            self.assertEqual(open(os.path.join(target_full, "a.png"), "rb").read(), b"A-V1")
+            self.assertEqual(open(os.path.join(target_full, "b.png"), "rb").read(), b"B-V2-MODIFIED")
+            self.assertEqual(open(os.path.join(target_full, "d.jpg"), "rb").read(), b"D-NEW")
+            self.assertFalse(os.path.exists(os.path.join(target_full, "del1.png")))
+            self.assertFalse(os.path.exists(os.path.join(target_full, "del2.png")))
+            self.assertFalse(os.path.exists(os.path.join(target_full, "sub")))
+            self.assertFalse(os.path.exists(os.path.join(target_full, "data")))
+
+            # 验收 2: 时间点恢复 (up_to_batch_id=20261202_030000) 及 CLI 入口
+            target_pit = os.path.join(tmp_root, "restored_pit")
+            rc = _cli_main(["restore-hedgedoc-uploads", "--archive-dir", archive_dir, "--target-dir", target_pit, "--up-to-batch-id", "20261202_030000"])
+            self.assertEqual(rc, 0)
+            self.assertTrue(os.path.isfile(os.path.join(target_pit, "del2.png")))
+            self.assertTrue(os.path.isfile(os.path.join(target_pit, "sub", "c.pdf")))
+            self.assertFalse(os.path.exists(os.path.join(target_pit, "del1.png")))
+
+            # 验收 3: 非空目录默认拒绝覆盖
+            res_nonempty = restore_hedgedoc_uploads_chain(archive_dir, target_full)
+            self.assertFalse(res_nonempty["ok"])
+            self.assertIn("non-empty", res_nonempty["error"])
+
+            # 验收 4: 删除清单含路径穿越时 Fail-Closed
+            evil_dir = os.path.join(tmp_root, "evil_archives")
+            os.makedirs(evil_dir, exist_ok=True)
+            for p in full_parts:
+                with open(os.path.join(evil_dir, os.path.basename(p)), "wb") as dst, open(p, "rb") as src:
+                    dst.write(src.read())
+            _make_zip_file(
+                os.path.join(evil_dir, "hedgedoc_uploads_diff_20261202_030000.zip"),
+                {
+                    "diff_manifest.json": json.dumps(
+                        {
+                            "batch_id": "20261202_030000",
+                            "mode": "diff",
+                            "baseline_batch_id": "20261201_030000",
+                            "parent_batch_id": "20261201_030000",
+                            "has_tar": False,
+                            "deleted_files": ["../escape.txt"],
+                            "total_files": 5,
+                        }
+                    ).encode("utf-8"),
+                },
+            )
+            res_evil = restore_hedgedoc_uploads_chain(evil_dir, os.path.join(tmp_root, "restored_evil"))
+            self.assertFalse(res_evil["ok"])
+            self.assertIn("unsafe deleted_files", res_evil["error"])
+
+            # 验收 5: 缺失中间增量导致链条断裂 -> Fail-Closed
+            broken_chain_dir = os.path.join(tmp_root, "broken_chain")
+            os.makedirs(broken_chain_dir, exist_ok=True)
+            for p in full_parts:
+                with open(os.path.join(broken_chain_dir, os.path.basename(p)), "wb") as dst, open(p, "rb") as src:
+                    dst.write(src.read())
+            with open(os.path.join(archive_dir, "hedgedoc_uploads_diff_20261203_030000.zip"), "rb") as src, \
+                 open(os.path.join(broken_chain_dir, "hedgedoc_uploads_diff_20261203_030000.zip"), "wb") as dst:
+                dst.write(src.read())
+            res_broken = restore_hedgedoc_uploads_chain(broken_chain_dir, os.path.join(tmp_root, "restored_broken"))
+            self.assertFalse(res_broken["ok"])
+            self.assertIn("broken recovery chain", res_broken["error"])
+
+            # 验收 6: 缺失分卷 part_002 -> Fail-Closed
+            missing_part_dir = os.path.join(tmp_root, "missing_part")
+            os.makedirs(missing_part_dir, exist_ok=True)
+            for p in full_parts:
+                if p.endswith(".part_002"):
+                    continue
+                with open(os.path.join(missing_part_dir, os.path.basename(p)), "wb") as dst, open(p, "rb") as src:
+                    dst.write(src.read())
+            res_missing_part = restore_hedgedoc_uploads_chain(missing_part_dir, os.path.join(tmp_root, "restored_mp"))
+            self.assertFalse(res_missing_part["ok"])
+            self.assertIn("missing part_002", res_missing_part["error"])
+
+    def test_do_backup_end_to_end_hedgedoc_chain_and_restore_roundtrip(self):
+        """端到端串联：do_backup(全量->增量->仅删除增量) + _bdpan_sync_dir 去重提交 -> restore_hedgedoc_uploads_chain 真实还原"""
+        with tempfile.TemporaryDirectory() as tmp_root:
+            data_dir = os.path.join(tmp_root, "data")
+            backup_dir = os.path.join(tmp_root, "backup")
+            os.makedirs(data_dir, exist_ok=True)
+            os.makedirs(backup_dir, exist_ok=True)
+
+            def _make_real_tar(tar_path: str, files_map: dict) -> None:
+                with tarfile.open(tar_path, "w:gz") as tf:
+                    for arcname, content in files_map.items():
+                        info = tarfile.TarInfo(name=arcname)
+                        info.size = len(content)
+                        info.mtime = 1700000000
+                        tf.addfile(info, io.BytesIO(content))
+
+            def _run_real_zip(cmd, **kwargs):
+                if isinstance(cmd, list) and cmd and cmd[0] == "zip":
+                    zip_out = cmd[2]
+                    cwd = kwargs.get("cwd") or "."
+                    with zipfile.ZipFile(zip_out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                        for root, _, fnames in os.walk(cwd):
+                            for fn in sorted(fnames):
+                                full = os.path.join(root, fn)
+                                rel = os.path.relpath(full, cwd)
+                                zf.write(full, arcname=rel)
+                    return MagicMock(returncode=0, stdout="", stderr="")
+                return MagicMock(returncode=1, stdout="", stderr="unused")
+
+            uploaded_calls = []
+
+            def _fake_bdpan(cmd, **kwargs):
+                res = MagicMock()
+                res.stderr = ""
+                if cmd[1] == "ls" and "--json" in cmd:
+                    res.returncode = 0
+                    res.stdout = "[]"
+                elif cmd[1] == "ls" and len(cmd) == 3:
+                    res.returncode = 0
+                    res.stdout = "hedgedoc data manifest\n"
+                elif cmd[1] == "upload":
+                    uploaded_calls.append(os.path.basename(cmd[2]))
+                    res.returncode = 0
+                    res.stdout = "ok"
+                else:
+                    res.returncode = 1
+                    res.stdout = ""
+                return res
+
+            def _make_fake_hd_output(stage_name: str, *, mode: str, tar_files: dict, inv: dict, baseline_id=None, parent_id=None, deleted=None):
+                d = os.path.join(tmp_root, f"hedgedoc_backup_{stage_name}")
+                os.makedirs(d, exist_ok=True)
+                out = []
+                sql_p = os.path.join(d, "hedgedoc_db.sql")
+                with open(sql_p, "w", encoding="utf-8") as sf:
+                    sf.write("-- sql\n")
+                out.append(sql_p)
+                if mode == "full":
+                    tar_p = os.path.join(d, "hedgedoc_uploads.tar.gz")
+                    _make_real_tar(tar_p, tar_files)
+                    out.append(tar_p)
+                elif mode == "diff":
+                    if tar_files:
+                        tar_p = os.path.join(d, "hedgedoc_uploads_diff.tar.gz")
+                        _make_real_tar(tar_p, tar_files)
+                        out.append(tar_p)
+                    else:
+                        mk = os.path.join(d, _HEDGEDOC_UPLOADS_DELETE_ONLY_MARKER)
+                        open(mk, "w").write("delete_only\n")
+                        out.append(mk)
+                meta_p = os.path.join(d, _HEDGEDOC_UPLOADS_META_FILE)
+                with open(meta_p, "w", encoding="utf-8") as mf:
+                    json.dump(
+                        {
+                            "mode": mode,
+                            "has_tar": bool(tar_files),
+                            "tar_layout": "relative",
+                            "baseline_batch_id": baseline_id,
+                            "parent_batch_id": parent_id,
+                            "changed_count": len(tar_files),
+                            "deleted_files": list(deleted or []),
+                            "total_files": len(inv),
+                            "inventory": inv,
+                        },
+                        mf,
+                    )
+                out.append(meta_p)
+                return out
+
+            def _dt_cls(y, m, d):
+                class _FakeDT(real_datetime):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return cls(y, m, d, 3, 0, 0)
+
+                    @classmethod
+                    def today(cls):
+                        return cls(y, m, d, 3, 0, 0)
+                return _FakeDT
+
+            # Step 1 (2026-12-01): 全量基线 (a.png, b.png, old.png)
+            inv1 = {
+                "a.png": {"size": 2, "mtime": 1},
+                "b.png": {"size": 2, "mtime": 1},
+                "old.png": {"size": 3, "mtime": 1},
+            }
+            hd1 = _make_fake_hd_output("s1", mode="full", tar_files={"./a.png": b"A1", "./b.png": b"B1", "./old.png": b"OLD"}, inv=inv1)
+            with patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_root), \
+                 patch("lite_agent.features.sys_ops.backup_service._BILLING_DIR", os.path.join(tmp_root, "no_billing")), \
+                 patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", os.path.join(data_dir, "bdpan.log")), \
+                 patch("lite_agent.features.sys_ops.backup_service.datetime", _dt_cls(2026, 12, 1)), \
+                 patch("lite_agent.features.sys_ops.backup_service.subprocess.run", side_effect=_run_real_zip), \
+                 patch("lite_agent.features.sys_ops.backup_service._create_meili_dump", return_value=None), \
+                 patch("lite_agent.features.sys_ops.backup_service._backup_vaultwarden_bundle", return_value={"ok": False}), \
+                 patch("lite_agent.features.sys_ops.backup_service._create_encrypted_config_bundle", return_value={"ok": False, "skipped": True, "reason": "test"}), \
+                 patch("lite_agent.features.sys_ops.backup_service._backup_mongodb", return_value=None), \
+                 patch("lite_agent.features.sys_ops.backup_service._backup_halo", return_value=None), \
+                 patch("lite_agent.features.sys_ops.backup_service._backup_hedgedoc", return_value=hd1):
+                do_backup()
+
+            with patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_root), \
+                 patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", os.path.join(data_dir, "bdpan.log")), \
+                 patch("subprocess.run", side_effect=_fake_bdpan), \
+                 patch("time.sleep", return_value=None), \
+                 patch("shutil.which", return_value="/fake/bdpan"):
+                ok1, _ = _bdpan_sync_dir(backup_dir)
+            self.assertTrue(ok1)
+
+            # Step 2 (2026-12-02): 仅删除 old.png（0 新增，1 删除）
+            inv2 = {"a.png": {"size": 2, "mtime": 1}, "b.png": {"size": 2, "mtime": 1}}
+            hd2 = _make_fake_hd_output(
+                "s2", mode="diff", tar_files={}, inv=inv2,
+                baseline_id="20261201_030000", parent_id="20261201_030000", deleted=["old.png"],
+            )
+            uploaded_calls.clear()
+            with patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_root), \
+                 patch("lite_agent.features.sys_ops.backup_service._BILLING_DIR", os.path.join(tmp_root, "no_billing")), \
+                 patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", os.path.join(data_dir, "bdpan.log")), \
+                 patch("lite_agent.features.sys_ops.backup_service.datetime", _dt_cls(2026, 12, 2)), \
+                 patch("lite_agent.features.sys_ops.backup_service.subprocess.run", side_effect=_run_real_zip), \
+                 patch("lite_agent.features.sys_ops.backup_service._create_meili_dump", return_value=None), \
+                 patch("lite_agent.features.sys_ops.backup_service._backup_vaultwarden_bundle", return_value={"ok": False}), \
+                 patch("lite_agent.features.sys_ops.backup_service._create_encrypted_config_bundle", return_value={"ok": False, "skipped": True, "reason": "test"}), \
+                 patch("lite_agent.features.sys_ops.backup_service._backup_mongodb", return_value=None), \
+                 patch("lite_agent.features.sys_ops.backup_service._backup_halo", return_value=None), \
+                 patch("lite_agent.features.sys_ops.backup_service._backup_hedgedoc", return_value=hd2):
+                do_backup()
+
+            # 关键断言：生成 12-02 增量包后，12-01 全量基线包必须仍在本地！
+            self.assertTrue(os.path.isfile(os.path.join(backup_dir, "hedgedoc_uploads_20261201_030000.zip")))
+            self.assertTrue(os.path.isfile(os.path.join(backup_dir, "hedgedoc_uploads_diff_20261202_030000.zip")))
+
+            with patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_root), \
+                 patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", os.path.join(data_dir, "bdpan.log")), \
+                 patch("subprocess.run", side_effect=_fake_bdpan), \
+                 patch("time.sleep", return_value=None), \
+                 patch("shutil.which", return_value="/fake/bdpan"):
+                ok2, _ = _bdpan_sync_dir(backup_dir)
+            self.assertTrue(ok2)
+            # 关键断言：12-01 全量基线已被去重跳过，绝不重复上传！
+            self.assertNotIn("hedgedoc_uploads_20261201_030000.zip", uploaded_calls)
+            self.assertIn("hedgedoc_uploads_diff_20261202_030000.zip", uploaded_calls)
+
+            # Step 3: 用真实产出的 backup_dir 执行隔离恢复，old.png 应被同步删除
+            restore_dir = os.path.join(tmp_root, "restored_e2e")
+            r = restore_hedgedoc_uploads_chain(backup_dir, restore_dir)
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["restored_files_count"], 2)
+            self.assertEqual(r["deleted_applied_count"], 1)
+            self.assertTrue(os.path.isfile(os.path.join(restore_dir, "a.png")))
+            self.assertTrue(os.path.isfile(os.path.join(restore_dir, "b.png")))
+            self.assertFalse(os.path.exists(os.path.join(restore_dir, "old.png")))
+
+    def test_bdpan_sync_blocks_manifest_and_remote_prune_on_missing_pending_part_or_commit_error(self):
+        """P0 回归：pending 本地缺卷或状态提交异常时，严禁发布 manifest 与执行远端清理"""
+        with tempfile.TemporaryDirectory() as tmp_root:
+            data_dir = os.path.join(tmp_root, "data")
+            backup_dir = os.path.join(tmp_root, "backup")
+            os.makedirs(data_dir, exist_ok=True)
+            os.makedirs(backup_dir, exist_ok=True)
+
+            p1 = os.path.join(backup_dir, "hedgedoc_uploads_20261214_030000.zip.part_001")
+            mf = os.path.join(backup_dir, "manifest_20261214_030000.json")
+            with open(p1, "wb") as f:
+                f.write(b"PART1")
+            with open(mf, "w", encoding="utf-8") as f:
+                f.write('{"batch_id":"20261214_030000"}')
+
+            state_file = os.path.join(data_dir, "hedgedoc_uploads_state.json")
+            # pending 声明了 part_001 与 part_002，但本地缺失 part_002
+            _save_hedgedoc_uploads_pending(
+                state_file,
+                batch_id="20261214_030000",
+                mode="full",
+                inventory={"a.png": {"size": 5, "mtime": 1}},
+                archive_names=[
+                    "hedgedoc_uploads_20261214_030000.zip.part_001",
+                    "hedgedoc_uploads_20261214_030000.zip.part_002",
+                ],
+                changed_count=1,
+                deleted_files=[],
+            )
+
+            uploaded = []
+            rm_calls = []
+
+            def fake_run(cmd, **kwargs):
+                res = MagicMock()
+                res.returncode = 0
+                res.stderr = ""
+                if cmd[1] == "ls" and "--json" in cmd:
+                    res.stdout = json.dumps(
+                        [
+                            {"server_filename": "hedgedoc_db_20250101_030000.zip", "size": 10, "isdir": False},
+                        ]
+                    )
+                elif cmd[1] == "ls":
+                    res.stdout = "hedgedoc manifest\n"
+                elif cmd[1] == "upload":
+                    uploaded.append(os.path.basename(cmd[2]))
+                    res.stdout = "ok"
+                elif cmd[1] == "rm":
+                    rm_calls.extend(cmd[3:])
+                    res.stdout = "ok"
+                else:
+                    res.stdout = ""
+                return res
+
+            # Case A: pending 缺失本地 part_002 -> 必须失败且阻断 manifest 与远端清理
+            with patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_root), \
+                 patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", os.path.join(data_dir, "bdpan.log")), \
+                 patch("subprocess.run", side_effect=fake_run), \
+                 patch("time.sleep", return_value=None), \
+                 patch("shutil.which", return_value="/fake/bdpan"):
+                ok_a, detail_a = _bdpan_sync_dir(backup_dir)
+
+            self.assertFalse(ok_a)
+            self.assertIn("part_002", detail_a)
+            self.assertNotIn("manifest_20261214_030000.json", uploaded)
+            self.assertEqual(rm_calls, [])
+
+            # Case B: 补齐 part_002，但状态提交抛出异常 -> 同样必须失败且阻断 manifest 与远端清理
+            p2 = os.path.join(backup_dir, "hedgedoc_uploads_20261214_030000.zip.part_002")
+            with open(p2, "wb") as f:
+                f.write(b"PART2")
+            uploaded.clear()
+            rm_calls.clear()
+            with patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_root), \
+                 patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", os.path.join(data_dir, "bdpan.log")), \
+                 patch("lite_agent.features.sys_ops.backup_service._commit_hedgedoc_uploads_state", side_effect=OSError("disk full")), \
+                 patch("subprocess.run", side_effect=fake_run), \
+                 patch("time.sleep", return_value=None), \
+                 patch("shutil.which", return_value="/fake/bdpan"):
+                ok_b, detail_b = _bdpan_sync_dir(backup_dir)
+
+            self.assertFalse(ok_b)
+            self.assertIn("disk full", detail_b)
+            self.assertNotIn("manifest_20261214_030000.json", uploaded)
+            self.assertEqual(rm_calls, [])
+
+    def test_hedgedoc_remote_retention_does_not_count_incomplete_chains(self):
+        """P0 回归：远端缺卷、整块截断或未提交 pending 分卷不得计入最近 3 套完整恢复链，严禁挤掉有效历史基线"""
+        with tempfile.TemporaryDirectory() as tmp_root:
+            state_file = os.path.join(tmp_root, "hedgedoc_uploads_state.json")
+            with open(state_file, "w", encoding="utf-8") as sf:
+                json.dump(
+                    {
+                        "schema_version": 2,
+                        "baseline_batch_id": "20260901_030000",
+                        "chains": [
+                            {
+                                "baseline_batch_id": "20261215_030000",
+                                "full_archives": [
+                                    "hedgedoc_uploads_20261215_030000.zip.part_001",
+                                    "hedgedoc_uploads_20261215_030000.zip.part_002",
+                                ],
+                                "diffs": [],
+                            }
+                        ],
+                        "pending": {
+                            "batch_id": "20261218_030000",
+                            "mode": "full",
+                            "archive_names": ["hedgedoc_uploads_20261218_030000.zip.part_001"],
+                        },
+                    },
+                    sf,
+                )
+
+            now_dt = real_datetime(2026, 12, 20, 3, 0, 0)  # cutoff = 2026-09-21
+            chunk_sz = 400 * 1024 * 1024
+            remote_items = [
+                # 过期残缺废链 (Jun, 缺失 part_002 且 >90d) -> 可清理
+                {"server_filename": "hedgedoc_uploads_20260601_030000.zip.part_001", "size": chunk_sz, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20260601_030000.zip.part_003", "size": 500, "isdir": False},
+                # 3 套有效完整历史链 (Jul, Aug, Sep)，虽 >90d，但因后续链均不完整，3 套都必须保留！
+                {"server_filename": "hedgedoc_uploads_20260701_030000.zip.part_001", "size": chunk_sz, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20260701_030000.zip.part_002", "size": 500, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20260801_030000.zip.part_001", "size": chunk_sz, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20260801_030000.zip.part_002", "size": 500, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20260901_030000.zip.part_001", "size": chunk_sz, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20260901_030000.zip.part_002", "size": 500, "isdir": False},
+                # 残缺链 A (Dec 01): 缺 part_002 -> 不计入完整链
+                {"server_filename": "hedgedoc_uploads_20261201_030000.zip.part_001", "size": chunk_sz, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20261201_030000.zip.part_003", "size": 500, "isdir": False},
+                # 残缺链 B (Dec 05): 末卷恰好等于 400MiB 分卷上限（疑似截断未传完）-> 不计入完整链
+                {"server_filename": "hedgedoc_uploads_20261205_030000.zip.part_001", "size": chunk_sz, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20261205_030000.zip.part_002", "size": chunk_sz, "isdir": False},
+                # 残缺链 C (Dec 15): 本地 state 登记 2 卷但远端缺 part_002 -> 不计入完整链
+                {"server_filename": "hedgedoc_uploads_20261215_030000.zip.part_001", "size": 500, "isdir": False},
+                # 未提交 pending 链 (Dec 18) -> 不计入完整链且受保护不删
+                {"server_filename": "hedgedoc_uploads_20261218_030000.zip.part_001", "size": 500, "isdir": False},
+            ]
+
+            rm_calls = []
+
+            def fake_run(cmd, **kwargs):
+                res = MagicMock()
+                res.returncode = 0
+                res.stderr = ""
+                if cmd[1] == "ls":
+                    res.stdout = json.dumps(remote_items)
+                elif cmd[1] == "rm":
+                    rm_calls.extend(cmd[3:])
+                    res.stdout = "ok"
+                return res
+
+            with patch.dict(os.environ, {"DRILL_MODE": "0"}, clear=False), \
+                 patch("subprocess.run", side_effect=fake_run):
+                pruned = _prune_remote_hedgedoc_backups("/fake/bdpan", state_file=state_file, retention_days=90, now=now_dt)
+
+            self.assertFalse(pruned["skipped"])
+            # 仅清理 >90d 的残缺废链 Jun；3 套完整历史链 Jul/Aug/Sep 与近期链全部保住
+            self.assertEqual(
+                set(pruned["deleted"]),
+                {
+                    "hedgedoc_uploads_20260601_030000.zip.part_001",
+                    "hedgedoc_uploads_20260601_030000.zip.part_003",
+                },
+            )
+            for must_keep in (
+                "lite-agent/hedgedoc/hedgedoc_uploads_20260701_030000.zip.part_001",
+                "lite-agent/hedgedoc/hedgedoc_uploads_20260801_030000.zip.part_001",
+                "lite-agent/hedgedoc/hedgedoc_uploads_20260901_030000.zip.part_001",
+                "lite-agent/hedgedoc/hedgedoc_uploads_20261218_030000.zip.part_001",
+            ):
+                self.assertNotIn(must_keep, rm_calls)
+
+    def test_restore_preserves_target_on_count_mismatch_and_rejects_incomplete_diff_manifests(self):
+        """P0+P1 回归：总数校验失败绝不清空既有 target_dir；缺失 parent_batch_id/baseline_batch_id/必要增量 tar 一律 Fail-Closed"""
+        with tempfile.TemporaryDirectory() as tmp_root:
+            def _make_tar_bytes(files_map: dict) -> bytes:
+                buf = io.BytesIO()
+                with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                    for arcname, content in files_map.items():
+                        info = tarfile.TarInfo(name=arcname)
+                        info.size = len(content)
+                        info.mtime = 1700000000
+                        tf.addfile(info, io.BytesIO(content))
+                return buf.getvalue()
+
+            def _make_zip(zip_path: str, entries: dict) -> None:
+                with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                    for name, data in entries.items():
+                        zf.writestr(name, data)
+
+            # Case 1 (P0): target_dir 已有数据且 overwrite=True，当 total_files 校验失败时绝不能清空原数据
+            arch_mismatch = os.path.join(tmp_root, "arch_mismatch")
+            os.makedirs(arch_mismatch, exist_ok=True)
+            _make_zip(
+                os.path.join(arch_mismatch, "hedgedoc_uploads_20261201_030000.zip"),
+                {
+                    "hedgedoc_uploads.tar.gz": _make_tar_bytes({"./a.png": b"A"}),
+                    "diff_manifest.json": json.dumps(
+                        {
+                            "schema_version": 2,
+                            "batch_id": "20261201_030000",
+                            "mode": "full",
+                            "baseline_batch_id": "20261201_030000",
+                            "tar_layout": "relative",
+                            "total_files": 999,
+                        }
+                    ).encode("utf-8"),
+                },
+            )
+            precious_target = os.path.join(tmp_root, "precious_target")
+            os.makedirs(precious_target, exist_ok=True)
+            precious_file = os.path.join(precious_target, "keep_me.png")
+            with open(precious_file, "wb") as pf:
+                pf.write(b"ORIGINAL-DATA-MUST-SURVIVE")
+
+            res_mm = restore_hedgedoc_uploads_chain(arch_mismatch, precious_target, overwrite=True)
+            self.assertFalse(res_mm["ok"])
+            self.assertIn("mismatch", res_mm["error"])
+            self.assertTrue(os.path.isfile(precious_file))
+            self.assertEqual(open(precious_file, "rb").read(), b"ORIGINAL-DATA-MUST-SURVIVE")
+
+            # 准备共用合法全量基线
+            def _seed_base(d: str) -> None:
+                os.makedirs(d, exist_ok=True)
+                _make_zip(
+                    os.path.join(d, "hedgedoc_uploads_20261201_030000.zip"),
+                    {
+                        "hedgedoc_uploads.tar.gz": _make_tar_bytes({"./a.png": b"A"}),
+                        "diff_manifest.json": json.dumps(
+                            {
+                                "schema_version": 2,
+                                "batch_id": "20261201_030000",
+                                "mode": "full",
+                                "baseline_batch_id": "20261201_030000",
+                                "tar_layout": "relative",
+                                "total_files": 1,
+                            }
+                        ).encode("utf-8"),
+                    },
+                )
+
+            # Case 2 (P1): 增量包缺失 parent_batch_id -> Fail-Closed
+            arch_no_parent = os.path.join(tmp_root, "arch_no_parent")
+            _seed_base(arch_no_parent)
+            _make_zip(
+                os.path.join(arch_no_parent, "hedgedoc_uploads_diff_20261202_030000.zip"),
+                {
+                    "diff_manifest.json": json.dumps(
+                        {
+                            "schema_version": 2,
+                            "batch_id": "20261202_030000",
+                            "mode": "diff",
+                            "baseline_batch_id": "20261201_030000",
+                            "has_tar": False,
+                            "changed_count": 0,
+                            "deleted_files": [],
+                            "total_files": 1,
+                        }
+                    ).encode("utf-8"),
+                },
+            )
+            res_np = restore_hedgedoc_uploads_chain(arch_no_parent, os.path.join(tmp_root, "out_np"))
+            self.assertFalse(res_np["ok"])
+            self.assertIn("missing required parent_batch_id", res_np["error"])
+
+            # Case 3 (P1): 增量包未显式声明 has_tar=False 且缺失 hedgedoc_uploads_diff.tar.gz（即使 changed_count=0）-> Fail-Closed
+            arch_no_tar = os.path.join(tmp_root, "arch_no_tar")
+            _seed_base(arch_no_tar)
+            _make_zip(
+                os.path.join(arch_no_tar, "hedgedoc_uploads_diff_20261202_030000.zip"),
+                {
+                    "diff_manifest.json": json.dumps(
+                        {
+                            "schema_version": 2,
+                            "batch_id": "20261202_030000",
+                            "mode": "diff",
+                            "baseline_batch_id": "20261201_030000",
+                            "parent_batch_id": "20261201_030000",
+                            "changed_count": 0,
+                            "deleted_files": [],
+                            "total_files": 1,
+                        }
+                    ).encode("utf-8"),
+                },
+            )
+            res_nt = restore_hedgedoc_uploads_chain(arch_no_tar, os.path.join(tmp_root, "out_nt"))
+            self.assertFalse(res_nt["ok"])
+            self.assertIn("hedgedoc_uploads_diff.tar.gz missing", res_nt["error"])
+
+            # Case 4 (P1): 增量包声明 has_tar=False 但 changed_count > 0（自相矛盾）-> Fail-Closed
+            arch_contradict = os.path.join(tmp_root, "arch_contradict")
+            _seed_base(arch_contradict)
+            _make_zip(
+                os.path.join(arch_contradict, "hedgedoc_uploads_diff_20261202_030000.zip"),
+                {
+                    "diff_manifest.json": json.dumps(
+                        {
+                            "schema_version": 2,
+                            "batch_id": "20261202_030000",
+                            "mode": "diff",
+                            "baseline_batch_id": "20261201_030000",
+                            "parent_batch_id": "20261201_030000",
+                            "has_tar": False,
+                            "changed_count": 2,
+                            "deleted_files": [],
+                            "total_files": 3,
+                        }
+                    ).encode("utf-8"),
+                },
+            )
+            res_ct = restore_hedgedoc_uploads_chain(arch_contradict, os.path.join(tmp_root, "out_ct"))
+            self.assertFalse(res_ct["ok"])
+            self.assertIn("inconsistent diff_manifest", res_ct["error"])
+
+    def test_restore_overwrite_fault_injection_preserves_original_files_on_move_failure(self):
+        """P0 故障注入回归：overwrite 暂存旧文件途中失败、或移入新文件途中失败，均自动回滚且零原文件丢失"""
+        import shutil as real_shutil
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            archive_dir = os.path.join(tmp_root, "archives")
+            os.makedirs(archive_dir, exist_ok=True)
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                for arcname, content in (("./new_1.png", b"NEW-1"), ("./new_2.png", b"NEW-2")):
+                    info = tarfile.TarInfo(name=arcname)
+                    info.size = len(content)
+                    info.mtime = 1700000000
+                    tf.addfile(info, io.BytesIO(content))
+            with zipfile.ZipFile(
+                os.path.join(archive_dir, "hedgedoc_uploads_20261201_030000.zip"),
+                "w",
+                compression=zipfile.ZIP_DEFLATED,
+            ) as zf:
+                zf.writestr("hedgedoc_uploads.tar.gz", buf.getvalue())
+                zf.writestr(
+                    "diff_manifest.json",
+                    json.dumps(
+                        {
+                            "schema_version": 2,
+                            "batch_id": "20261201_030000",
+                            "mode": "full",
+                            "baseline_batch_id": "20261201_030000",
+                            "tar_layout": "relative",
+                            "total_files": 2,
+                        }
+                    ),
+                )
+
+            # 故障注入 A：暂存旧文件（target -> prev_target_backup）第 2 个文件移动失败
+            target_a = os.path.join(tmp_root, "target_a")
+            os.makedirs(target_a, exist_ok=True)
+            with open(os.path.join(target_a, "orig_1.png"), "wb") as f:
+                f.write(b"ORIG-1")
+            with open(os.path.join(target_a, "orig_2.png"), "wb") as f:
+                f.write(b"ORIG-2")
+
+            real_move = real_shutil.move
+            move_calls_a = 0
+
+            def fail_second_backup_move(src, dst, *args, **kwargs):
+                nonlocal move_calls_a
+                move_calls_a += 1
+                if move_calls_a == 2 and os.path.basename(src) == "orig_2.png":
+                    raise OSError("simulated disk error on 2nd backup move")
+                return real_move(src, dst, *args, **kwargs)
+
+            with patch("shutil.move", side_effect=fail_second_backup_move):
+                res_a = restore_hedgedoc_uploads_chain(archive_dir, target_a, overwrite=True)
+
+            self.assertFalse(res_a["ok"])
+            self.assertIn("simulated disk error", res_a["error"])
+            self.assertEqual(open(os.path.join(target_a, "orig_1.png"), "rb").read(), b"ORIG-1")
+            self.assertEqual(open(os.path.join(target_a, "orig_2.png"), "rb").read(), b"ORIG-2")
+            self.assertEqual(sorted(os.listdir(target_a)), ["orig_1.png", "orig_2.png"])
+
+            # 故障注入 B：旧文件全部暂存完毕，移入新文件（stage -> target）第 2 个文件失败
+            target_b = os.path.join(tmp_root, "target_b")
+            os.makedirs(target_b, exist_ok=True)
+            with open(os.path.join(target_b, "orig_1.png"), "wb") as f:
+                f.write(b"ORIG-B1")
+            with open(os.path.join(target_b, "orig_2.png"), "wb") as f:
+                f.write(b"ORIG-B2")
+
+            def fail_second_apply_move(src, dst, *args, **kwargs):
+                if os.path.basename(src) == "new_2.png":
+                    raise OSError("simulated error applying new_2")
+                return real_move(src, dst, *args, **kwargs)
+
+            with patch("shutil.move", side_effect=fail_second_apply_move):
+                res_b = restore_hedgedoc_uploads_chain(archive_dir, target_b, overwrite=True)
+
+            self.assertFalse(res_b["ok"])
+            self.assertIn("simulated error applying new_2", res_b["error"])
+            self.assertEqual(open(os.path.join(target_b, "orig_1.png"), "rb").read(), b"ORIG-B1")
+            self.assertEqual(open(os.path.join(target_b, "orig_2.png"), "rb").read(), b"ORIG-B2")
+            self.assertEqual(sorted(os.listdir(target_b)), ["orig_1.png", "orig_2.png"])
+
+    def test_bdpan_sync_absent_file_remote_size_mismatch_fails_closed(self):
+        """P0 回归：未登记文件在远端已存在同名但大小不一致时，严禁自动重命名上传或错误登记成功"""
+        with tempfile.TemporaryDirectory() as tmp_root:
+            data_dir = os.path.join(tmp_root, "data")
+            backup_dir = os.path.join(tmp_root, "backup")
+            os.makedirs(data_dir, exist_ok=True)
+            os.makedirs(backup_dir, exist_ok=True)
+
+            p1 = os.path.join(backup_dir, "hedgedoc_uploads_20261214_030000.zip.part_001")
+            mf = os.path.join(backup_dir, "manifest_20261214_030000.json")
+            with open(p1, "wb") as f:
+                f.write(b"LOCAL-10B!")
+            with open(mf, "w", encoding="utf-8") as f:
+                f.write('{"batch_id":"20261214_030000"}')
+
+            upload_calls = []
+            rm_calls = []
+
+            def fake_run(cmd, **kwargs):
+                res = MagicMock()
+                res.returncode = 0
+                res.stderr = ""
+                if cmd[1] == "ls" and "--json" in cmd:
+                    res.stdout = json.dumps(
+                        [{"server_filename": os.path.basename(p1), "size": 99999, "isdir": False}]
+                    )
+                elif cmd[1] == "ls":
+                    res.stdout = "hedgedoc manifest\n"
+                elif cmd[1] == "upload":
+                    upload_calls.append(os.path.basename(cmd[2]))
+                    res.stdout = "ok"
+                elif cmd[1] == "rm":
+                    rm_calls.extend(cmd[3:])
+                    res.stdout = "ok"
+                else:
+                    res.stdout = ""
+                return res
+
+            with patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_root), \
+                 patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", os.path.join(data_dir, "bdpan.log")), \
+                 patch("subprocess.run", side_effect=fake_run), \
+                 patch("time.sleep", return_value=None), \
+                 patch("shutil.which", return_value="/fake/bdpan"):
+                ok, detail = _bdpan_sync_dir(backup_dir)
+
+            self.assertFalse(ok)
+            self.assertIn("大小不一致", detail)
+            self.assertEqual(upload_calls, [])
+            self.assertEqual(rm_calls, [])
+            reg = _load_bdpan_uploaded_registry(_get_bdpan_uploaded_registry_path(tmp_root))
+            self.assertEqual(reg["files"], {})
+
+    def test_hedgedoc_remote_retention_preserves_exact_chunk_multiple_and_legacy_chunk_size(self):
+        """P0 回归：历史完整分卷末卷恰好等于分卷上限或旧分卷阈值大于当前阈值时，绝不误删"""
+        with tempfile.TemporaryDirectory() as tmp_root:
+            state_file = os.path.join(tmp_root, "hedgedoc_uploads_state.json")
+            with open(state_file, "w", encoding="utf-8") as sf:
+                json.dump({"schema_version": 2, "baseline_batch_id": "20260901_030000", "chains": []}, sf)
+
+            now_dt = real_datetime(2026, 12, 20, 3, 0, 0)  # cutoff = 2026-09-21
+            chunk_400 = 400 * 1024 * 1024
+            chunk_500 = 500 * 1024 * 1024
+
+            # 场景 A: 仅有 3 条历史链 (>90d)，其中最老的 Jul 末卷恰好等于 400MiB（整除分卷），Aug 使用旧 500MiB 阈值且末卷 450MiB (> 当前 400MiB 但 < 其首卷 500MiB)
+            remote_a = [
+                {"server_filename": "hedgedoc_uploads_20260701_030000.zip.part_001", "size": chunk_400, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20260701_030000.zip.part_002", "size": chunk_400, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20260801_030000.zip.part_001", "size": chunk_500, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20260801_030000.zip.part_002", "size": 450 * 1024 * 1024, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20260901_030000.zip.part_001", "size": chunk_400, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20260901_030000.zip.part_002", "size": 100 * 1024 * 1024, "isdir": False},
+            ]
+            rm_a = []
+
+            def fake_run_a(cmd, **kwargs):
+                res = MagicMock(returncode=0, stderr="")
+                if cmd[1] == "ls":
+                    res.stdout = json.dumps(remote_a)
+                elif cmd[1] == "rm":
+                    rm_a.extend(cmd[3:])
+                    res.stdout = "ok"
+                return res
+
+            with patch.dict(os.environ, {"DRILL_MODE": "0"}, clear=False), \
+                 patch("subprocess.run", side_effect=fake_run_a):
+                pruned_a = _prune_remote_hedgedoc_backups("/fake/bdpan", state_file=state_file, retention_days=90, now=now_dt)
+
+            self.assertFalse(pruned_a["skipped"])
+            self.assertEqual(pruned_a["deleted"], [])
+            self.assertEqual(rm_a, [])
+
+            # 场景 B: 当存在 >=3 套更新的已确认完整链 (Aug, Sep, Oct) 且 May 整除链 >90d 时，May 才可按 3 个月策略清理
+            remote_b = [
+                {"server_filename": "hedgedoc_uploads_20260501_030000.zip.part_001", "size": chunk_400, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20260501_030000.zip.part_002", "size": chunk_400, "isdir": False},
+                *remote_a,
+                {"server_filename": "hedgedoc_uploads_20261001_030000.zip.part_001", "size": chunk_400, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20261001_030000.zip.part_002", "size": 100 * 1024 * 1024, "isdir": False},
+            ]
+            rm_b = []
+
+            def fake_run_b(cmd, **kwargs):
+                res = MagicMock(returncode=0, stderr="")
+                if cmd[1] == "ls":
+                    res.stdout = json.dumps(remote_b)
+                elif cmd[1] == "rm":
+                    rm_b.extend(cmd[3:])
+                    res.stdout = "ok"
+                return res
+
+            with patch.dict(os.environ, {"DRILL_MODE": "0"}, clear=False), \
+                 patch("subprocess.run", side_effect=fake_run_b):
+                pruned_b = _prune_remote_hedgedoc_backups("/fake/bdpan", state_file=state_file, retention_days=90, now=now_dt)
+
+            # Aug/Sep/Oct 是 3 套更新完整链 -> 过期 May 与过期 Jul 均可淘汰，Aug/Sep/Oct 完整保留
+            self.assertIn("hedgedoc_uploads_20260501_030000.zip.part_001", pruned_b["deleted"])
+            self.assertNotIn("hedgedoc_uploads_20260801_030000.zip.part_001", pruned_b["deleted"])
+            self.assertNotIn("hedgedoc_uploads_20260901_030000.zip.part_001", pruned_b["deleted"])
+            self.assertNotIn("hedgedoc_uploads_20261001_030000.zip.part_001", pruned_b["deleted"])
+
+    def test_corrupted_state_and_registry_files_fail_closed(self):
+        """P1 回归：状态文件或去重清单损坏/不可读时必须 Fail-Closed，严禁静默视为空状态绕过校验或误删活跃链"""
+        with tempfile.TemporaryDirectory() as tmp_root:
+            data_dir = os.path.join(tmp_root, "data")
+            backup_dir = os.path.join(tmp_root, "backup")
+            os.makedirs(data_dir, exist_ok=True)
+            os.makedirs(backup_dir, exist_ok=True)
+
+            state_file = os.path.join(data_dir, "hedgedoc_uploads_state.json")
+            with open(state_file, "w", encoding="utf-8") as sf:
+                sf.write("{corrupted-json")
+
+            p1 = os.path.join(backup_dir, "hedgedoc_uploads_20261214_030000.zip.part_001")
+            mf = os.path.join(backup_dir, "manifest_20261214_030000.json")
+            with open(p1, "wb") as f:
+                f.write(b"DATA")
+            with open(mf, "w", encoding="utf-8") as f:
+                f.write('{"batch_id":"20261214_030000"}')
+
+            # 1) 直接读取损坏状态必须抛异常
+            with self.assertRaises(RuntimeError):
+                _load_hedgedoc_uploads_state(state_file)
+
+            # 2) 本地恢复链清理遇损坏状态必须 Fail-Closed（0 删除）
+            local_prune = _prune_hedgedoc_uploads_archives(backup_dir, state_file)
+            self.assertEqual(local_prune["deleted"], [])
+            self.assertIn("error", local_prune)
+            self.assertTrue(os.path.isfile(p1))
+
+            # 3) 远端清理遇损坏状态必须 Fail-Closed（0 次 rm）
+            rm_calls = []
+
+            def fake_run(cmd, **kwargs):
+                res = MagicMock(returncode=0, stderr="")
+                if cmd[1] == "ls" and "--json" in cmd:
+                    res.stdout = json.dumps(
+                        [{"server_filename": "hedgedoc_db_20250101_030000.zip", "size": 100, "isdir": False}]
+                    )
+                elif cmd[1] == "ls":
+                    res.stdout = "hedgedoc manifest\n"
+                elif cmd[1] == "rm":
+                    rm_calls.extend(cmd[3:])
+                    res.stdout = "ok"
+                else:
+                    res.stdout = "ok"
+                return res
+
+            with patch.dict(os.environ, {"DRILL_MODE": "0"}, clear=False), \
+                 patch("subprocess.run", side_effect=fake_run):
+                remote_prune = _prune_remote_hedgedoc_backups("/fake/bdpan", state_file=state_file)
+            self.assertTrue(remote_prune["skipped"])
+            self.assertIn("error", remote_prune)
+            self.assertEqual(rm_calls, [])
+
+            # 4) _bdpan_sync_dir 遇损坏状态必须阻断 manifest 发布与远端清理
+            uploaded = []
+
+            def fake_sync(cmd, **kwargs):
+                if cmd[1] == "upload":
+                    uploaded.append(os.path.basename(cmd[2]))
+                return fake_run(cmd, **kwargs)
+
+            with patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_root), \
+                 patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", os.path.join(data_dir, "bdpan.log")), \
+                 patch("subprocess.run", side_effect=fake_sync), \
+                 patch("time.sleep", return_value=None), \
+                 patch("shutil.which", return_value="/fake/bdpan"):
+                ok_s, detail_s = _bdpan_sync_dir(backup_dir)
+            self.assertFalse(ok_s)
+            self.assertIn("损坏", detail_s)
+            self.assertNotIn("manifest_20261214_030000.json", uploaded)
+            self.assertEqual(rm_calls, [])
+
+            # 5) _backup_hedgedoc 遇损坏状态必须拒绝覆写且不降级触发全量打包
+            tar_called = False
+
+            def fake_hd_run(cmd, **kwargs):
+                nonlocal tar_called
+                if "tar" in cmd:
+                    tar_called = True
+                return MagicMock(returncode=0, stdout="", stderr="")
+
+            with patch("lite_agent.features.sys_ops.backup_service._HEDGEDOC_COMPOSE", os.path.join(tmp_root, "no_compose")), \
+                 patch("lite_agent.features.sys_ops.backup_service.subprocess.run", side_effect=fake_hd_run):
+                _backup_hedgedoc(include_uploads=True, base_dir=tmp_root, backup_dir=backup_dir)
+            self.assertFalse(tar_called)
+            self.assertEqual(open(state_file, "r", encoding="utf-8").read(), "{corrupted-json")
+
+            # 6) 损坏的 bdpan_uploaded_files.json 也必须 Fail-Closed 中止同步（0 次 upload / 0 次 rm）
+            os.remove(state_file)
+            reg_path = _get_bdpan_uploaded_registry_path(tmp_root)
+            with open(reg_path, "w", encoding="utf-8") as rf:
+                rf.write("{bad-registry")
+            uploaded.clear()
+            rm_calls.clear()
+            with patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_root), \
+                 patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", os.path.join(data_dir, "bdpan.log")), \
+                 patch("subprocess.run", side_effect=fake_sync), \
+                 patch("time.sleep", return_value=None), \
+                 patch("shutil.which", return_value="/fake/bdpan"):
+                ok_r, detail_r = _bdpan_sync_dir(backup_dir)
+            self.assertFalse(ok_r)
+            self.assertIn("损坏", detail_r)
+            self.assertEqual(uploaded, [])
+            self.assertEqual(rm_calls, [])
+
+    def test_hedgedoc_remote_retention_rejects_three_solitary_part001_evicting_valid_baseline(self):
+        """三次复核 P0 回归：三个未经权威清单确认的孤立 part_001（即使体积小于分卷上限）绝不得计为完整链挤掉唯一有效历史基线"""
+        with tempfile.TemporaryDirectory() as tmp_root:
+            state_file = os.path.join(tmp_root, "hedgedoc_uploads_state.json")
+            with open(state_file, "w", encoding="utf-8") as sf:
+                json.dump({"schema_version": 2, "baseline_batch_id": "20261220_030000", "chains": []}, sf)
+
+            now_dt = real_datetime(2026, 12, 20, 3, 0, 0)  # cutoff = 2026-09-21
+            remote_items = [
+                # 唯一有效历史完整基线 (>90d，2 卷完整)
+                {"server_filename": "hedgedoc_uploads_20260701_030000.zip.part_001", "size": 400 * 1024 * 1024, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20260701_030000.zip.part_002", "size": 120 * 1024 * 1024, "isdir": False},
+                # 3 个近期孤立 part_001（体积均 < 400MiB，且不在本地权威 chains 中）
+                {"server_filename": "hedgedoc_uploads_20261001_030000.zip.part_001", "size": 100 * 1024 * 1024, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20261101_030000.zip.part_001", "size": 100 * 1024 * 1024, "isdir": False},
+                {"server_filename": "hedgedoc_uploads_20261201_030000.zip.part_001", "size": 100 * 1024 * 1024, "isdir": False},
+            ]
+            rm_calls = []
+
+            def fake_run(cmd, **kwargs):
+                res = MagicMock(returncode=0, stderr="")
+                if cmd[1] == "ls":
+                    res.stdout = json.dumps(remote_items)
+                elif cmd[1] == "rm":
+                    rm_calls.extend(cmd[3:])
+                    res.stdout = "ok"
+                return res
+
+            with patch.dict(os.environ, {"DRILL_MODE": "0"}, clear=False), \
+                 patch("subprocess.run", side_effect=fake_run):
+                pruned = _prune_remote_hedgedoc_backups("/fake/bdpan", state_file=state_file, retention_days=90, now=now_dt)
+
+            self.assertFalse(pruned["skipped"])
+            self.assertEqual(pruned["deleted"], [])
+            self.assertEqual(rm_calls, [])
+
+    def test_bdpan_sync_blocks_blind_upload_when_remote_ls_fails_timeout_or_504(self):
+        """三次复核 P0 回归：bdpan ls --json 超时或返回 HTTP 504 时严禁盲传，阻断 manifest 与远端清理"""
+        for label, ls_mode in (("timeout", "timeout"), ("http_504", "504")):
+            with self.subTest(ls_mode=ls_mode), tempfile.TemporaryDirectory() as tmp_root:
+                data_dir = os.path.join(tmp_root, "data")
+                backup_dir = os.path.join(tmp_root, "backup")
+                os.makedirs(data_dir, exist_ok=True)
+                os.makedirs(backup_dir, exist_ok=True)
+
+                p1 = os.path.join(backup_dir, "hedgedoc_uploads_20261214_030000.zip.part_001")
+                mf = os.path.join(backup_dir, "manifest_20261214_030000.json")
+                with open(p1, "wb") as f:
+                    f.write(b"DATA-1")
+                with open(mf, "w", encoding="utf-8") as f:
+                    f.write('{"batch_id":"20261214_030000"}')
+
+                upload_calls = []
+                rm_calls = []
+
+                def fake_run(cmd, **kwargs):
+                    if cmd[1] == "ls" and "--json" in cmd:
+                        if ls_mode == "timeout":
+                            raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
+                        return MagicMock(returncode=1, stdout="", stderr="HTTP 504 Gateway Timeout")
+                    if cmd[1] == "ls":
+                        return MagicMock(returncode=0, stdout="hedgedoc manifest\n", stderr="")
+                    if cmd[1] == "upload":
+                        upload_calls.append(os.path.basename(cmd[2]))
+                        return MagicMock(returncode=0, stdout="ok", stderr="")
+                    if cmd[1] == "rm":
+                        rm_calls.extend(cmd[3:])
+                        return MagicMock(returncode=0, stdout="ok", stderr="")
+                    return MagicMock(returncode=0, stdout="", stderr="")
+
+                with patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_root), \
+                     patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", os.path.join(data_dir, "bdpan.log")), \
+                     patch("subprocess.run", side_effect=fake_run), \
+                     patch("time.sleep", return_value=None), \
+                     patch("shutil.which", return_value="/fake/bdpan"):
+                    ok, detail = _bdpan_sync_dir(backup_dir)
+
+                self.assertFalse(ok)
+                self.assertIn("远端目录查询失败，禁止盲传", detail)
+                self.assertEqual(upload_calls, [])
+                self.assertEqual(rm_calls, [])
+                reg = _load_bdpan_uploaded_registry(_get_bdpan_uploaded_registry_path(tmp_root))
+                self.assertEqual(reg["files"], {})
+
+    def test_malformed_state_and_registry_internal_structures_fail_closed(self):
+        """三次复核 P1 回归：{"pending":[]} 等内部结构畸形状态文件与去重清单必须 Fail-Closed，阻断 manifest 与清理"""
+        bad_states = [
+            ("pending_list", {"pending": []}),
+            ("pending_null", {"pending": None}),
+            ("pending_empty_archives", {"pending": {"batch_id": "20261214_030000", "mode": "full", "archive_names": []}}),
+            ("pending_bad_mode", {"pending": {"batch_id": "20261214_030000", "mode": "weird", "archive_names": ["a.zip"]}}),
+            ("chains_not_list", {"chains": "not-a-list"}),
+            ("files_not_dict", {"files": []}),
+            ("baseline_not_str", {"baseline_batch_id": 12345}),
+        ]
+        for case_name, payload in bad_states:
+            with self.subTest(case=case_name), tempfile.TemporaryDirectory() as tmp_root:
+                data_dir = os.path.join(tmp_root, "data")
+                backup_dir = os.path.join(tmp_root, "backup")
+                os.makedirs(data_dir, exist_ok=True)
+                os.makedirs(backup_dir, exist_ok=True)
+
+                state_file = os.path.join(data_dir, "hedgedoc_uploads_state.json")
+                with open(state_file, "w", encoding="utf-8") as sf:
+                    json.dump(payload, sf)
+
+                p1 = os.path.join(backup_dir, "hedgedoc_uploads_20261214_030000.zip.part_001")
+                mf = os.path.join(backup_dir, "manifest_20261214_030000.json")
+                with open(p1, "wb") as f:
+                    f.write(b"DATA")
+                with open(mf, "w", encoding="utf-8") as f:
+                    f.write('{"batch_id":"20261214_030000"}')
+
+                with self.assertRaises(RuntimeError):
+                    _load_hedgedoc_uploads_state(state_file)
+
+                uploaded = []
+                rm_calls = []
+
+                def fake_run(cmd, **kwargs):
+                    res = MagicMock(returncode=0, stderr="")
+                    if cmd[1] == "ls" and "--json" in cmd:
+                        res.stdout = "[]"
+                    elif cmd[1] == "ls":
+                        res.stdout = "hedgedoc manifest\n"
+                    elif cmd[1] == "upload":
+                        uploaded.append(os.path.basename(cmd[2]))
+                        res.stdout = "ok"
+                    elif cmd[1] == "rm":
+                        rm_calls.extend(cmd[3:])
+                        res.stdout = "ok"
+                    else:
+                        res.stdout = ""
+                    return res
+
+                with patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_root), \
+                     patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", os.path.join(data_dir, "bdpan.log")), \
+                     patch("subprocess.run", side_effect=fake_run), \
+                     patch("time.sleep", return_value=None), \
+                     patch("shutil.which", return_value="/fake/bdpan"):
+                    ok, _ = _bdpan_sync_dir(backup_dir)
+
+                self.assertFalse(ok)
+                self.assertNotIn("manifest_20261214_030000.json", uploaded)
+                self.assertEqual(rm_calls, [])
+
+        # 同样校验去重清单条目内部结构非法（size_bytes<=0 或 sha256 为空）
+        with tempfile.TemporaryDirectory() as tmp_root:
+            reg_path = os.path.join(tmp_root, "bdpan_uploaded_files.json")
+            with open(reg_path, "w", encoding="utf-8") as rf:
+                json.dump({"schema_version": 1, "files": {"lite-agent/hedgedoc/a.zip": {"size_bytes": 0, "sha256": ""}}}, rf)
+            with self.assertRaises(RuntimeError):
+                _load_bdpan_uploaded_registry(reg_path)
+
+        # 四次复核 P1 回归：pending.files 内部条目畸形（如 size 非整数或为负）在读取、暂存与提交阶段均 Fail-Closed，绝不覆写正式基线
+        with tempfile.TemporaryDirectory() as tmp_root:
+            data_dir = os.path.join(tmp_root, "data")
+            backup_dir = os.path.join(tmp_root, "backup")
+            os.makedirs(data_dir, exist_ok=True)
+            os.makedirs(backup_dir, exist_ok=True)
+            state_file = os.path.join(data_dir, "hedgedoc_uploads_state.json")
+
+            bad_pending_state = {
+                "schema_version": 2,
+                "baseline_batch_id": "20261201_030000",
+                "files": {"ok.png": {"size": 10, "mtime": 100}},
+                "pending": {
+                    "batch_id": "20261214_030000",
+                    "mode": "diff",
+                    "baseline_batch_id": "20261201_030000",
+                    "archive_names": ["hedgedoc_uploads_diff_20261214_030000.zip"],
+                    "files": {"bad.png": {"size": "broken", "mtime": 100}},
+                },
+            }
+            with open(state_file, "w", encoding="utf-8") as sf:
+                json.dump(bad_pending_state, sf)
+
+            with self.assertRaises(RuntimeError):
+                _load_hedgedoc_uploads_state(state_file)
+            with self.assertRaises(RuntimeError):
+                _commit_hedgedoc_uploads_state(
+                    state_file,
+                    uploaded_or_skipped_names={"hedgedoc_uploads_diff_20261214_030000.zip"},
+                )
+
+            # _save_hedgedoc_uploads_pending 同样拒绝写入畸形 inventory
+            clean_state_file = os.path.join(data_dir, "clean_state.json")
+            with self.assertRaises(RuntimeError):
+                _save_hedgedoc_uploads_pending(
+                    clean_state_file,
+                    batch_id="20261214_030000",
+                    mode="full",
+                    inventory={"bad.png": {"size": -5, "mtime": 100}},
+                    archive_names=["hedgedoc_uploads_20261214_030000.zip"],
+                    changed_count=1,
+                    deleted_files=[],
+                )
+            self.assertFalse(os.path.exists(clean_state_file))
+
+    def test_bdpan_sync_blocks_exit0_error_json_and_rechecks_remote_after_upload_timeout(self):
+        """四次复核 P0+建议回归：ls 退出码 0 返回错误 JSON 禁止盲传；上传超时重试前复核远端已入盘则直接确认避免重复上传"""
+        # 1) bdpan ls 返回码 0 但 JSON 实为错误对象 / 缺列表字段 / files 为 null -> 全部 Fail-Closed 禁止盲传
+        bad_ls_payloads = [
+            ("error_code_504", '{"error_code": 504}'),
+            ("errno_nonzero", '{"errno": -9999, "errmsg": "internal error"}'),
+            ("empty_dict", "{}"),
+            ("files_null", '{"files": null}'),
+            ("non_dict_entry", '["unexpected-string"]'),
+            ("list_with_error_dict", '[{"error_code": 504}]'),
+            ("list_missing_filename", '[{"server_filename": "", "size": 10, "isdir": false}]'),
+            ("list_bad_isdir_type", '[{"server_filename": "a.zip", "size": 10, "isdir": "false"}]'),
+            ("list_bad_size_type", '[{"server_filename": "a.zip", "size": "10", "isdir": false}]'),
+            ("list_missing_size", '[{"server_filename": "a.zip", "isdir": false}]'),
+        ]
+        for label, raw_stdout in bad_ls_payloads:
+            with self.subTest(payload=label), tempfile.TemporaryDirectory() as tmp_root:
+                data_dir = os.path.join(tmp_root, "data")
+                backup_dir = os.path.join(tmp_root, "backup")
+                os.makedirs(data_dir, exist_ok=True)
+                os.makedirs(backup_dir, exist_ok=True)
+
+                p1 = os.path.join(backup_dir, "hedgedoc_uploads_20261214_030000.zip.part_001")
+                mf = os.path.join(backup_dir, "manifest_20261214_030000.json")
+                with open(p1, "wb") as f:
+                    f.write(b"DATA-1")
+                with open(mf, "w", encoding="utf-8") as f:
+                    f.write('{"batch_id":"20261214_030000"}')
+
+                upload_calls = []
+                rm_calls = []
+
+                def fake_run(cmd, **kwargs):
+                    if cmd[1] == "ls" and "--json" in cmd:
+                        return MagicMock(returncode=0, stdout=raw_stdout, stderr="")
+                    if cmd[1] == "ls":
+                        return MagicMock(returncode=0, stdout="hedgedoc manifest\n", stderr="")
+                    if cmd[1] == "upload":
+                        upload_calls.append(os.path.basename(cmd[2]))
+                        return MagicMock(returncode=0, stdout="ok", stderr="")
+                    if cmd[1] == "rm":
+                        rm_calls.extend(cmd[3:])
+                        return MagicMock(returncode=0, stdout="ok", stderr="")
+                    return MagicMock(returncode=0, stdout="", stderr="")
+
+                with patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_root), \
+                     patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", os.path.join(data_dir, "bdpan.log")), \
+                     patch("subprocess.run", side_effect=fake_run), \
+                     patch("time.sleep", return_value=None), \
+                     patch("shutil.which", return_value="/fake/bdpan"):
+                    ok, detail = _bdpan_sync_dir(backup_dir)
+
+                self.assertFalse(ok)
+                self.assertIn("远端目录查询失败，禁止盲传", detail)
+                self.assertEqual(upload_calls, [])
+                self.assertEqual(rm_calls, [])
+
+        # 2) 上传超时但文件实际已入盘：重试前重新查询远端发现等长文件 -> 直接确认成功，不再二次上传
+        with tempfile.TemporaryDirectory() as tmp_root:
+            data_dir = os.path.join(tmp_root, "data")
+            backup_dir = os.path.join(tmp_root, "backup")
+            os.makedirs(data_dir, exist_ok=True)
+            os.makedirs(backup_dir, exist_ok=True)
+
+            p1 = os.path.join(backup_dir, "hedgedoc_uploads_20261214_030000.zip.part_001")
+            mf = os.path.join(backup_dir, "manifest_20261214_030000.json")
+            with open(p1, "wb") as f:
+                f.write(b"TIMEOUT-LANDED-DATA")
+            with open(mf, "w", encoding="utf-8") as f:
+                f.write('{"batch_id":"20261214_030000"}')
+
+            upload_calls = []
+            hedgedoc_ls_count = 0
+
+            def fake_timeout_landed(cmd, **kwargs):
+                nonlocal hedgedoc_ls_count
+                if cmd[1] == "ls" and "--json" in cmd:
+                    if cmd[2] == "lite-agent/hedgedoc":
+                        hedgedoc_ls_count += 1
+                        if hedgedoc_ls_count == 1:
+                            return MagicMock(returncode=0, stdout="[]", stderr="")
+                        return MagicMock(
+                            returncode=0,
+                            stdout=json.dumps(
+                                [{"server_filename": os.path.basename(p1), "size": len(b"TIMEOUT-LANDED-DATA"), "isdir": False}]
+                            ),
+                            stderr="",
+                        )
+                    return MagicMock(returncode=0, stdout="[]", stderr="")
+                if cmd[1] == "ls":
+                    return MagicMock(returncode=0, stdout="hedgedoc manifest\n", stderr="")
+                if cmd[1] == "upload":
+                    fname = os.path.basename(cmd[2])
+                    upload_calls.append(fname)
+                    if fname == os.path.basename(p1):
+                        raise subprocess.TimeoutExpired(cmd=cmd, timeout=3600)
+                    return MagicMock(returncode=0, stdout="ok", stderr="")
+                return MagicMock(returncode=0, stdout="", stderr="")
+
+            with patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_root), \
+                 patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", os.path.join(data_dir, "bdpan.log")), \
+                 patch("subprocess.run", side_effect=fake_timeout_landed), \
+                 patch("time.sleep", return_value=None), \
+                 patch("shutil.which", return_value="/fake/bdpan"):
+                ok, _ = _bdpan_sync_dir(backup_dir)
+
+            self.assertTrue(ok)
+            self.assertEqual(upload_calls.count(os.path.basename(p1)), 1)
+            self.assertIn("manifest_20261214_030000.json", upload_calls)
+            reg = _load_bdpan_uploaded_registry(_get_bdpan_uploaded_registry_path(tmp_root))
+            self.assertEqual(
+                reg["files"]["lite-agent/hedgedoc/hedgedoc_uploads_20261214_030000.zip.part_001"]["source"],
+                "remote_confirmed_after_retry",
+            )
