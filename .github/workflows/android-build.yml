@@ -177,7 +177,7 @@ jobs:
           VERIFY_OUT="$("${APKSIGNER}" verify --verbose --print-certs "${SIGNED_APK}")"
           echo "${VERIFY_OUT}"
 
-          ACTUAL_NORM="$(printf '%s\n' "${VERIFY_OUT}" | grep -m1 'Signer #1 certificate SHA-256 digest:' | awk '{print $NF}' | tr -d ': \r\n' | tr 'A-F' 'a-f')"
+          ACTUAL_NORM="$(printf '%s\n' "${VERIFY_OUT}" | awk '/certificate SHA-256 digest:/ { print $NF; exit }' | tr -d ': \r\n' | tr 'A-F' 'a-f')"
           EXPECTED_NORM="$(printf '%s' "${EXPECTED_CERT_SHA256}" | tr -d ': \r\n' | tr 'A-F' 'a-f')"
           if [ -z "${ACTUAL_NORM}" ] || [ "${ACTUAL_NORM}" != "${EXPECTED_NORM}" ]; then
             echo "::error::Signed APK certificate SHA-256 mismatch! expected=${EXPECTED_NORM} actual=${ACTUAL_NORM}"
