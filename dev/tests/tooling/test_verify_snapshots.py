@@ -154,3 +154,97 @@ def test_d4_build_isolated_docker_image_context_is_minimal(tmp_path):
     assert set(captured_context_files) == {"Dockerfile.test", "requirements-test.txt"}
     assert "config.json" not in captured_context_files
     assert ".env" not in captured_context_files
+
+
+def test_d4_build_isolated_docker_image_flattens_nested_requirements_safely(tmp_path):
+    fake_agent = tmp_path / "agent"
+    outside = tmp_path / "outside"
+    (fake_agent / "dev/config/docker").mkdir(parents=True)
+    (fake_agent / "dev/requirements").mkdir(parents=True)
+    outside.mkdir()
+
+    (fake_agent / "dev/config/docker/Dockerfile.test").write_text("FROM python:3.13-slim\n", encoding="utf-8")
+    (fake_agent / "dev/requirements/mail-oidc.txt").write_text(
+        "# OIDC deps\nPyJWT[crypto]==2.15.1\nhttpx>=0.24,<1\n",
+        encoding="utf-8",
+    )
+    (fake_agent / "dev/requirements/test.txt").write_text(
+        "pytest>=7.0.0\n-r mail-oidc.txt\n",
+        encoding="utf-8",
+    )
+    (outside / "secret-req.txt").write_text("evil-pkg==1.0.0\n", encoding="utf-8")
+
+    captured_files = []
+    rendered_reqs = []
+
+    def mock_run(cmd, *args, **kwargs):
+        context_dir = cmd[-1]
+        captured_files.extend(os.listdir(context_dir))
+        req_file = os.path.join(context_dir, "requirements-test.txt")
+        with open(req_file, "r", encoding="utf-8") as fh:
+            rendered_reqs.append(fh.read())
+        mock_res = MagicMock()
+        mock_res.returncode = 0
+        return mock_res
+
+    with patch("subprocess.run", side_effect=mock_run):
+        assert build_isolated_docker_image(str(fake_agent), "test_tag:3.13") is True
+
+    assert set(captured_files) == {"Dockerfile.test", "requirements-test.txt"}
+    assert "pytest>=7.0.0" in rendered_reqs[0]
+    assert "PyJWT[crypto]==2.15.1" in rendered_reqs[0]
+    assert "-r mail-oidc.txt" not in rendered_reqs[0]
+
+    # 1. Escaping repo root via `-r ../../../outside/...` must be blocked cleanly without leaving build ctx behind
+    (fake_agent / "dev/requirements/test.txt").write_text(
+        "-r ../../../outside/secret-req.txt\n",
+        encoding="utf-8",
+    )
+    before = set(os.listdir(tempfile.gettempdir()))
+    with pytest.raises(ValueError, match="安全拒绝: 路径逃逸仓库根"):
+        build_isolated_docker_image(str(fake_agent), "test_tag:3.13")
+    after = set(os.listdir(tempfile.gettempdir()))
+    assert [d for d in (after - before) if d.startswith("lite_agent_docker_ctx_")] == []
+
+    # 2. Unlisted internal sensitive files (e.g. .env inside repo) must also be rejected cleanly
+    (fake_agent / ".env").write_text("SECRET_MARKER=DO_NOT_LEAK\n", encoding="utf-8")
+    (fake_agent / "dev/requirements/test.txt").write_text(
+        "-r ../../.env\n",
+        encoding="utf-8",
+    )
+    before = set(os.listdir(tempfile.gettempdir()))
+    with pytest.raises(ValueError, match="未在 Docker 依赖白名单登记"):
+        build_isolated_docker_image(str(fake_agent), "test_tag:3.13")
+    after = set(os.listdir(tempfile.gettempdir()))
+    assert [d for d in (after - before) if d.startswith("lite_agent_docker_ctx_")] == []
+
+    # 3. External URLs, option-prefixed -r/-c bypasses, quoted-space unlisted files, direct URL deps, and continuations must all be rejected
+    rejected_payloads = [
+        ("-r https://evil.example.com/payload.txt\n", "禁止使用外部 URL"),
+        ("--no-deps --requirement https://evil.example.com/payload.txt\n", "未经批准的依赖声明或引用语法"),
+        ("--index-url https://evil.example.com/simple -r mail-oidc.txt\n", "未经批准的依赖声明或引用语法"),
+        ("-c mail-oidc.txt\n", "未经批准的依赖声明或引用语法"),
+        ("--no-deps --constraint https://evil.example.com/c.txt\n", "未经批准的依赖声明或引用语法"),
+        ('-r "my unlisted file.txt"\n', "未在 Docker 依赖白名单登记"),
+        ("--requirement='unlisted dir/sub.txt'\n", "未在 Docker 依赖白名单登记"),
+        ("evilpkg @ https://evil.example.com/evil.whl\n", "未经批准的依赖声明或引用语法"),
+        ("https://evil.example.com/evil.whl\n", "未经批准的依赖声明或引用语法"),
+        ("./local_wheel/evil.whl\n", "未经批准的依赖声明或引用语法"),
+        ("pytest \\\n-r ../../.env\n", "禁止多行续行语法"),
+    ]
+    for payload, expected_err in rejected_payloads:
+        (fake_agent / "dev/requirements/test.txt").write_text(payload, encoding="utf-8")
+        with pytest.raises(ValueError, match=expected_err):
+            build_isolated_docker_image(str(fake_agent), "test_tag:3.13")
+
+    # 4. Circular references between allowlisted requirements must fail loudly instead of looping/silently skipping
+    (fake_agent / "dev/requirements/mail-oidc.txt").write_text(
+        "-r test.txt\n",
+        encoding="utf-8",
+    )
+    (fake_agent / "dev/requirements/test.txt").write_text(
+        "-r mail-oidc.txt\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="循环 requirements 引用"):
+        build_isolated_docker_image(str(fake_agent), "test_tag:3.13")

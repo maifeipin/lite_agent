@@ -15,6 +15,7 @@ E0 阶段可复现验证门禁入口 (scripts/verify.py)
 import argparse
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -45,12 +46,25 @@ ALLOWED_AGENT_ROOT_FILES = {
     'config/examples/agent.json', 'config/architecture/rules.json',
     'config/architecture/core-manifest.txt', 'config/pytest.ini',
     'requirements/core.txt', 'requirements/test.txt', 'requirements/full.txt',
+    'requirements/mail-oidc.txt',
     'config/docker/Dockerfile.test',
     'dev/config/examples/agent.json', 'dev/config/architecture/rules.json',
     'dev/config/architecture/core-manifest.txt', 'dev/config/pytest.ini',
     'dev/requirements/core.txt', 'dev/requirements/test.txt', 'dev/requirements/full.txt',
+    'dev/requirements/mail-oidc.txt',
     'dev/config/docker/Dockerfile.test',
     'dev/__init__.py', 'lite_agent/__init__.py',
+}
+
+ALLOWED_DOCKER_REQUIREMENT_FILES = {
+    'requirements/core.txt',
+    'requirements/test.txt',
+    'requirements/full.txt',
+    'requirements/mail-oidc.txt',
+    'dev/requirements/core.txt',
+    'dev/requirements/test.txt',
+    'dev/requirements/full.txt',
+    'dev/requirements/mail-oidc.txt',
 }
 
 ALLOWED_AGENT_EXACT_FILES = {
@@ -284,6 +298,120 @@ def ensure_docker_image(agent_root: str, force_rebuild: bool = False) -> bool:
     return build_isolated_docker_image(agent_root, "lite_agent_test:3.13")
 
 
+_REQUIREMENT_SPEC_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
+    r"(?:\[[A-Za-z0-9_.,\s-]+\])?"
+    r"(?:\s*(?:===|==|~=|!=|<=|>=|<|>)\s*[A-Za-z0-9.*+_!-]+"
+    r"(?:\s*,\s*(?:===|==|~=|!=|<=|>=|<|>)\s*[A-Za-z0-9.*+_!-]+)*)?"
+    r"(?:\s*;\s*[A-Za-z0-9_.\s<>=!~()\"'-]+)?$"
+)
+
+_FORBIDDEN_REQ_SCHEMES = ("http:", "https:", "file:", "git+", "hg+", "svn+", "bzr+", "ftp:", "ssh:")
+
+
+def _strip_unquoted_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            return line[:idx]
+    return line
+
+
+def _extract_exact_requirement_ref(tokens: list[str]) -> str | None:
+    if len(tokens) == 2 and tokens[0] in ("-r", "--requirement"):
+        return tokens[1]
+    if len(tokens) == 1:
+        tok = tokens[0]
+        if tok.startswith("--requirement="):
+            return tok.split("=", 1)[1]
+        if tok.startswith("-r") and len(tok) > 2:
+            return tok[2:]
+    return None
+
+
+def _flatten_requirements(req_path: str, agent_root: str, _visited: set[str] | None = None) -> str:
+    """严格白名单+默认拒绝展开 `-r / --requirement`，拒绝任何未完整解析的选项、约束、外部 URL、本地路径及循环引用。"""
+    real_root = os.path.realpath(agent_root)
+    real_req = validate_safe_path(req_path, real_root)
+    rel_req = os.path.relpath(real_req, real_root).replace(os.sep, "/")
+    if rel_req not in ALLOWED_DOCKER_REQUIREMENT_FILES:
+        raise ValueError(f"安全拒绝: 未在 Docker 依赖白名单登记的 requirements 文件: {rel_req}")
+
+    visited = set() if _visited is None else set(_visited)
+    if real_req in visited:
+        raise ValueError(f"安全拒绝: 检测到循环 requirements 引用: {rel_req}")
+    visited.add(real_req)
+
+    base_dir = os.path.dirname(real_req)
+    out_lines = []
+    with open(real_req, "r", encoding="utf-8") as f:
+        for raw_line in f:
+            raw_no_nl = raw_line.rstrip("\r\n")
+            if raw_no_nl.endswith("\\"):
+                raise ValueError(f"安全拒绝: 隔离构建清单禁止多行续行语法: {raw_no_nl.strip()}")
+            body = _strip_unquoted_comment(raw_no_nl).strip()
+            if not body:
+                out_lines.append(raw_line)
+                continue
+
+            tokens = shlex.split(body, comments=False)
+            if not tokens:
+                out_lines.append(raw_line)
+                continue
+
+            ref_target = _extract_exact_requirement_ref(tokens)
+            if ref_target is not None:
+                clean_ref = ref_target.strip()
+                lower_ref = clean_ref.lower()
+                if (
+                    not clean_ref
+                    or clean_ref.startswith("-")
+                    or "://" in clean_ref
+                    or lower_ref.startswith(_FORBIDDEN_REQ_SCHEMES)
+                    or os.path.isabs(clean_ref)
+                ):
+                    raise ValueError(f"安全拒绝: 隔离构建清单禁止使用外部 URL 或非法路径引用: {clean_ref}")
+                nested_path = os.path.join(base_dir, clean_ref)
+                nested_real = validate_safe_path(nested_path, real_root)
+                nested_rel = os.path.relpath(nested_real, real_root).replace(os.sep, "/")
+                if nested_rel not in ALLOWED_DOCKER_REQUIREMENT_FILES:
+                    raise ValueError(f"安全拒绝: 未在 Docker 依赖白名单登记的 requirements 引用: {nested_rel}")
+                if not os.path.isfile(nested_real):
+                    raise FileNotFoundError(f"缺少被依赖的 requirements 文件: {nested_rel}")
+                nested_content = _flatten_requirements(nested_real, real_root, visited)
+                if nested_content:
+                    out_lines.append(nested_content.rstrip("\r\n") + "\n")
+                continue
+
+            # 默认拒绝策略：非纯粹合法 PyPI 包声明（含任何 pip 选项、约束、直接 URL/@、路径等）一律拒绝
+            lower_body = body.lower()
+            if (
+                any(tok.startswith("-") for tok in tokens)
+                or "@" in body
+                or "://" in body
+                or "/" in body
+                or "\\" in body
+                or any(scheme in lower_body for scheme in _FORBIDDEN_REQ_SCHEMES)
+                or not _REQUIREMENT_SPEC_RE.fullmatch(body)
+            ):
+                raise ValueError(f"安全拒绝: 未经批准的依赖声明或引用语法: {body}")
+
+            out_lines.append(body + "\n")
+    return "".join(out_lines)
+
+
 def build_isolated_docker_image(agent_root: str, tag: str = "lite_agent_test:3.13") -> bool:
     """在独立临时目录构建测试镜像，绝对不向 Docker builder 传递仓库其它文件。"""
     dockerfile_src = os.path.join(agent_root, "dev/config/docker/Dockerfile.test")
@@ -296,10 +424,12 @@ def build_isolated_docker_image(agent_root: str, tag: str = "lite_agent_test:3.1
         print(f"❌ 缺少测试镜像构建文件: {dockerfile_src} 或 {req_src}")
         return False
 
+    flattened_reqs = _flatten_requirements(req_src, agent_root)
     build_ctx = tempfile.mkdtemp(prefix="lite_agent_docker_ctx_")
     try:
         shutil.copy2(dockerfile_src, os.path.join(build_ctx, "Dockerfile.test"))
-        shutil.copy2(req_src, os.path.join(build_ctx, "requirements-test.txt"))
+        with open(os.path.join(build_ctx, "requirements-test.txt"), "w", encoding="utf-8", newline="\n") as req_out:
+            req_out.write(flattened_reqs)
         print(f"🔨 正在基于专用隔离上下文目录 ({build_ctx}) 构建测试镜像 {tag}...")
         build_cmd = [
             "docker", "build", "-t", tag,
