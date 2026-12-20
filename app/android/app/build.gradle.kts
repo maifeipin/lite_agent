@@ -37,6 +37,8 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            // 正式签名由独立 CI 签名 Job 通过 apksigner 完成，Gradle 构建阶段不接触正式私钥
+            signingConfig = null
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

@@ -3,6 +3,8 @@ package com.liteagent.mobile
 import android.app.Activity
 import com.liteagent.mobile.core.network.models.PasskeyStatusResponse
 import com.liteagent.mobile.core.network.models.PocketIdStartResponse
+import com.liteagent.mobile.core.update.AppUpdateManager
+import com.liteagent.mobile.core.update.AppVersionDto
 import com.liteagent.mobile.ui.auth.POCKET_ID_ANDROID_REDIRECT_URI
 import com.liteagent.mobile.ui.auth.PendingPocketIdFlow
 import com.liteagent.mobile.ui.auth.PocketIdCallbackResult
@@ -368,5 +370,36 @@ class PocketIdAuthTest {
         val blockedLogin = client.login(serverUrl, "admin", "secret", rememberMe = true)
         assertTrue(blockedLogin.isFailure)
         assertTrue(blockedLogin.exceptionOrNull()!!.message!!.contains("已关闭"))
+    }
+
+    @Test
+    fun update_channels_isolate_release_and_debug_feeds_and_packages() {
+        assertEquals(
+            "https://github.com/maifeipin/lite_agent/releases/download/android-release-latest/update.json",
+            AppUpdateManager.resolveGithubReleaseFeedUrl("release")
+        )
+        assertEquals(
+            "https://github.com/maifeipin/lite_agent/releases/download/android-debug-latest/update.json",
+            AppUpdateManager.resolveGithubReleaseFeedUrl("debug")
+        )
+        assertNull(AppUpdateManager.resolveGithubReleaseFeedUrl("unknown"))
+
+        val debugDto = AppVersionDto(
+            hasUpdate = true,
+            channel = "debug",
+            versionCode = 99,
+            packageName = "com.liteagent.mobile.debug"
+        )
+        val releaseDto = AppVersionDto(
+            hasUpdate = true,
+            channel = "release",
+            versionCode = 99,
+            packageName = "com.liteagent.mobile"
+        )
+        // 正式版严禁接受调试版更新清单，调试版严禁接受正式版更新清单
+        assertTrue(AppUpdateManager.isCompatibleUpdate(releaseDto, "com.liteagent.mobile", "release"))
+        assertFalse(AppUpdateManager.isCompatibleUpdate(debugDto, "com.liteagent.mobile", "release"))
+        assertTrue(AppUpdateManager.isCompatibleUpdate(debugDto, "com.liteagent.mobile.debug", "debug"))
+        assertFalse(AppUpdateManager.isCompatibleUpdate(releaseDto, "com.liteagent.mobile.debug", "debug"))
     }
 }

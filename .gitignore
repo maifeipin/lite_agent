@@ -56,3 +56,10 @@ docs/mail-billing*.md
 /.workbuddy/
 /.pytest_cache/
 /format-recheck.json
+
+# Private Android release signing keystores (never commit; debug.keystore is tracked)
+*.jks
+*.p12
+*.pfx
+*.keystore
+!app/android/app/debug.keystore

@@ -67,6 +67,22 @@ object AppUpdateManager {
     val channel: String
         get() = if (BuildConfig.DEBUG) "debug" else "release"
 
+    internal fun resolveGithubReleaseFeedUrl(targetChannel: String = channel): String? {
+        return when (targetChannel) {
+            "release" -> "https://github.com/maifeipin/lite_agent/releases/download/android-release-latest/update.json"
+            "debug" -> "https://github.com/maifeipin/lite_agent/releases/download/android-debug-latest/update.json"
+            else -> null
+        }
+    }
+
+    internal fun isCompatibleUpdate(
+        info: AppVersionDto,
+        expectedPackageName: String,
+        expectedChannel: String = channel
+    ): Boolean {
+        return info.packageName == expectedPackageName && info.channel == expectedChannel
+    }
+
     val currentVersionCode: Int
         get() = BuildConfig.VERSION_CODE
 
@@ -83,24 +99,25 @@ object AppUpdateManager {
     }
 
     /**
-     * 查询最新版本。
+     * 查询最新版本：按 debug / release 渠道严格隔离更新源与包名，杜绝正式版拉取调试版安装包。
      */
     suspend fun checkForUpdate(
         context: Context,
         serverUrl: String,
         token: String?
     ): AppVersionDto = withContext(Dispatchers.IO) {
-        if (channel == "debug") {
+        val githubFeedUrl = resolveGithubReleaseFeedUrl(channel)
+        if (githubFeedUrl != null) {
             try {
                 val feed = Request.Builder()
-                    .url("https://github.com/maifeipin/lite_agent/releases/download/android-debug-latest/update.json")
+                    .url(githubFeedUrl)
                     .header("Cache-Control", "no-cache")
                     .build()
                 val info = withResponse(feed) { result ->
                     if (!result.isSuccessful) throw IOException("更新源尚未发布：HTTP ${result.code}")
                     gson.fromJson(result.body?.string() ?: throw IOException("更新清单为空"), AppVersionDto::class.java)
                 }
-                if (info.packageName == context.packageName && info.channel == channel) return@withContext info
+                if (isCompatibleUpdate(info, context.packageName, channel)) return@withContext info
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -129,7 +146,7 @@ object AppUpdateManager {
             }
             .build()
 
-        client.newCall(request).execute().use { response ->
+        val serverInfo = client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
                 throw IOException("版本检查失败：HTTP ${response.code}")
             }
@@ -137,6 +154,11 @@ object AppUpdateManager {
                 ?: throw IOException("版本检查响应为空")
             gson.fromJson(body, AppVersionDto::class.java)
                 ?: throw IOException("版本检查响应无法解析")
+        }
+        if (serverInfo.hasUpdate && !isCompatibleUpdate(serverInfo, context.packageName, channel)) {
+            serverInfo.copy(hasUpdate = false)
+        } else {
+            serverInfo
         }
     }
 
