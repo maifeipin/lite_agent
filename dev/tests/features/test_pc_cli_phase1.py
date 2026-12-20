@@ -1685,3 +1685,218 @@ def test_bot_file_download_ticket_end_to_end_and_security(tmp_path):
     finally:
         close_pinned_roots(pinned)
 
+
+def test_ws_server_revokes_session_during_auth_registration_window():
+    """验证动态会话首次鉴权通过后、写入 _active_clients 前被吊销时，登记后立即复验必须拦住并关闭 4001。"""
+    import base64
+    import socket
+
+    def _read_ws_http_101(sock: socket.socket) -> bytearray:
+        raw = bytearray()
+        while b"\r\n\r\n" not in raw:
+            chunk = sock.recv(4096)
+            assert chunk, f"EOF before HTTP 101: {bytes(raw)!r}"
+            raw.extend(chunk)
+        idx = raw.index(b"\r\n\r\n")
+        status_line = bytes(raw[:idx]).split(b"\r\n", 1)[0]
+        assert status_line.startswith(b"HTTP/1.1 101 "), f"unexpected HTTP status: {status_line!r}"
+        return bytearray(raw[idx + 4 :])
+
+    def _read_ws_frame(sock: socket.socket, buf: bytearray) -> tuple[int, bytes]:
+        def _ensure(n: int) -> None:
+            while len(buf) < n:
+                chunk = sock.recv(max(256, n - len(buf)))
+                assert chunk, f"EOF inside WebSocket frame (have {len(buf)}, need {n})"
+                buf.extend(chunk)
+
+        _ensure(2)
+        opcode = buf[0] & 0x0F
+        masked = (buf[1] & 0x80) != 0
+        length = buf[1] & 0x7F
+        pos = 2
+        if length == 126:
+            _ensure(4)
+            length = int.from_bytes(buf[2:4], "big")
+            pos = 4
+        elif length == 127:
+            _ensure(10)
+            length = int.from_bytes(buf[2:10], "big")
+            pos = 10
+        mask_bytes = b""
+        if masked:
+            _ensure(pos + 4)
+            mask_bytes = bytes(buf[pos : pos + 4])
+            pos += 4
+        _ensure(pos + length)
+        payload = bytes(buf[pos : pos + length])
+        del buf[: pos + length]
+        if masked:
+            payload = bytes(b ^ mask_bytes[i % 4] for i, b in enumerate(payload))
+        return opcode, payload
+
+    def _send_masked_text(sock: socket.socket, text: str) -> None:
+        raw = text.encode("utf-8")
+        mask = b"\x11\x22\x33\x44"
+        assert len(raw) < 126
+        header = bytes([0x81, 0x80 | len(raw)]) + mask
+        sock.sendall(header + bytes(b ^ mask[i % 4] for i, b in enumerate(raw)))
+
+    repo = PcCliRepository(":memory:")
+    hub = PcCliHub(repo=repo)
+    state = {"cookie_revoked": False, "token_revoked": False, "kick_before_reg": []}
+
+    ws_server: PcCliWsServer | None = None
+
+    def _window_resolver(tok: str) -> Optional[Dict[str, Any]]:
+        if tok == "cookie-window":
+            if state["cookie_revoked"]:
+                return None
+            # 模拟首次鉴权刚通过但连接尚未写入 _active_clients 时，吊销与 kick_sessions 发生在该窗口内
+            state["cookie_revoked"] = True
+            kicked = ws_server.kick_sessions(session_ids=["sid-win-cookie"], auth_method="oidc_passkey")  # type: ignore[union-attr]
+            state["kick_before_reg"].append(("cookie", kicked))
+            return {
+                "static": False,
+                "session_id": "sid-win-cookie",
+                "idp_sid": "idp-win-1",
+                "username": "owner",
+                "auth_method": "oidc_passkey",
+            }
+        if tok == "token-window":
+            if state["token_revoked"]:
+                return None
+            state["token_revoked"] = True
+            kicked = ws_server.kick_sessions(session_ids=["sid-win-token"], auth_method="oidc_passkey")  # type: ignore[union-attr]
+            state["kick_before_reg"].append(("token", kicked))
+            return {
+                "static": False,
+                "session_id": "sid-win-token",
+                "idp_sid": "idp-win-2",
+                "username": "owner",
+                "auth_method": "oidc_passkey",
+            }
+        if tok == "cookie-healthy":
+            return {
+                "static": False,
+                "session_id": "sid-healthy",
+                "idp_sid": "idp-ok",
+                "username": "owner",
+                "auth_method": "oidc_passkey",
+            }
+        return None
+
+    ws_server = PcCliWsServer(
+        hub=hub,
+        host="127.0.0.1",
+        port=0,
+        client_token="static-client-tok",
+        session_info_resolver=_window_resolver,
+        allowed_origins={"https://mail.maifeipin.com"},
+        recheck_interval=60.0,
+    )
+    ws_server.start()
+    hub_register_calls: List[str] = []
+    orig_register_client = hub.register_client
+
+    def _tracked_register(cid: str, send_fn: Any, bot_id: Optional[str] = None) -> None:
+        hub_register_calls.append(cid)
+        orig_register_client(cid, send_fn, bot_id=bot_id)
+
+    hub.register_client = _tracked_register  # type: ignore[method-assign]
+    try:
+        # 1. Cookie 预鉴权在「初始校验通过 -> 登记前」窗口被吊销：绝不发 auth.ok，直接关闭 4001 且未注册到 Hub
+        s_cookie = socket.create_connection(("127.0.0.1", ws_server.bound_port), timeout=3.0)
+        ws_key = base64.b64encode(os.urandom(16)).decode("ascii")
+        s_cookie.sendall(
+            (
+                "GET /ws/pc-cli/client HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{ws_server.bound_port}\r\n"
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key}\r\nSec-WebSocket-Version: 13\r\n"
+                "Cookie: __Host-mail-session=cookie-window\r\n"
+                "Origin: https://mail.maifeipin.com\r\n\r\n"
+            ).encode("ascii")
+        )
+        c_buf = _read_ws_http_101(s_cookie)
+        op, payload = _read_ws_frame(s_cookie, c_buf)
+        assert op == 0x8, f"expected immediate close frame 0x8 instead of opcode={op:#x}, payload={payload!r}"
+        assert len(payload) >= 2 and int.from_bytes(payload[:2], "big") == 4001
+        s_cookie.close()
+
+        # 2. 首帧 Token 鉴权在「初始校验通过 -> 登记前」窗口被吊销：返回 auth.error 并关闭 4001，绝不发 auth.ok
+        s_tok = socket.create_connection(("127.0.0.1", ws_server.bound_port), timeout=3.0)
+        ws_key2 = base64.b64encode(os.urandom(16)).decode("ascii")
+        s_tok.sendall(
+            (
+                "GET /ws/pc-cli/client?auth=token HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{ws_server.bound_port}\r\n"
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key2}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+        )
+        t_buf = _read_ws_http_101(s_tok)
+        _send_masked_text(s_tok, json.dumps({"type": "auth", "token": "token-window"}))
+        op1, p1 = _read_ws_frame(s_tok, t_buf)
+        assert op1 == 0x1 and json.loads(p1.decode("utf-8"))["type"] == "auth.error"
+        op2, p2 = _read_ws_frame(s_tok, t_buf)
+        assert op2 == 0x8 and len(p2) >= 2 and int.from_bytes(p2[:2], "big") == 4001
+        s_tok.close()
+
+        assert ("cookie", 0) in state["kick_before_reg"]
+        assert ("token", 0) in state["kick_before_reg"]
+        assert hub_register_calls == [], f"revoked connections must NEVER register to hub: {hub_register_calls}"
+
+        # 3. 正常动态会话 + 静态 Token 首帧协议均完整保持可用，且收到 auth.ok 后踢出必命中
+        s_ok = socket.create_connection(("127.0.0.1", ws_server.bound_port), timeout=3.0)
+        ws_key3 = base64.b64encode(os.urandom(16)).decode("ascii")
+        s_ok.sendall(
+            (
+                "GET /ws/pc-cli/client HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{ws_server.bound_port}\r\n"
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key3}\r\nSec-WebSocket-Version: 13\r\n"
+                "Cookie: __Host-mail-session=cookie-healthy\r\n"
+                "Origin: https://mail.maifeipin.com\r\n\r\n"
+            ).encode("ascii")
+        )
+        ok_buf = _read_ws_http_101(s_ok)
+        ok_op, ok_p = _read_ws_frame(s_ok, ok_buf)
+        assert ok_op == 0x1 and json.loads(ok_p.decode("utf-8")) == {"type": "auth.ok"}
+        assert ws_server.kick_sessions(session_ids=["sid-healthy"], auth_method="oidc_passkey") == 1
+        cl_op, cl_p = _read_ws_frame(s_ok, ok_buf)
+        assert cl_op == 0x8 and int.from_bytes(cl_p[:2], "big") == 4001
+        s_ok.close()
+
+        s_static = socket.create_connection(("127.0.0.1", ws_server.bound_port), timeout=3.0)
+        ws_key4 = base64.b64encode(os.urandom(16)).decode("ascii")
+        s_static.sendall(
+            (
+                "GET /ws/pc-cli/client?auth=token HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{ws_server.bound_port}\r\n"
+                "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {ws_key4}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            ).encode("ascii")
+        )
+        st_buf = _read_ws_http_101(s_static)
+        _send_masked_text(s_static, json.dumps({"type": "auth", "token": "static-client-tok"}))
+        st_op, st_p = _read_ws_frame(s_static, st_buf)
+        assert st_op == 0x1 and json.loads(st_p.decode("utf-8")) == {"type": "auth.ok"}
+        s_static.close()
+
+        cleanup_deadline = time.time() + 2.0
+        while time.time() < cleanup_deadline:
+            with ws_server._clients_lock:
+                ws_empty = (ws_server._active_clients == {})
+            with hub._lock:
+                hub_empty = (hub._clients == {})
+            if ws_empty and hub_empty:
+                break
+            time.sleep(0.01)
+        with ws_server._clients_lock:
+            assert ws_server._active_clients == {}
+        with hub._lock:
+            assert hub._clients == {}
+    finally:
+        ws_server.stop()
+        hub.close()
+

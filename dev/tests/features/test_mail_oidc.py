@@ -1313,7 +1313,54 @@ class FullDashboardUnifiedAuthTest(unittest.TestCase):
                     f"Cookie: {c_old}\r\nOrigin: {oidc.ORIGIN}\r\n\r\n"
                 ).encode("ascii")
             )
-            _ = s_old.recv(4096)
+            def _read_ws_http_101(sock):
+                raw = bytearray()
+                while b"\r\n\r\n" not in raw:
+                    chunk = sock.recv(4096)
+                    self.assertTrue(chunk, "EOF before HTTP 101 headers")
+                    raw.extend(chunk)
+                idx = raw.index(b"\r\n\r\n")
+                status_line = bytes(raw[:idx]).split(b"\r\n", 1)[0]
+                self.assertTrue(status_line.startswith(b"HTTP/1.1 101 "), f"unexpected status line: {status_line!r}")
+                return bytearray(raw[idx + 4 :])
+
+            def _read_ws_frame(sock, buf):
+                def _ensure(n):
+                    while len(buf) < n:
+                        chunk = sock.recv(max(256, n - len(buf)))
+                        self.assertTrue(chunk, f"EOF inside WebSocket frame (have {len(buf)}, need {n})")
+                        buf.extend(chunk)
+
+                _ensure(2)
+                b0, b1 = buf[0], buf[1]
+                opcode = b0 & 0x0F
+                masked = (b1 & 0x80) != 0
+                length = b1 & 0x7F
+                pos = 2
+                if length == 126:
+                    _ensure(4)
+                    length = int.from_bytes(buf[2:4], "big")
+                    pos = 4
+                elif length == 127:
+                    _ensure(10)
+                    length = int.from_bytes(buf[2:10], "big")
+                    pos = 10
+                mask_bytes = b""
+                if masked:
+                    _ensure(pos + 4)
+                    mask_bytes = bytes(buf[pos : pos + 4])
+                    pos += 4
+                _ensure(pos + length)
+                payload = bytes(buf[pos : pos + length])
+                del buf[: pos + length]
+                if masked:
+                    payload = bytes(b ^ mask_bytes[i % 4] for i, b in enumerate(payload))
+                return opcode, payload
+
+            ws_buf = _read_ws_http_101(s_old)
+            op_init, payload_init = _read_ws_frame(s_old, ws_buf)
+            self.assertEqual(op_init, 0x1)
+            self.assertEqual(json.loads(payload_init.decode("utf-8")), {"type": "auth.ok"})
             fresh_routes = RouteRegistry()
             fresh_ctx = SimpleNamespace(
                 register_route=fresh_routes.register,
@@ -1331,17 +1378,13 @@ class FullDashboardUnifiedAuthTest(unittest.TestCase):
             self.assertEqual(self.call("/agent/api/v1/review-meetings", cookie=c_old).status, 403)
             self.assertEqual(self.call("/agent/api/v1/mail/recent", bearer=pw_sess["session_token"]).status, 200)
             self.assertEqual(self.call("/api/report", bearer="edge-machine-secret-123456", method="POST").status, 200)
-            s_old.settimeout(1.0)
-            frames = b""
-            for _ in range(3):
-                chunk = s_old.recv(256)
-                if not chunk:
+            s_old.settimeout(2.0)
+            while True:
+                op_next, payload_next = _read_ws_frame(s_old, ws_buf)
+                if op_next == 0x8:
+                    self.assertGreaterEqual(len(payload_next), 2)
+                    self.assertEqual(int.from_bytes(payload_next[:2], "big"), 4001)
                     break
-                frames += chunk
-                if b"\x88" in frames:
-                    break
-            idx = frames.find(b"\x88")
-            self.assertTrue(idx >= 0 and len(frames) >= idx + 4 and int.from_bytes(frames[idx + 2 : idx + 4], "big") == 4001)
             s_old.close()
 
     def test_startup_cleanup_failure_blocks_all_oidc_keeps_password_and_edge(self):

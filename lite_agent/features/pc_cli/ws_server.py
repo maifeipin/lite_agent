@@ -579,6 +579,7 @@ class PcCliWsServer:
     ) -> None:
         client_id = f"cli_{uuid.uuid4().hex[:10]}"
         authed = pre_authed
+        hub_registered = False
         meta = session_meta or {}
         token_in_use = auth_token
         recheck_task: Optional[asyncio.Task[Any]] = None
@@ -623,10 +624,6 @@ class PcCliWsServer:
                     return
                 meta = resolved
                 authed = True
-                await conn.send_json({"type": "auth.ok"})
-
-            if cookie_authed:
-                await conn.send_json({"type": "auth.ok"})
 
             with self._clients_lock:
                 self._active_clients[client_id] = {
@@ -638,9 +635,35 @@ class PcCliWsServer:
                     "auth_method": meta.get("auth_method"),
                 }
             if not meta.get("static") and self.session_info_resolver is not None and token_in_use:
+                try:
+                    still_valid = await asyncio.to_thread(self.session_info_resolver, token_in_use)
+                except Exception:
+                    still_valid = None
+                if not isinstance(still_valid, dict) or conn._closed:
+                    if not conn._closed:
+                        if not pre_authed:
+                            await conn.send_json({"type": "auth.error", "error": "Unauthorized"})
+                        await conn.close(4001, "session_revoked")
+                    return
+                meta = still_valid
+                with self._clients_lock:
+                    if client_id in self._active_clients:
+                        self._active_clients[client_id].update(
+                            {
+                                "session_id": meta.get("session_id"),
+                                "idp_sid": meta.get("idp_sid"),
+                                "username": meta.get("username"),
+                                "auth_method": meta.get("auth_method"),
+                            }
+                        )
                 recheck_task = asyncio.create_task(_recheck_loop())
+            elif conn._closed:
+                return
 
             self.hub.register_client(client_id, conn.send_json_threadsafe, bot_id=None)
+            hub_registered = True
+            if not pre_authed or cookie_authed:
+                await conn.send_json({"type": "auth.ok"})
             while True:
                 raw = await conn.recv_text()
                 if raw is None:
@@ -674,6 +697,6 @@ class PcCliWsServer:
                     pass
             with self._clients_lock:
                 self._active_clients.pop(client_id, None)
-            if authed:
+            if hub_registered:
                 self.hub.unregister_client(client_id)
             await conn.close()
