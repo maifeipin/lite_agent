@@ -1453,12 +1453,20 @@
           <button class="btn btn-icon" @click="showTokenModal = false">✕</button>
         </div>
         <div class="drawer-body">
-          <div class="desktop-seg-tabs" style="padding:0 0 12px;grid-template-columns:1fr 1fr;">
-            <button type="button" class="desktop-seg-btn" :class="{ active: authMode === 'password' }" @click="authMode = 'password'">账号密码登录</button>
+          <div class="desktop-seg-tabs" :style="{ padding: '0 0 12px', gridTemplateColumns: `repeat(${(passkeyLoginEnabled ? 1 : 0) + (passwordLoginEnabled ? 1 : 0) + 1}, 1fr)` }">
+            <button v-if="passkeyLoginEnabled" type="button" class="desktop-seg-btn" :class="{ active: authMode === 'passkey' }" @click="authMode = 'passkey'">Pocket ID 登录</button>
+            <button v-if="passwordLoginEnabled" type="button" class="desktop-seg-btn" :class="{ active: authMode === 'password' }" @click="authMode = 'password'">账号密码登录</button>
             <button type="button" class="desktop-seg-btn" :class="{ active: authMode === 'token' }" @click="authMode = 'token'">Token 直连</button>
           </div>
 
-          <template v-if="authMode === 'password'">
+          <template v-if="authMode === 'passkey'">
+            <div style="font-size:13px;color:var(--muted);line-height:1.6;margin-bottom:12px;">
+              当前服务已启用 Pocket ID 统一登录，点击下方按钮前往完成验证后将自动恢复连接。
+            </div>
+            <button class="btn btn-primary" style="width:100%;padding:11px;" @click="handlePasskeyLogin">使用 Pocket ID 登录</button>
+          </template>
+
+          <template v-else-if="authMode === 'password'">
             <div class="field">
               <label>账号</label>
               <input v-model="loginUsername" type="text" autocomplete="username" placeholder="输入 Lite Agent 登录账号" @keydown.enter.prevent="handlePasswordLogin" />
@@ -1485,6 +1493,6 @@
     </div>
   </div>
 
-  <script type="module" src="./app.js?v=38"></script>
+  <script type="module" src="./app.js?v=39"></script>
 </body>
 </html>

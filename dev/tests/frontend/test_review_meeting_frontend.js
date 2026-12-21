@@ -1101,10 +1101,11 @@ function login() {
         // (d) app.js 启动序列与 index.html 资源版本契约
         const rawMobileApp = fs.readFileSync('web_dashboard/mobile/app.js', 'utf8');
         const idxAwait = rawMobileApp.indexOf('await awaitNativeInitialToken();');
-        const idxComplete = rawMobileApp.indexOf('await completeInitialStartup();', idxAwait);
-        assert.ok(idxAwait > 0 && idxComplete > idxAwait, 'app.js must awaitNativeInitialToken before completeInitialStartup on startup');
-        assert.ok(rawMobileApp.includes("from './store.js?v=28'"), 'app.js must reference bumped store.js?v=28');
-        assert.ok(mobileHtml.includes('./app.js?v=38'), 'index.html must reference bumped app.js?v=38');
+        const idxResolveWeb = rawMobileApp.indexOf('await resolveWebInitialPasskey();', idxAwait);
+        const idxComplete = rawMobileApp.indexOf('await completeInitialStartup();', idxResolveWeb);
+        assert.ok(idxAwait > 0 && idxResolveWeb > idxAwait && idxComplete > idxResolveWeb, 'app.js must run awaitNativeInitialToken -> resolveWebInitialPasskey -> completeInitialStartup');
+        assert.ok(rawMobileApp.includes("from './store.js?v=29'"), 'app.js must reference bumped store.js?v=29');
+        assert.ok(mobileHtml.includes('./app.js?v=39'), 'index.html must reference bumped app.js?v=39');
     } finally {
         globalThis.fetch = origFetchBeforeInit;
         delete globalThis.window.AndroidPcCliVoiceChannel;
@@ -1371,6 +1372,402 @@ function login() {
                 appCtx.cleanup();
             }
         }
+
+        // 24(a): Web 端已通过 Pocket ID Cookie 登录且浏览器残留旧 localStorage Token -> 自动清理旧 Token 并以 Cookie 模式建连/拉取（零 401/403）
+        {
+            localStorage.clear();
+            sessionStorage.clear();
+            delete globalThis.window.AndroidPcCliVoiceChannel;
+            localStorage.setItem('pc_cli_client_token', '3hcutR92RuafodYzFyzqpBQq');
+            localStorage.setItem('pc_cli_manual_token_persisted', '1');
+            sockets.length = 0;
+            const fetchLog = [];
+            globalThis.fetch = async (url, opts = {}) => {
+                const u = String(url);
+                const hdrs = (opts && opts.headers) || {};
+                const auth = hdrs.Authorization || '';
+                fetchLog.push({ url: u, auth, credentials: opts.credentials || '', mailView: hdrs['X-Mail-View'] || '' });
+                if (u.endsWith('/auth/passkey/session')) {
+                    if (auth) {
+                        return { ok: false, status: 403, json: async () => ({ error: 'unexpected bearer' }) };
+                    }
+                    return { ok: true, status: 200, json: async () => ({ enabled: true, mode: 'full', csrf: 'pk-csrf-24a', ttl: 900 }) };
+                }
+                if (auth) {
+                    return { ok: false, status: 403, json: async () => ({ error: 'stale bearer must not be sent' }) };
+                }
+                if (u.includes('/nodes')) return { ok: true, status: 200, json: async () => ({ success: true, nodes: [{ node_id: 'n1', status: 'online' }] }) };
+                if (u.includes('/bots')) return { ok: true, status: 200, json: async () => ({ success: true, bots: [{ bot_id: 'b1', status: 'idle' }] }) };
+                if (u.includes('/approvals')) return { ok: true, status: 200, json: async () => ({ success: true, approvals: [] }) };
+                if (u.includes('/models')) return { ok: true, status: 200, json: async () => ({ success: true, models: ['gpt-5.4'], default_model: 'gpt-5.4' }) };
+                return { ok: true, status: 200, json: async () => ({ success: true, sessions: [], active_session_id: null, total: 0, has_more: false, events: [] }) };
+            };
+            const appCtx = await bootMobileApp('24a');
+            try {
+                await appCtx.runMounted();
+                await new Promise((r) => setTimeout(r, 25));
+
+                assert.equal(appCtx.storeMod.store.token, '', 'stale legacy token must be deactivated in current runtime');
+                assert.equal(localStorage.getItem('pc_cli_client_token'), '3hcutR92RuafodYzFyzqpBQq', 'shared localStorage token must be preserved across tabs');
+                assert.equal(localStorage.getItem('pc_cli_manual_token_persisted'), '1');
+                assert.ok(appCtx.storeMod.getCredentialEpoch() >= 1, 'identity switch must bump credentialEpoch');
+                assert.equal(appCtx.storeMod.isPasskeySessionActive(), true);
+                assert.equal(sockets.length, 1);
+                assert.equal(sockets[0].url, 'wss://mail.maifeipin.com/ws/pc-cli/client', 'must connect Cookie WS without ?auth=token');
+                assert.ok(fetchLog.filter((c) => c.auth).length === 0, 'must NOT send any stale Authorization Bearer request');
+                for (const pathPart of ['/nodes', '/bots', '/approvals', '/models']) {
+                    const hit = fetchLog.find((c) => c.url.includes(pathPart));
+                    assert.ok(hit && hit.credentials === 'same-origin' && hit.mailView === '1', `${pathPart} must use Passkey cookie`);
+                }
+                assert.equal(appCtx.vm.showTokenModal.value, false);
+            } finally {
+                appCtx.cleanup();
+            }
+        }
+
+        // 24(b): 同标签页残留 sessionStorage[pc_cli_token_source=manual] + 旧 localStorage Token，登录后依然自动切回 Passkey Cookie
+        {
+            localStorage.clear();
+            sessionStorage.clear();
+            delete globalThis.window.AndroidPcCliVoiceChannel;
+            localStorage.setItem('pc_cli_client_token', 'stale-same-tab-token');
+            localStorage.setItem('pc_cli_manual_token_persisted', '1');
+            sessionStorage.setItem('pc_cli_token_source', 'manual');
+            sockets.length = 0;
+            const fetchLog = [];
+            globalThis.fetch = async (url, opts = {}) => {
+                const u = String(url);
+                const hdrs = (opts && opts.headers) || {};
+                fetchLog.push({ url: u, auth: hdrs.Authorization || '' });
+                if (u.endsWith('/auth/passkey/session')) {
+                    return { ok: true, status: 200, json: async () => ({ enabled: true, mode: 'full', csrf: 'pk-csrf-24b', ttl: 900 }) };
+                }
+                if (hdrs.Authorization) return { ok: false, status: 403, json: async () => ({}) };
+                return { ok: true, status: 200, json: async () => ({ success: true, nodes: [], bots: [], approvals: [], models: [] }) };
+            };
+            const appCtx = await bootMobileApp('24b');
+            try {
+                await appCtx.runMounted();
+                await new Promise((r) => setTimeout(r, 25));
+                assert.equal(localStorage.getItem('pc_cli_client_token'), 'stale-same-tab-token', 'must preserve shared localStorage');
+                assert.equal(sessionStorage.getItem('pc_cli_token_source'), 'manual', 'must not mutate persisted session marker');
+                assert.equal(appCtx.storeMod.store.token, '');
+                assert.equal(appCtx.storeMod.isPasskeySessionActive(), true);
+                assert.equal(await appCtx.storeMod.ensurePasskeySession({ force: true }), true, 'suspended manual marker must allow subsequent Passkey re-probe');
+                assert.equal(sockets[0].url, 'wss://mail.maifeipin.com/ws/pc-cli/client');
+                assert.equal(fetchLog.filter((c) => c.auth).length, 0);
+            } finally {
+                appCtx.cleanup();
+            }
+        }
+
+        // 24(c): 直接调用 store.js 时，残留 localStorage Token 触发 403 与 WS auth.error，可无感切回 Passkey 并重试成功
+        {
+            localStorage.clear();
+            sessionStorage.clear();
+            delete globalThis.window.AndroidPcCliVoiceChannel;
+            localStorage.setItem('pc_cli_client_token', 'stale-direct-token');
+            sockets.length = 0;
+            const directMod = await import(`${storeAbsUrl}?direct_fallback_24c=1`);
+            let passkeyReady = false;
+            const seenUrls = [];
+            globalThis.fetch = async (url, opts = {}) => {
+                const u = String(url);
+                const hdrs = (opts && opts.headers) || {};
+                const auth = hdrs.Authorization || '';
+                seenUrls.push({ url: u, auth });
+                if (u.endsWith('/auth/passkey/session')) {
+                    return passkeyReady
+                        ? { ok: true, status: 200, json: async () => ({ enabled: true, mode: 'full', csrf: 'pk-csrf-24c', ttl: 900 }) }
+                        : { ok: false, status: 401, json: async () => ({}) };
+                }
+                if (auth) {
+                    return { ok: false, status: 403, json: async () => ({ error: 'Forbidden' }) };
+                }
+                if (opts.credentials === 'same-origin' && hdrs['X-Mail-View'] === '1') {
+                    return { ok: true, status: 200, json: async () => ({ success: true, bots: [{ bot_id: 'bot_pk_ok' }] }) };
+                }
+                return { ok: false, status: 401, json: async () => ({}) };
+            };
+            directMod.connectWs();
+            assert.equal(sockets.length, 1);
+            assert.equal(sockets[0].url, 'wss://mail.maifeipin.com/ws/pc-cli/client?auth=token');
+            sockets[0].onopen();
+            passkeyReady = true;
+            sockets[0].onmessage({ data: JSON.stringify({ type: 'auth.error', error: 'Unauthorized' }) });
+            const bots = await directMod.fetchBots();
+            await new Promise((r) => setTimeout(r, 20));
+            assert.equal(bots[0].bot_id, 'bot_pk_ok');
+            assert.equal(directMod.isPasskeySessionActive(), true);
+            assert.ok(sockets.some((s) => s.url === 'wss://mail.maifeipin.com/ws/pc-cli/client'), 'WS must reconnect in Cookie mode');
+        }
+
+        // 24(d): 无 Passkey 会话（/passkey/session 返回 401）时，Web 端有效静态 localStorage Token 保持保留不误删
+        {
+            localStorage.clear();
+            sessionStorage.clear();
+            delete globalThis.window.AndroidPcCliVoiceChannel;
+            localStorage.setItem('pc_cli_client_token', 'valid-static-web-tok');
+            localStorage.setItem('pc_cli_manual_token_persisted', '1');
+            sockets.length = 0;
+            const fetchLog = [];
+            globalThis.fetch = async (url, opts = {}) => {
+                const u = String(url);
+                const auth = (opts && opts.headers && opts.headers.Authorization) || '';
+                fetchLog.push({ url: u, auth });
+                if (u.endsWith('/auth/passkey/session')) {
+                    return { ok: false, status: 401, json: async () => ({ error: 'unauthorized' }) };
+                }
+                if (auth === 'Bearer valid-static-web-tok') {
+                    return { ok: true, status: 200, json: async () => ({ success: true, nodes: [], bots: [], approvals: [], models: [] }) };
+                }
+                return { ok: false, status: 401, json: async () => ({}) };
+            };
+            const appCtx = await bootMobileApp('24d');
+            try {
+                await appCtx.runMounted();
+                await new Promise((r) => setTimeout(r, 25));
+                assert.equal(localStorage.getItem('pc_cli_client_token'), 'valid-static-web-tok');
+                assert.equal(sockets[0].url, 'wss://mail.maifeipin.com/ws/pc-cli/client?auth=token');
+                assert.ok(fetchLog.some((c) => c.url.includes('/bots') && c.auth === 'Bearer valid-static-web-tok'));
+            } finally {
+                appCtx.cleanup();
+            }
+        }
+
+        // 24(e): 关闭密码登录且启用 Pocket ID 时，打开 Web 鉴权弹窗自动切换至 Pocket ID 登录，且点击跳顶层窗口登录
+        {
+            localStorage.clear();
+            sessionStorage.clear();
+            delete globalThis.window.AndroidPcCliVoiceChannel;
+            sockets.length = 0;
+            let topNavigated = '';
+            const origTopDesc = Object.getOwnPropertyDescriptor(globalThis.window, 'top');
+            Object.defineProperty(globalThis.window, 'top', {
+                configurable: true,
+                value: { location: { assign: (url) => { topNavigated = String(url); } } },
+            });
+            globalThis.fetch = async (url) => {
+                const u = String(url);
+                if (u.endsWith('/auth/passkey/status')) {
+                    return { ok: true, status: 200, json: async () => ({ enabled: true, mode: 'full', password_login_enabled: false }) };
+                }
+                return { ok: false, status: 401, json: async () => ({ error: 'unauthorized' }) };
+            };
+            const appCtx = await bootMobileApp('24e');
+            try {
+                await appCtx.runMounted();
+                await new Promise((r) => setTimeout(r, 30));
+                assert.equal(appCtx.vm.showTokenModal.value, true);
+                assert.equal(appCtx.vm.passkeyLoginEnabled.value, true);
+                assert.equal(appCtx.vm.passwordLoginEnabled.value, false);
+                assert.equal(appCtx.vm.authMode.value, 'passkey');
+                appCtx.vm.handlePasskeyLogin();
+                assert.equal(topNavigated, '/login.html', 'iframe Pocket ID login must navigate top window');
+            } finally {
+                appCtx.cleanup();
+                if (origTopDesc) Object.defineProperty(globalThis.window, 'top', origTopDesc);
+                else delete globalThis.window.top;
+            }
+        }
+
+        // 24(f): 切换身份必须更新凭据代次与清理旧状态，丢弃并发迟到 200/401/403 响应，且禁止跨身份自动重试写请求
+        {
+            localStorage.clear();
+            sessionStorage.clear();
+            delete globalThis.window.AndroidPcCliVoiceChannel;
+            localStorage.setItem('pc_cli_client_token', 'stale-concurrent-tok');
+            sockets.length = 0;
+            const modF = await import(`${storeAbsUrl}?concurrent_epoch_24f=1`);
+            const epochBefore = modF.getCredentialEpoch();
+            modF.store.bots = [{ bot_id: 'old_token_bot' }];
+            modF.store.nodes = [{ node_id: 'old_token_node' }];
+            modF.store.wsState = 'disconnected';
+
+            let releaseLateNodes200;
+            let releaseLateApprovals401;
+            const postWithCookieCalls = [];
+            globalThis.fetch = async (url, opts = {}) => {
+                const u = String(url);
+                const hdrs = (opts && opts.headers) || {};
+                const auth = hdrs.Authorization || '';
+                const method = String((opts && opts.method) || 'GET').toUpperCase();
+                if (u.endsWith('/auth/passkey/session')) {
+                    return { ok: true, status: 200, json: async () => ({ enabled: true, mode: 'full', csrf: 'pk-csrf-24f', ttl: 900 }) };
+                }
+                if (auth) {
+                    if (u.includes('/nodes')) {
+                        return await new Promise((resolve) => {
+                            releaseLateNodes200 = () => resolve({
+                                ok: true, status: 200, json: async () => ({ success: true, nodes: [{ node_id: 'late_bearer_node' }] }),
+                            });
+                        });
+                    }
+                    if (u.includes('/approvals')) {
+                        return await new Promise((resolve) => {
+                            releaseLateApprovals401 = () => resolve({
+                                ok: false, status: 401, json: async () => ({ error: 'late 401' }),
+                            });
+                        });
+                    }
+                    return { ok: false, status: 403, json: async () => ({ error: 'Forbidden' }) };
+                }
+                if (method !== 'GET' && u.includes('/bots')) {
+                    postWithCookieCalls.push({ url: u, method, csrf: hdrs['X-Mail-CSRF'] || '' });
+                    return { ok: true, status: 201, json: async () => ({ success: true, bot: { bot_id: 'should_not_create' } }) };
+                }
+                if (u.includes('/bots')) {
+                    return { ok: true, status: 200, json: async () => ({ success: true, bots: [{ bot_id: 'passkey_bot_1' }] }) };
+                }
+                return { ok: true, status: 200, json: async () => ({ success: true }) };
+            };
+
+            const lateNodesP = modF.fetchNodes().catch((e) => e);
+            const lateApprovalsP = modF.fetchPendingApprovals().catch((e) => e);
+            // 通过触发 fetchBots() 403 完成身份切换（旧 bots/nodes 状态清零，代次递增，并重发读请求）
+            const botsRes = await modF.fetchBots();
+            assert.ok(modF.getCredentialEpoch() > epochBefore, 'identity switch MUST bump credentialEpoch');
+            assert.equal(botsRes[0].bot_id, 'passkey_bot_1');
+            assert.deepEqual(modF.store.nodes, [], 'old Bearer nodes state must be cleared on switch');
+            assert.equal(modF.store.wsState, 'disconnected');
+
+            // 放行切换前已发出的迟到 200 /nodes 与迟到 401 /approvals：二者均必须被丢弃，既不污染状态也不把界面推回 auth_required
+            while (typeof releaseLateNodes200 !== 'function' || typeof releaseLateApprovals401 !== 'function') {
+                await new Promise((r) => setTimeout(r, 2));
+            }
+            releaseLateNodes200();
+            releaseLateApprovals401();
+            const lateNodesErr = await lateNodesP;
+            const lateApprovalsErr = await lateApprovalsP;
+            assert.ok(lateNodesErr instanceof Error && /凭证已变更/.test(lateNodesErr.message), 'late 200 from old identity must be discarded');
+            assert.ok(lateApprovalsErr instanceof Error && /凭证已变更/.test(lateApprovalsErr.message), 'late 401 from old identity must be discarded');
+            assert.deepEqual(modF.store.nodes, [], 'late 200 from old identity MUST NOT overwrite new identity state');
+            assert.notEqual(modF.store.wsState, 'auth_required', 'late 401 from old identity MUST NOT revert recovered wsState');
+
+            // 验证写请求（POST /bots）在刚切换身份时严禁自动用新身份重放
+            const modWrite = await import(`${storeAbsUrl}?write_guard_24f=1`);
+            localStorage.setItem('pc_cli_client_token', 'stale-write-tok');
+            const writeErr = await modWrite.createBot({ name: 'wbot', node_id: 'n1', engine: 'codex', cwd: '/tmp' }).catch((e) => e);
+            assert.ok(writeErr instanceof Error && /Pocket ID/.test(writeErr.message), 'write mutation must abort instead of auto-retrying across identities');
+            assert.equal(postWithCookieCalls.length, 0, 'POST mutation MUST NOT be auto-retried under switched Passkey identity');
+        }
+
+        // 24(g): 弱网下 /auth/passkey/session 探测短超时立即放行启动并保留原 Token，迟到响应不篡改状态
+        {
+            localStorage.clear();
+            sessionStorage.clear();
+            delete globalThis.window.AndroidPcCliVoiceChannel;
+            localStorage.setItem('pc_cli_client_token', 'valid-token-slow-net');
+            localStorage.setItem('pc_cli_manual_token_persisted', '1');
+            sockets.length = 0;
+            const modTimeout = await import(`${storeAbsUrl}?weak_net_timeout_24g=1`);
+            let aborted = false;
+            let resolveHungProbe;
+            globalThis.fetch = async (url, opts = {}) => {
+                const u = String(url);
+                if (u.endsWith('/auth/passkey/session')) {
+                    if (opts && opts.signal && typeof opts.signal.addEventListener === 'function') {
+                        opts.signal.addEventListener('abort', () => { aborted = true; });
+                    }
+                    // 刻意忽略 abort，模拟底层 mock/环境延迟 120ms 返回，验证超时后也不得篡改状态
+                    return await new Promise((resolve) => {
+                        resolveHungProbe = () => resolve({
+                            ok: true, status: 200, json: async () => ({ enabled: true, mode: 'full', csrf: 'late-csrf-ignored', ttl: 900 }),
+                        });
+                        setTimeout(resolveHungProbe, 120);
+                    });
+                }
+                return { ok: true, status: 200, json: async () => ({ success: true }) };
+            };
+            const startedAt = Date.now();
+            const ok = await modTimeout.resolveWebInitialPasskey(25);
+            const elapsed = Date.now() - startedAt;
+            assert.equal(ok, false);
+            assert.ok(elapsed < 100, `Passkey probe timeout must unblock quickly (took ${elapsed}ms)`);
+            assert.equal(aborted, true, 'timeout must abort underlying fetch request');
+            assert.equal(modTimeout.store.token, 'valid-token-slow-net', 'existing token must remain active on probe timeout');
+            assert.equal(modTimeout.isPasskeySessionActive(), false);
+            await new Promise((r) => setTimeout(r, 140));
+            assert.equal(modTimeout.store.token, 'valid-token-slow-net', 'late resolved ignored fetch must not mutate active token');
+            assert.equal(modTimeout.isPasskeySessionActive(), false);
+        }
+
+        // 24(h): 首屏请求途中才切回 Pocket ID（即使不走 WS），app.js 必须按新代次重跑完整初始化（含 models）
+        {
+            localStorage.clear();
+            sessionStorage.clear();
+            delete globalThis.window.AndroidPcCliVoiceChannel;
+            localStorage.setItem('pc_cli_client_token', 'stale-mid-startup-tok');
+            sockets.length = 0;
+            let passkeyProbeCount = 0;
+            const cookieRequests = [];
+            globalThis.fetch = async (url, opts = {}) => {
+                const u = String(url);
+                const hdrs = (opts && opts.headers) || {};
+                const auth = hdrs.Authorization || '';
+                if (u.endsWith('/auth/passkey/session')) {
+                    passkeyProbeCount += 1;
+                    // 第 1 次（首屏 resolveWebInitialPasskey）暂未返回有效会话，第 2 次（refreshAll 403 回退）恢复有效会话
+                    if (passkeyProbeCount === 1) {
+                        return { ok: false, status: 401, json: async () => ({}) };
+                    }
+                    return { ok: true, status: 200, json: async () => ({ enabled: true, mode: 'full', csrf: 'pk-csrf-24h', ttl: 900 }) };
+                }
+                if (auth) {
+                    return { ok: false, status: 403, json: async () => ({ error: 'Forbidden' }) };
+                }
+                if (opts.credentials === 'same-origin' && hdrs['X-Mail-View'] === '1') {
+                    cookieRequests.push(u);
+                    if (u.includes('/nodes')) return { ok: true, status: 200, json: async () => ({ success: true, nodes: [{ node_id: 'n_24h', status: 'online' }] }) };
+                    if (u.includes('/bots')) return { ok: true, status: 200, json: async () => ({ success: true, bots: [{ bot_id: 'b_24h', status: 'idle' }] }) };
+                    if (u.includes('/approvals')) return { ok: true, status: 200, json: async () => ({ success: true, approvals: [] }) };
+                    if (u.includes('/models')) return { ok: true, status: 200, json: async () => ({ success: true, models: ['gpt-5.4-recovered'], default_model: 'gpt-5.4-recovered' }) };
+                }
+                return { ok: true, status: 200, json: async () => ({ success: true, sessions: [], active_session_id: null, total: 0, has_more: false, events: [] }) };
+            };
+            const appCtx = await bootMobileApp('24h');
+            try {
+                await appCtx.runMounted();
+                await new Promise((r) => setTimeout(r, 40));
+                assert.equal(appCtx.storeMod.isPasskeySessionActive(), true);
+                for (const pathPart of ['/nodes', '/bots', '/approvals', '/models']) {
+                    assert.ok(cookieRequests.some((u) => u.includes(pathPart)), `mid-startup recovery must refetch ${pathPart}`);
+                }
+                assert.deepEqual(appCtx.storeMod.store.models, ['gpt-5.4-recovered'], 'models list must be populated without relying on WS');
+            } finally {
+                appCtx.cleanup();
+            }
+        }
+
+        // 24(i): 无旧 Token 的干净浏览器下 ensurePasskeySession() 弱网挂起也受有限超时约束，不会卡死首屏
+        {
+            localStorage.clear();
+            sessionStorage.clear();
+            delete globalThis.window.AndroidPcCliVoiceChannel;
+            sockets.length = 0;
+            const modCleanTimeout = await import(`${storeAbsUrl}?clean_probe_timeout_24i=1`);
+            let aborted = false;
+            globalThis.fetch = async (url, opts = {}) => {
+                if (String(url).endsWith('/auth/passkey/session')) {
+                    if (opts && opts.signal && typeof opts.signal.addEventListener === 'function') {
+                        opts.signal.addEventListener('abort', () => { aborted = true; });
+                    }
+                    return await new Promise((resolve) => setTimeout(() => resolve({
+                        ok: true, status: 200, json: async () => ({ enabled: true, mode: 'full', csrf: 'late-clean-csrf' }),
+                    }), 120));
+                }
+                return { ok: false, status: 401, json: async () => ({}) };
+            };
+            const t0 = Date.now();
+            const ok = await modCleanTimeout.ensurePasskeySession({ force: true, timeoutMs: 25 });
+            const dt = Date.now() - t0;
+            assert.equal(ok, false);
+            assert.ok(dt < 100, `clean ensurePasskeySession must time out promptly (took ${dt}ms)`);
+            assert.equal(aborted, true);
+            assert.equal(modCleanTimeout.isPasskeySessionActive(), false);
+            await new Promise((r) => setTimeout(r, 140));
+            assert.equal(modCleanTimeout.isPasskeySessionActive(), false, 'timed-out clean probe must not activate session late');
+        }
     } finally {
         globalThis.fetch = origFetchStartup;
         globalThis.setTimeout = origSetTimeoutStartup;
@@ -1383,5 +1780,5 @@ function login() {
         delete globalThis.__TEST_BOOT_APP_SETUP__;
     }
 
-    console.log('Meeting & PC CLI session frontend: 23 scenarios passed');
+    console.log('Meeting & PC CLI session frontend: 24 scenarios passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

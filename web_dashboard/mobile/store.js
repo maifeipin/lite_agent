@@ -157,6 +157,8 @@ const MAX_WS_WEB_REFRESH_ATTEMPTS = 1;
 let _passkeySession = { active: false, csrf: '', checked: false };
 let _passkeyProbePromise = null;
 let _passkeyProbePending = false;
+let _passkeyOverridePromise = null;
+let _legacyManualSuspended = false;
 let _nativeInitWaiters = [];
 const _credentialReadyListeners = new Set();
 
@@ -169,7 +171,7 @@ export function onCredentialApplied(listener) {
 }
 
 function notifyCredentialApplied(token, source = 'native') {
-  if (!token || !_credentialReadyListeners.size) return;
+  if ((!token && source !== 'passkey') || !_credentialReadyListeners.size) return;
   for (const fn of Array.from(_credentialReadyListeners)) {
     try { fn(token, source); } catch (_) {}
   }
@@ -268,6 +270,16 @@ function resetCredentialBoundState() {
   store.loadingFavorites = false;
 }
 
+function clearPersistedManualTokenResidue() {
+  try {
+    if (sessionStorage.getItem(TOKEN_SOURCE_KEY) === 'manual') {
+      sessionStorage.removeItem(TOKEN_SOURCE_KEY);
+    }
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
+    localStorage.removeItem(MANUAL_TOKEN_PERSIST_KEY);
+  } catch (_) {}
+}
+
 export function saveToken(tok, options = {}) {
   const clean = (tok || '').trim();
   const rawSource = options && options.source;
@@ -284,9 +296,11 @@ export function saveToken(tok, options = {}) {
     _webRefreshPromise = null;
     _wsWebRefreshAttempts = 0;
     _webAuthRefreshPending = false;
+    _legacyManualSuspended = false;
     _passkeySession = { active: false, csrf: '', checked: false };
     _passkeyProbePromise = null;
     _passkeyProbePending = false;
+    _passkeyOverridePromise = null;
     _nativeAuthRefreshPending = false;
     _nativeRefreshTimedOutEpoch = -1;
     _lastRejectedNativeToken = '';
@@ -347,11 +361,7 @@ export function saveToken(tok, options = {}) {
       localStorage.setItem(TOKEN_STORAGE_KEY, clean);
       localStorage.setItem(MANUAL_TOKEN_PERSIST_KEY, '1');
     } else {
-      if (sessionStorage.getItem(TOKEN_SOURCE_KEY) === 'manual') {
-        sessionStorage.removeItem(TOKEN_SOURCE_KEY);
-      }
-      localStorage.removeItem(TOKEN_STORAGE_KEY);
-      localStorage.removeItem(MANUAL_TOKEN_PERSIST_KEY);
+      clearPersistedManualTokenResidue();
     }
   } catch (_) {}
 }
@@ -384,13 +394,151 @@ function canProbePasskey() {
   if (store.token) return false;
   if (hasNativeBridge()) return false;
   try {
-    if (sessionStorage.getItem(TOKEN_SOURCE_KEY) === 'manual') return false;
+    if (!_legacyManualSuspended && sessionStorage.getItem(TOKEN_SOURCE_KEY) === 'manual') return false;
     if (sessionStorage.getItem(USER_REFRESH_TOKEN_KEY)) return false;
   } catch (_) {}
   return true;
 }
 
-export async function ensurePasskeySession({ force = false } = {}) {
+async function fetchPasskeySessionCsrf({ timeoutMs = 0 } = {}) {
+  if (typeof window !== 'undefined' && window.__passkeyAuth
+      && window.__passkeyAuth.active && window.__passkeyAuth.csrf
+      && (!window.__passkeyAuth.mode || window.__passkeyAuth.mode === 'full')) {
+    return String(window.__passkeyAuth.csrf);
+  }
+  const controller = (timeoutMs > 0 && typeof AbortController === 'function')
+    ? new AbortController()
+    : null;
+  const fetchOpts = {
+    headers: { 'X-Mail-View': '1' },
+    credentials: 'same-origin',
+    cache: 'no-store',
+  };
+  if (controller) {
+    fetchOpts.signal = controller.signal;
+  }
+  let timer = null;
+  const fetchPromise = (async () => {
+    const resp = await fetch('/agent/api/v1/auth/passkey/session', fetchOpts);
+    if (!resp.ok) return '';
+    const data = await resp.json().catch(() => ({}));
+    if (!data || !data.enabled || !data.csrf || (data.mode && data.mode !== 'full')) {
+      return '';
+    }
+    return String(data.csrf);
+  })();
+  if (timeoutMs <= 0) {
+    return fetchPromise;
+  }
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      if (controller) {
+        try { controller.abort(); } catch (_) {}
+      }
+      reject(new Error('Passkey probe timeout'));
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([fetchPromise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    // Avoid unhandled rejection if fetch settles after timeout race
+    fetchPromise.catch(() => '');
+  }
+}
+
+function canOverrideLegacyManualTokenWithPasskey() {
+  if (hasNativeBridge() || _userExplicitOverride || _legacyManualSuspended) return false;
+  if (_tokenSource !== 'manual' || !store.token) return false;
+  try {
+    const rt = sessionStorage.getItem(USER_REFRESH_TOKEN_KEY);
+    if (rt && rt.trim()) return false;
+  } catch (_) {}
+  return true;
+}
+
+function deactivateLegacyManualTokenForPasskey(csrf, { notify = true } = {}) {
+  const hadActiveNonCookieWs = Boolean(
+    _ws &&
+    _wsMeta &&
+    !_wsMeta.isCookie &&
+    !_ws.closed &&
+    (_ws.readyState === undefined || (_ws.readyState !== 2 && _ws.readyState !== 3))
+  );
+  _credentialEpoch += 1;
+  const nextEpoch = _credentialEpoch;
+  store.credentialEpoch = nextEpoch;
+  _webRefreshPromise = null;
+  _wsWebRefreshAttempts = 0;
+  _passkeyProbePromise = null;
+  _passkeyProbePending = false;
+  _passkeyOverridePromise = null;
+  _nativeAuthRefreshPending = false;
+  _nativeRefreshTimedOutEpoch = -1;
+  _lastRejectedNativeToken = '';
+  _lastAutoReconnectedNativeTok = '';
+  _nativeTransientToken = '';
+  _nativeTransientEpoch = -1;
+  _nativeTransientCount = 0;
+  _rejectedNativeTokens.clear();
+  resetCredentialBoundState();
+  // 仅在当前运行时停用旧手动 Token，不删除共享 localStorage，避免影响其他标签页或主动保留的配置
+  _legacyManualSuspended = true;
+  _tokenSource = '';
+  store.token = '';
+  store.wsState = 'disconnected';
+  _passkeySession = { active: true, csrf, checked: true };
+  if (hadActiveNonCookieWs && !_webAuthRefreshPending) {
+    connectWs();
+  }
+  if (notify) {
+    notifyCredentialApplied('', 'passkey');
+  }
+  return nextEpoch;
+}
+
+export async function resolveWebInitialPasskey(timeoutMs = 1500) {
+  if (!canOverrideLegacyManualTokenWithPasskey()) {
+    return isPasskeySessionActive();
+  }
+  const res = await trySwitchToPasskeySession({ expectedEpoch: _credentialEpoch, timeoutMs, notify: false });
+  return Boolean(res && res.switched);
+}
+
+async function trySwitchToPasskeySession({ expectedEpoch = _credentialEpoch, timeoutMs = 1500, notify = true } = {}) {
+  if (!canOverrideLegacyManualTokenWithPasskey() || _credentialEpoch !== expectedEpoch) {
+    return { switched: false, newEpoch: _credentialEpoch };
+  }
+  if (_passkeyOverridePromise) {
+    return _passkeyOverridePromise;
+  }
+  let cancelled = false;
+  const p = (async () => {
+    try {
+      const csrf = await fetchPasskeySessionCsrf({ timeoutMs });
+      if (cancelled || _credentialEpoch !== expectedEpoch || !canOverrideLegacyManualTokenWithPasskey()) {
+        return { switched: false, newEpoch: _credentialEpoch };
+      }
+      if (!csrf) {
+        return { switched: false, newEpoch: _credentialEpoch };
+      }
+      const nextEpoch = deactivateLegacyManualTokenForPasskey(csrf, { notify });
+      return { switched: true, newEpoch: nextEpoch };
+    } catch (_) {
+      cancelled = true;
+      return { switched: false, newEpoch: _credentialEpoch };
+    }
+  })().finally(() => {
+    cancelled = true;
+    if (_passkeyOverridePromise === p) {
+      _passkeyOverridePromise = null;
+    }
+  });
+  _passkeyOverridePromise = p;
+  return p;
+}
+
+export async function ensurePasskeySession({ force = false, timeoutMs = 2500 } = {}) {
   if (!canProbePasskey()) return false;
   if (!force && typeof window !== 'undefined' && window.__passkeyAuth
       && window.__passkeyAuth.active && window.__passkeyAuth.csrf
@@ -402,25 +550,16 @@ export async function ensurePasskeySession({ force = false } = {}) {
   if (!force && _passkeySession.checked && !_passkeySession.active) return false;
   if (_passkeyProbePromise) return _passkeyProbePromise;
   const startEpoch = _credentialEpoch;
+  let cancelled = false;
   const p = (async () => {
     try {
-      const resp = await fetch('/agent/api/v1/auth/passkey/session', {
-        headers: { 'X-Mail-View': '1' },
-        credentials: 'same-origin',
-        cache: 'no-store',
-      });
-      if (_credentialEpoch !== startEpoch || !canProbePasskey()) return false;
-      if (!resp.ok) {
+      const csrf = await fetchPasskeySessionCsrf({ timeoutMs });
+      if (cancelled || _credentialEpoch !== startEpoch || !canProbePasskey()) return false;
+      if (!csrf) {
         _passkeySession = { active: false, csrf: '', checked: true };
         return false;
       }
-      const data = await resp.json().catch(() => ({}));
-      if (_credentialEpoch !== startEpoch || !canProbePasskey()) return false;
-      if (!data || !data.enabled || !data.csrf || (data.mode && data.mode !== 'full')) {
-        _passkeySession = { active: false, csrf: '', checked: true };
-        return false;
-      }
-      _passkeySession = { active: true, csrf: String(data.csrf), checked: true };
+      _passkeySession = { active: true, csrf, checked: true };
       return true;
     } catch (_) {
       if (_credentialEpoch === startEpoch) {
@@ -429,6 +568,7 @@ export async function ensurePasskeySession({ force = false } = {}) {
       return false;
     }
   })().finally(() => {
+    cancelled = true;
     if (_passkeyProbePromise === p) {
       _passkeyProbePromise = null;
     }
@@ -599,6 +739,19 @@ async function apiFetch(path, options = {}, _retried = false, _expectedEpoch = _
       }
       const errBody = await resp.json().catch(() => ({}));
       throw new Error(errBody.error || '无权执行此操作 (403)');
+    }
+    if (!_retried && canOverrideLegacyManualTokenWithPasskey()) {
+      const switchRes = await trySwitchToPasskeySession({ expectedEpoch: _expectedEpoch, timeoutMs: 2500 });
+      if (switchRes && switchRes.switched && _credentialEpoch === switchRes.newEpoch) {
+        const method = String((options && options.method) || 'GET').toUpperCase();
+        if (method === 'GET' || method === 'HEAD') {
+          return apiFetch(path, options, true, switchRes.newEpoch, baseUrl);
+        }
+        throw new Error('登录身份已切换为 Pocket ID，请重新确认提交');
+      }
+      if (_credentialEpoch !== _expectedEpoch) {
+        throw new Error('登录凭证已变更，请重新操作');
+      }
     }
     if (!_retried && canUseWebRefresh()) {
       const ok = await refreshWebSession({ failedToken: usedToken });
@@ -1608,6 +1761,7 @@ export function connectWs() {
       fetchNodes({ background: true }).catch(() => {});
       fetchBots({ background: true }).catch(() => {});
       fetchPendingApprovals(null, { background: true }).catch(() => {});
+      fetchModels({ background: true }).catch(() => {});
       return;
     }
 
@@ -1689,6 +1843,28 @@ export function connectWs() {
             } else {
               store.wsState = 'auth_required';
               showToast('会话已过期，请重新登录');
+            }
+          });
+          return;
+        }
+        if (!isCookieWs && canOverrideLegacyManualTokenWithPasskey()) {
+          _webAuthRefreshPending = true;
+          ws.close();
+          trySwitchToPasskeySession({ expectedEpoch: sockEpoch, timeoutMs: 2500 }).then((switchRes) => {
+            if (switchRes && switchRes.switched && _credentialEpoch === switchRes.newEpoch) {
+              _webAuthRefreshPending = false;
+              connectWs();
+              return;
+            }
+            if (_credentialEpoch !== sockEpoch) return;
+            _webAuthRefreshPending = false;
+            store.wsState = 'auth_required';
+            showToast('WebSocket 鉴权失败，请更新 Token');
+          }).catch(() => {
+            if (_credentialEpoch === sockEpoch) {
+              _webAuthRefreshPending = false;
+              store.wsState = 'auth_required';
+              showToast('WebSocket 鉴权失败，请更新 Token');
             }
           });
           return;

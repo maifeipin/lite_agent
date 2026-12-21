@@ -31,8 +31,10 @@ import {
   getPersistedManualToken,
   getSessionCursor,
   getSessionEvents,
+  isPasskeySessionActive,
   onCredentialApplied,
   requestBotFileDownload,
+  resolveWebInitialPasskey,
   saveFavorite,
   saveToken,
   searchNotes,
@@ -46,7 +48,7 @@ import {
   updateBot,
   updateNoteRules,
   uploadBotAttachment,
-} from './store.js?v=28';
+} from './store.js?v=29';
 
 function escapeHtml(raw) {
   return String(raw || '')
@@ -304,7 +306,9 @@ const app = createApp({
     const favScope = ref('all'); // all | current_bot
     const favSearchEngine = ref('');
     const showTokenModal = ref(false);
-    const authMode = ref('password'); // password | token
+    const authMode = ref('password'); // passkey | password | token
+    const passkeyLoginEnabled = ref(false);
+    const passwordLoginEnabled = ref(true);
     const loginUsername = ref('');
     const loginPassword = ref('');
     const loginError = ref('');
@@ -1881,6 +1885,33 @@ const app = createApp({
       }
     }
 
+    async function loadWebAuthCapabilities() {
+      if (hasNativeVoice.value || typeof fetch !== 'function') return;
+      try {
+        const resp = await fetch('/agent/api/v1/auth/passkey/status', { cache: 'no-store' });
+        if (!resp || !resp.ok) return;
+        const d = await resp.json().catch(() => ({}));
+        const pkEnabled = Boolean(d && d.enabled === true && (!d.mode || d.mode === 'full'));
+        const pwdEnabled = !d || d.password_login_enabled !== false;
+        passkeyLoginEnabled.value = pkEnabled;
+        passwordLoginEnabled.value = pwdEnabled;
+        if (!pwdEnabled && authMode.value === 'password') {
+          authMode.value = pkEnabled ? 'passkey' : 'token';
+        }
+      } catch (_) {}
+    }
+
+    function handlePasskeyLogin() {
+      if (typeof window === 'undefined') return;
+      let targetWin = window;
+      try {
+        if (window.top && window.top.location) {
+          targetWin = window.top;
+        }
+      } catch (_) {}
+      targetWin.location.assign('/login.html');
+    }
+
     function handleSaveToken() {
       loginAttemptSeq += 1;
       loggingIn.value = false;
@@ -2313,11 +2344,21 @@ const app = createApp({
       }
     );
 
+    watch(
+      showTokenModal,
+      (opened) => {
+        if (opened) {
+          void loadWebAuthCapabilities();
+        }
+      }
+    );
+
     let awaitingInitialCredential = false;
     let initialStartupInFlight = false;
+    let hasCompletedInitialStartup = false;
     let stopCredentialListener = null;
 
-    async function completeInitialStartup() {
+    async function completeInitialStartup(attempt = 0) {
       if (initialStartupInFlight) return;
       if (!canStartInitialRequests()) {
         awaitingInitialCredential = true;
@@ -2326,10 +2367,19 @@ const app = createApp({
       awaitingInitialCredential = false;
       initialStartupInFlight = true;
       const startEpoch = getCredentialEpoch();
+      let retriedMidSwitch = false;
       try {
         connectWs();
         await refreshAll();
-        if (getCredentialEpoch() !== startEpoch || !canStartInitialRequests()) {
+        if (getCredentialEpoch() !== startEpoch) {
+          if (isPasskeySessionActive() && attempt < 1) {
+            retriedMidSwitch = true;
+            initialStartupInFlight = false;
+            return completeInitialStartup(attempt + 1);
+          }
+          return;
+        }
+        if (!canStartInitialRequests()) {
           return;
         }
         const m = window.location.hash.match(/^#bot\/([^/]+)$/);
@@ -2338,8 +2388,11 @@ const app = createApp({
         } else if (isDesktop.value && !store.activeBotId && filteredBots.value.length) {
           await openBot(filteredBots.value[0].bot_id);
         }
+        hasCompletedInitialStartup = true;
       } finally {
-        initialStartupInFlight = false;
+        if (!retriedMidSwitch) {
+          initialStartupInFlight = false;
+        }
       }
     }
 
@@ -2352,14 +2405,23 @@ const app = createApp({
       refreshCurrentDayKey();
       scheduleNextDayRollover();
       if (!stopCredentialListener) {
-        stopCredentialListener = onCredentialApplied(() => {
+        stopCredentialListener = onCredentialApplied((_, source) => {
+          if (source === 'passkey') {
+            if (!initialStartupInFlight && hasCompletedInitialStartup && canStartInitialRequests()) {
+              connectWs();
+              void refreshAll();
+            }
+            return;
+          }
           if (awaitingInitialCredential && canStartInitialRequests()) {
             void completeInitialStartup();
           }
         });
       }
       await awaitNativeInitialToken();
+      await resolveWebInitialPasskey();
       await completeInitialStartup();
+      void loadWebAuthCapabilities();
     });
 
     const handleDocClickCloseMenu = () => {
@@ -2425,6 +2487,8 @@ const app = createApp({
       handleSaveSystemPrompt,
       showTokenModal,
       authMode,
+      passkeyLoginEnabled,
+      passwordLoginEnabled,
       loginUsername,
       loginPassword,
       loginError,
@@ -2484,6 +2548,7 @@ const app = createApp({
       handleResetSession,
       handleDeleteBot,
       handleSaveToken,
+      handlePasskeyLogin,
       handlePasswordLogin,
       selectFavMode,
       selectedFavKeys,
