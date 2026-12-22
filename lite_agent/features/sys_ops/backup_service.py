@@ -5,7 +5,9 @@ Features Sys Ops 备份与云同步业务服务 (features.sys_ops.backup_service
 """
 
 import sys, os, subprocess
+import re
 import sqlite3
+import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -41,6 +43,7 @@ _BDPAN_CATEGORIES = {
     "rsslite": "rsslite",
     "halo": "halo",
     "hedgedoc": "hedgedoc",
+    "hedgedoc_config": "hedgedoc",
     "vaultwarden": "vaultwarden",
     "config_enc": "config_enc",
     "manifest": "manifest",
@@ -52,6 +55,18 @@ from lite_agent.core.constants import PROJECT_ROOT
 # 上传日志文件路径
 _BASE_DIR = PROJECT_ROOT
 _BDPAN_SYNC_LOG = os.path.join(_BASE_DIR, "data", "bdpan_sync.log")
+
+# root 侧只读加密 HedgeDoc 配置归档目录（root:liteagent 0750，liteagent 仅只读读取密文与元数据）
+_HEDGEDOC_CONFIG_BACKUP_DIR = (
+    os.environ.get("HEDGEDOC_CONFIG_BACKUP_DIR")
+    or _backup_cfg.get("hedgedoc_config_backup_dir")
+    or "/var/backups/hedgedoc_config"
+)
+
+
+def _get_hedgedoc_config_backup_dir() -> str:
+    """获取 root 侧加密 HedgeDoc 配置归档只读目录。"""
+    return os.environ.get("HEDGEDOC_CONFIG_BACKUP_DIR") or _HEDGEDOC_CONFIG_BACKUP_DIR
 
 # 远端分类子目录列表（上传前按需 mkdir 用）
 _BDPAN_REMOTE_SUBDIRS = [
@@ -556,6 +571,7 @@ def _build_and_publish_manifest(
     vw_attachment_count: Optional[int] = None,
     vw_sends_count: Optional[int] = None,
     config_enc_included: Optional[List[str]] = None,
+    hedgedoc_config_included: Optional[List[str]] = None,
 ) -> str:
     """最后一步原子发布整批清单 manifest_<batch_id>.json（含 SHA-256 与提交 SHA）。"""
     artifact_entries: Dict[str, Dict[str, Any]] = {}
@@ -591,6 +607,7 @@ def _build_and_publish_manifest(
             "sends_count": vw_sends_count,
         },
         "config_enc_included": list(config_enc_included or []),
+        "hedgedoc_config_included": list(hedgedoc_config_included or []),
         "artifacts": artifact_entries,
     }
     manifest_path = os.path.join(backup_dir, f"manifest_{batch_id}.json")
@@ -1427,190 +1444,151 @@ def _backup_hedgedoc(
     eff_base_dir = base_dir or _BASE_DIR
     eff_backup_dir = backup_dir or os.path.join(eff_base_dir, "backup")
 
-    # 1. 数据库 pg_dump（每日全量，非空才计入成功）
     try:
-        db_dump = os.path.join(tmp_dir, "hedgedoc_db.sql")
-        with open(db_dump, "w") as f:
-            subprocess.run(
-                ["docker", "exec", _HEDGEDOC_DB_CONTAINER,
-                 "pg_dump", "-U", "hedgedoc", "hedgedoc"],
-                stdout=f,
-                stderr=subprocess.PIPE,
-                timeout=300,
-                check=True
-            )
-        if os.path.isfile(db_dump) and os.path.getsize(db_dump) > 0:
-            results.append(db_dump)
-            print(f"  [hedgedoc] DB dump: {os.path.getsize(db_dump) // 1024} KB")
-        else:
-            try:
-                os.remove(db_dump)
-            except Exception:
-                pass
-            print("  [hedgedoc] DB dump failed: empty output")
-    except Exception as e:
-        print(f"  [hedgedoc] DB dump failed: {e}")
-
-    # 2. uploads 卷：每月 1 日全量基线 + 其余日期每日增量（无变更不打包不上传；仅删除也产出删除清单增量）
-    if include_uploads:
+        # 1. 数据库 pg_dump（每日全量，非空才计入成功）
         try:
-            state_file = _get_hedgedoc_uploads_state_path(eff_base_dir)
-            state = _load_hedgedoc_uploads_state(state_file)
-            meta_path = os.path.join(tmp_dir, _HEDGEDOC_UPLOADS_META_FILE)
-
-            if not force_full and _has_active_pending_full_upload(state, eff_backup_dir, now_dt):
-                pending = state["pending"]
-                marker_path = os.path.join(tmp_dir, _HEDGEDOC_UPLOADS_PENDING_RETRY_MARKER)
-                with open(marker_path, "w", encoding="utf-8") as mf:
-                    mf.write("pending_retry\n")
-                with open(meta_path, "w", encoding="utf-8") as jf:
-                    json.dump(
-                        {
-                            "mode": "pending_retry",
-                            "pending_batch_id": pending.get("batch_id"),
-                            "archive_names": pending.get("archive_names") or [],
-                        },
-                        jf,
-                        ensure_ascii=False,
-                    )
-                results.extend([marker_path, meta_path])
-                print(
-                    f"  [hedgedoc] uploads pending full batch {pending.get('batch_id')} "
-                    f"retained for failed-part retry ({len(pending.get('archive_names') or [])} parts)"
+            db_dump = os.path.join(tmp_dir, "hedgedoc_db.sql")
+            with open(db_dump, "w") as f:
+                subprocess.run(
+                    ["docker", "exec", _HEDGEDOC_DB_CONTAINER,
+                     "pg_dump", "-U", "hedgedoc", "hedgedoc"],
+                    stdout=f,
+                    stderr=subprocess.PIPE,
+                    timeout=300,
+                    check=True
                 )
+            if os.path.isfile(db_dump) and os.path.getsize(db_dump) > 0:
+                results.append(db_dump)
+                print(f"  [hedgedoc] DB dump: {os.path.getsize(db_dump) // 1024} KB")
             else:
-                synced_files = state.get("files") if isinstance(state.get("files"), dict) else {}
-                baseline_batch_id = str(state.get("baseline_batch_id") or "").strip()
-                today_prefix = now_dt.strftime("%Y%m%d")
-                already_full_today = bool(baseline_batch_id and baseline_batch_id.startswith(today_prefix))
-                is_first_of_month = now_dt.day == 1
-                want_full = bool(
-                    force_full
-                    or (not synced_files)
-                    or (not baseline_batch_id)
-                    or (is_first_of_month and not already_full_today)
-                )
+                try:
+                    os.remove(db_dump)
+                except Exception:
+                    pass
+                print("  [hedgedoc] DB dump failed: empty output")
+        except Exception as e:
+            print(f"  [hedgedoc] DB dump failed: {e}")
 
-                current_inventory = _scan_hedgedoc_uploads_inventory()
-                if current_inventory is None:
-                    print("  [hedgedoc] uploads backup aborted: inventory scan failed")
-                elif want_full:
-                    uploads_tar = os.path.join(tmp_dir, "hedgedoc_uploads.tar.gz")
-                    subprocess.run(
-                        [
-                            "docker", "run", "--rm",
-                            "-v", f"{_HEDGEDOC_UPLOADS_VOLUME}:/data:ro",
-                            "-v", f"{tmp_dir}:/backup",
-                            "postgres:13-alpine",
-                            "tar", "-czf", "/backup/hedgedoc_uploads.tar.gz", "-C", "/data", ".",
-                        ],
-                        capture_output=True,
-                        timeout=600,
-                        check=True,
+        # 2. uploads 卷：每月 1 日全量基线 + 其余日期每日增量（无变更不打包不上传；仅删除也产出删除清单增量）
+        if include_uploads:
+            try:
+                state_file = _get_hedgedoc_uploads_state_path(eff_base_dir)
+                state = _load_hedgedoc_uploads_state(state_file)
+                meta_path = os.path.join(tmp_dir, _HEDGEDOC_UPLOADS_META_FILE)
+
+                if not force_full and _has_active_pending_full_upload(state, eff_backup_dir, now_dt):
+                    pending = state["pending"]
+                    marker_path = os.path.join(tmp_dir, _HEDGEDOC_UPLOADS_PENDING_RETRY_MARKER)
+                    with open(marker_path, "w", encoding="utf-8") as mf:
+                        mf.write("pending_retry\n")
+                    with open(meta_path, "w", encoding="utf-8") as jf:
+                        json.dump(
+                            {
+                                "mode": "pending_retry",
+                                "pending_batch_id": pending.get("batch_id"),
+                                "archive_names": pending.get("archive_names") or [],
+                            },
+                            jf,
+                            ensure_ascii=False,
+                        )
+                    results.extend([marker_path, meta_path])
+                    print(
+                        f"  [hedgedoc] uploads pending full batch {pending.get('batch_id')} "
+                        f"retained for failed-part retry ({len(pending.get('archive_names') or [])} parts)"
                     )
-                    if os.path.isfile(uploads_tar) and os.path.getsize(uploads_tar) > 0:
-                        with open(meta_path, "w", encoding="utf-8") as jf:
-                            json.dump(
-                                {
-                                    "mode": "full",
-                                    "tar_layout": "relative",
-                                    "baseline_batch_id": None,
-                                    "parent_batch_id": None,
-                                    "changed_count": len(current_inventory),
-                                    "deleted_files": [],
-                                    "deleted_count": 0,
-                                    "total_files": len(current_inventory),
-                                    "inventory": current_inventory,
-                                },
-                                jf,
-                                ensure_ascii=False,
-                            )
-                        results.extend([uploads_tar, meta_path])
-                        print(f"  [hedgedoc] uploads full baseline: {os.path.getsize(uploads_tar) // (1024 * 1024)} MB")
-                    else:
-                        try:
-                            os.remove(uploads_tar)
-                        except Exception:
-                            pass
-                        print("  [hedgedoc] uploads full backup failed: empty archive")
                 else:
-                    changed_files, deleted_files = _compute_uploads_diff(current_inventory, synced_files)
-                    parent_batch_id = state.get("last_batch_id") or baseline_batch_id
-                    if not changed_files and not deleted_files:
-                        marker_path = os.path.join(tmp_dir, _HEDGEDOC_UPLOADS_UNCHANGED_MARKER)
-                        with open(marker_path, "w", encoding="utf-8") as mf:
-                            mf.write("unchanged\n")
-                        with open(meta_path, "w", encoding="utf-8") as jf:
-                            json.dump(
-                                {
-                                    "mode": "unchanged",
-                                    "baseline_batch_id": baseline_batch_id,
-                                    "parent_batch_id": parent_batch_id,
-                                    "changed_count": 0,
-                                    "deleted_files": [],
-                                    "deleted_count": 0,
-                                    "total_files": len(current_inventory),
-                                    "inventory": current_inventory,
-                                },
-                                jf,
-                                ensure_ascii=False,
-                            )
-                        results.extend([marker_path, meta_path])
-                        print("  [hedgedoc] uploads diff: 0 changed, 0 deleted (skipped archive)")
-                    elif not changed_files and deleted_files:
-                        marker_path = os.path.join(tmp_dir, _HEDGEDOC_UPLOADS_DELETE_ONLY_MARKER)
-                        with open(marker_path, "w", encoding="utf-8") as mf:
-                            mf.write("delete_only\n")
-                        with open(meta_path, "w", encoding="utf-8") as jf:
-                            json.dump(
-                                {
-                                    "mode": "diff",
-                                    "has_tar": False,
-                                    "tar_layout": "relative",
-                                    "baseline_batch_id": baseline_batch_id,
-                                    "parent_batch_id": parent_batch_id,
-                                    "changed_count": 0,
-                                    "changed_files": [],
-                                    "deleted_files": deleted_files,
-                                    "deleted_count": len(deleted_files),
-                                    "total_files": len(current_inventory),
-                                    "inventory": current_inventory,
-                                },
-                                jf,
-                                ensure_ascii=False,
-                            )
-                        results.extend([marker_path, meta_path])
-                        print(f"  [hedgedoc] uploads diff: 0 changed, {len(deleted_files)} deleted (manifest-only diff)")
-                    else:
-                        diff_list_path = os.path.join(tmp_dir, "diff_files.txt")
-                        with open(diff_list_path, "w", encoding="utf-8") as lf:
-                            for rel in changed_files:
-                                lf.write(f"./{rel}\n")
-                        uploads_diff_tar = os.path.join(tmp_dir, "hedgedoc_uploads_diff.tar.gz")
+                    synced_files = state.get("files") if isinstance(state.get("files"), dict) else {}
+                    baseline_batch_id = str(state.get("baseline_batch_id") or "").strip()
+                    today_prefix = now_dt.strftime("%Y%m%d")
+                    already_full_today = bool(baseline_batch_id and baseline_batch_id.startswith(today_prefix))
+                    is_first_of_month = now_dt.day == 1
+                    want_full = bool(
+                        force_full
+                        or (not synced_files)
+                        or (not baseline_batch_id)
+                        or (is_first_of_month and not already_full_today)
+                    )
+
+                    current_inventory = _scan_hedgedoc_uploads_inventory()
+                    if current_inventory is None:
+                        print("  [hedgedoc] uploads backup aborted: inventory scan failed")
+                    elif want_full:
+                        uploads_tar = os.path.join(tmp_dir, "hedgedoc_uploads.tar.gz")
                         subprocess.run(
                             [
                                 "docker", "run", "--rm",
                                 "-v", f"{_HEDGEDOC_UPLOADS_VOLUME}:/data:ro",
                                 "-v", f"{tmp_dir}:/backup",
                                 "postgres:13-alpine",
-                                "tar", "-czf", "/backup/hedgedoc_uploads_diff.tar.gz",
-                                "-C", "/data", "-T", "/backup/diff_files.txt",
+                                "tar", "-czf", "/backup/hedgedoc_uploads.tar.gz", "-C", "/data", ".",
                             ],
                             capture_output=True,
                             timeout=600,
                             check=True,
                         )
-                        if os.path.isfile(uploads_diff_tar) and os.path.getsize(uploads_diff_tar) > 0:
+                        if os.path.isfile(uploads_tar) and os.path.getsize(uploads_tar) > 0:
+                            with open(meta_path, "w", encoding="utf-8") as jf:
+                                json.dump(
+                                    {
+                                        "mode": "full",
+                                        "tar_layout": "relative",
+                                        "baseline_batch_id": None,
+                                        "parent_batch_id": None,
+                                        "changed_count": len(current_inventory),
+                                        "deleted_files": [],
+                                        "deleted_count": 0,
+                                        "total_files": len(current_inventory),
+                                        "inventory": current_inventory,
+                                    },
+                                    jf,
+                                    ensure_ascii=False,
+                                )
+                            results.extend([uploads_tar, meta_path])
+                            print(f"  [hedgedoc] uploads full baseline: {os.path.getsize(uploads_tar) // (1024 * 1024)} MB")
+                        else:
+                            try:
+                                os.remove(uploads_tar)
+                            except Exception:
+                                pass
+                            print("  [hedgedoc] uploads full backup failed: empty archive")
+                    else:
+                        changed_files, deleted_files = _compute_uploads_diff(current_inventory, synced_files)
+                        parent_batch_id = state.get("last_batch_id") or baseline_batch_id
+                        if not changed_files and not deleted_files:
+                            marker_path = os.path.join(tmp_dir, _HEDGEDOC_UPLOADS_UNCHANGED_MARKER)
+                            with open(marker_path, "w", encoding="utf-8") as mf:
+                                mf.write("unchanged\n")
+                            with open(meta_path, "w", encoding="utf-8") as jf:
+                                json.dump(
+                                    {
+                                        "mode": "unchanged",
+                                        "baseline_batch_id": baseline_batch_id,
+                                        "parent_batch_id": parent_batch_id,
+                                        "changed_count": 0,
+                                        "deleted_files": [],
+                                        "deleted_count": 0,
+                                        "total_files": len(current_inventory),
+                                        "inventory": current_inventory,
+                                    },
+                                    jf,
+                                    ensure_ascii=False,
+                                )
+                            results.extend([marker_path, meta_path])
+                            print("  [hedgedoc] uploads diff: 0 changed, 0 deleted (skipped archive)")
+                        elif not changed_files and deleted_files:
+                            marker_path = os.path.join(tmp_dir, _HEDGEDOC_UPLOADS_DELETE_ONLY_MARKER)
+                            with open(marker_path, "w", encoding="utf-8") as mf:
+                                mf.write("delete_only\n")
                             with open(meta_path, "w", encoding="utf-8") as jf:
                                 json.dump(
                                     {
                                         "mode": "diff",
-                                        "has_tar": True,
+                                        "has_tar": False,
                                         "tar_layout": "relative",
                                         "baseline_batch_id": baseline_batch_id,
                                         "parent_batch_id": parent_batch_id,
-                                        "changed_count": len(changed_files),
-                                        "changed_files": changed_files,
+                                        "changed_count": 0,
+                                        "changed_files": [],
                                         "deleted_files": deleted_files,
                                         "deleted_count": len(deleted_files),
                                         "total_files": len(current_inventory),
@@ -1619,25 +1597,71 @@ def _backup_hedgedoc(
                                     jf,
                                     ensure_ascii=False,
                                 )
-                            results.extend([uploads_diff_tar, meta_path])
-                            print(
-                                f"  [hedgedoc] uploads diff: {len(changed_files)} changed, "
-                                f"{len(deleted_files)} deleted, {os.path.getsize(uploads_diff_tar) // 1024} KB"
-                            )
+                            results.extend([marker_path, meta_path])
+                            print(f"  [hedgedoc] uploads diff: 0 changed, {len(deleted_files)} deleted (manifest-only diff)")
                         else:
-                            try:
-                                os.remove(uploads_diff_tar)
-                            except Exception:
-                                pass
-                            print("  [hedgedoc] uploads diff backup failed: empty archive")
-        except Exception as e:
-            print(f"  [hedgedoc] uploads backup failed: {e}")
+                            diff_list_path = os.path.join(tmp_dir, "diff_files.txt")
+                            with open(diff_list_path, "w", encoding="utf-8") as lf:
+                                for rel in changed_files:
+                                    lf.write(f"./{rel}\n")
+                            uploads_diff_tar = os.path.join(tmp_dir, "hedgedoc_uploads_diff.tar.gz")
+                            subprocess.run(
+                                [
+                                    "docker", "run", "--rm",
+                                    "-v", f"{_HEDGEDOC_UPLOADS_VOLUME}:/data:ro",
+                                    "-v", f"{tmp_dir}:/backup",
+                                    "postgres:13-alpine",
+                                    "tar", "-czf", "/backup/hedgedoc_uploads_diff.tar.gz",
+                                    "-C", "/data", "-T", "/backup/diff_files.txt",
+                                ],
+                                capture_output=True,
+                                timeout=600,
+                                check=True,
+                            )
+                            if os.path.isfile(uploads_diff_tar) and os.path.getsize(uploads_diff_tar) > 0:
+                                with open(meta_path, "w", encoding="utf-8") as jf:
+                                    json.dump(
+                                        {
+                                            "mode": "diff",
+                                            "has_tar": True,
+                                            "tar_layout": "relative",
+                                            "baseline_batch_id": baseline_batch_id,
+                                            "parent_batch_id": parent_batch_id,
+                                            "changed_count": len(changed_files),
+                                            "changed_files": changed_files,
+                                            "deleted_files": deleted_files,
+                                            "deleted_count": len(deleted_files),
+                                            "total_files": len(current_inventory),
+                                            "inventory": current_inventory,
+                                        },
+                                        jf,
+                                        ensure_ascii=False,
+                                    )
+                                results.extend([uploads_diff_tar, meta_path])
+                                print(
+                                    f"  [hedgedoc] uploads diff: {len(changed_files)} changed, "
+                                    f"{len(deleted_files)} deleted, {os.path.getsize(uploads_diff_tar) // 1024} KB"
+                                )
+                            else:
+                                try:
+                                    os.remove(uploads_diff_tar)
+                                except Exception:
+                                    pass
+                                print("  [hedgedoc] uploads diff backup failed: empty archive")
+            except Exception as e:
+                print(f"  [hedgedoc] uploads backup failed: {e}")
 
-    # 3. docker-compose.yml
-    if os.path.exists(_HEDGEDOC_COMPOSE):
-        compose_dst = os.path.join(tmp_dir, "docker-compose.yml")
-        shutil.copy2(_HEDGEDOC_COMPOSE, compose_dst)
-        results.append(compose_dst)
+        # 3. docker-compose.yml（独立异常隔离，权限不足或读取失败时不中断 DB 与 uploads 归档）
+        if os.path.exists(_HEDGEDOC_COMPOSE):
+            try:
+                compose_dst = os.path.join(tmp_dir, "docker-compose.yml")
+                shutil.copy2(_HEDGEDOC_COMPOSE, compose_dst)
+                results.append(compose_dst)
+            except Exception as e:
+                print(f"  [hedgedoc] compose skipped (read/permission error): {e}")
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
 
     if not results:
         try:
@@ -2504,10 +2528,32 @@ def _is_bdpan_rate_limit_error(err: str) -> bool:
     ) or any(sig in err for sig in ("频繁", "限流"))
 
 
-def _compute_retry_backoff(attempt: int, err: str) -> float:
-    """计算指数退避等待秒数：命中 403/限流时退避 30s -> 120s，普通网络抖动退避 10s -> 30s。"""
+def _is_bdpan_transient_gateway_error(err: str) -> bool:
+    """识别百度网盘上传阶段瞬时网关错误（504/-9999 等），明确排除长耗时超时 context deadline exceeded。"""
+    if not err:
+        return False
+    low = err.lower()
+    if "context deadline exceeded" in low or "上传超时" in err:
+        return False
+    if re.search(r"(?<!\d)(?:502|503|504)(?!\d)", low) or re.search(r"(?<!\d)-9999(?!\d)", low):
+        return True
+    return any(
+        sig in low
+        for sig in ("gateway timeout", "bad gateway", "service unavailable")
+    ) or ("内部服务错误" in err)
+
+
+def _compute_retry_backoff(attempt: int, err: str, *, for_upload: bool = False) -> float:
+    """计算指数退避等待秒数。
+
+    - 403/限流：30s -> 120s -> 300s
+    - 上传阶段瞬时网关错误（504/-9999，不含 context deadline exceeded）：60s -> 180s -> 300s
+    - 其余错误（含 ls 探测与默认两参调用）：10s -> 30s -> 90s（保持原有契约与 ls 探测速度）
+    """
     if _is_bdpan_rate_limit_error(err):
         schedule = (30.0, 120.0, 300.0)
+    elif for_upload and _is_bdpan_transient_gateway_error(err):
+        schedule = (60.0, 180.0, 300.0)
     else:
         schedule = (10.0, 30.0, 90.0)
     idx = max(0, min(attempt, len(schedule) - 1))
@@ -2627,16 +2673,273 @@ def check_bdpan_auth_status(
     }
 
 
+_LAST_BACKUP_ALERT_REPORT = threading.local()
+
+
+def _verify_hedgedoc_root_config_backup(
+    backup_dir: str,
+    *,
+    max_age_hours: float = 26.0,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Fail-Closed 核验 root 侧加密 HedgeDoc 配置归档：必须最新、SHA-256 一致且同时收录 docker-compose.yml 与 .env。"""
+    import json
+
+    if not backup_dir or not os.path.isdir(backup_dir):
+        return {"ok": False, "reason": "backup directory missing"}
+
+    candidates: List[Tuple[str, str]] = []
+    for fn in os.listdir(backup_dir):
+        m = re.match(r"^hedgedoc_config_enc_(\d{8}_\d{6})\.tar\.gz\.enc$", fn)
+        if m:
+            candidates.append((m.group(1), os.path.join(backup_dir, fn)))
+    if not candidates:
+        return {"ok": False, "reason": "root hedgedoc_config_enc missing (compose + .env)"}
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    ts, enc_path = candidates[0]
+    if not os.path.isfile(enc_path) or os.path.getsize(enc_path) <= 0:
+        return {"ok": False, "reason": f"{os.path.basename(enc_path)} empty or missing"}
+
+    meta_path = os.path.join(backup_dir, f"hedgedoc_config_enc_{ts}.meta.json")
+    if not os.path.isfile(meta_path):
+        return {"ok": False, "reason": f"missing metadata {os.path.basename(meta_path)}"}
+
+    try:
+        with open(meta_path, "r", encoding="utf-8") as mf:
+            meta = json.load(mf)
+    except Exception as e:
+        return {"ok": False, "reason": f"invalid metadata json: {e}"}
+
+    if not isinstance(meta, dict):
+        return {"ok": False, "reason": "metadata root must be json object"}
+    if meta.get("ok") is not True or meta.get("verified") is not True:
+        return {"ok": False, "reason": "hedgedoc_config_enc metadata not verified"}
+
+    enc_name = os.path.basename(enc_path)
+    if meta.get("archive_filename") != enc_name:
+        return {"ok": False, "reason": "hedgedoc_config_enc metadata filename mismatch"}
+
+    actual_size = os.path.getsize(enc_path)
+    if meta.get("archive_size_bytes") != actual_size:
+        return {"ok": False, "reason": f"hedgedoc_config_enc size mismatch ({actual_size})"}
+
+    expected_sha = str(meta.get("archive_sha256") or "").strip().lower()
+    actual_sha = _sha256_file(enc_path).lower()
+    if not expected_sha or actual_sha != expected_sha:
+        return {"ok": False, "reason": "hedgedoc_config_enc sha256 mismatch"}
+
+    included = [str(item) for item in (meta.get("included") or [])]
+    missing_items = [
+        req for req in ("hedgedoc/docker-compose.yml", "hedgedoc/.env")
+        if req not in included
+    ]
+    if missing_items:
+        return {"ok": False, "reason": f"missing {', '.join(missing_items)} in root config bundle"}
+
+    now_dt = now or datetime.now().astimezone()
+    created_dt = None
+    raw_created = str(meta.get("created_at") or "").strip()
+    if raw_created:
+        try:
+            created_dt = datetime.fromisoformat(raw_created.replace("Z", "+00:00"))
+        except Exception:
+            created_dt = None
+    if created_dt is None:
+        try:
+            created_dt = datetime.strptime(ts, "%Y%m%d_%H%M%S")
+        except ValueError:
+            created_dt = None
+    if created_dt is None:
+        return {"ok": False, "reason": "hedgedoc_config_enc timestamp invalid"}
+
+    if created_dt.tzinfo is None:
+        created_dt = created_dt.replace(tzinfo=now_dt.tzinfo)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=created_dt.tzinfo)
+    age_hours = (now_dt.astimezone(created_dt.tzinfo) - created_dt).total_seconds() / 3600.0
+    if age_hours > float(max_age_hours):
+        return {"ok": False, "reason": f"root hedgedoc_config_enc stale ({age_hours:.1f}h > {max_age_hours:g}h)"}
+
+    return {
+        "ok": True,
+        "archive_path": enc_path,
+        "meta_path": meta_path,
+        "archive_sha256": actual_sha,
+        "included": included,
+        "created_at": raw_created or ts,
+    }
+
+
+def _send_im_alert_with_detail(
+    title: str,
+    text: str,
+    *,
+    color: str = "yellow",
+    dedup_key: Optional[str] = None,
+) -> Tuple[bool, str, str]:
+    """线程安全调用通知适配器并直接获取脱敏失败原因，绝不修改全局 logger 级别。"""
+    from lite_agent.core.constants import is_drill_mode
+
+    if is_drill_mode():
+        return False, "skipped_drill", "DRILL_MODE intercepted"
+
+    try:
+        from lite_agent.integrations import notifications as notif_mod
+
+        sender_with_reason = getattr(notif_mod, "send_im_alert_with_reason", None)
+        if callable(sender_with_reason):
+            ok, reason = sender_with_reason(title=title, text=text, color=color, dedup_key=dedup_key)
+        else:
+            ok = bool(notif_mod.send_im_alert(title=title, text=text, color=color, dedup_key=dedup_key))
+            reason = "" if ok else "channel unavailable or delivery rejected"
+    except Exception as e:
+        detail = f"{type(e).__name__}: {e}"
+        print(f"  [backup_alert] IM 告警发送异常: {detail}")
+        return False, "failed", detail
+
+    if ok:
+        return True, "sent", ""
+    detail = str(reason or "channel unavailable or delivery rejected").strip()
+    print(f"  [backup_alert] IM 告警未送达: {detail}")
+    return False, "failed", detail
+
+
+def _classify_email_result(
+    provider: str,
+    cfg: Dict[str, Any],
+    exc: Optional[Exception] = None,
+) -> Tuple[bool, str, str]:
+    """区分邮件通道发送成功、未启用、未配置与发送失败。"""
+    if exc is not None:
+        return False, "failed", f"{type(exc).__name__}: {exc}"
+    if provider:
+        return True, "sent", ""
+
+    out_cfg = cfg.get("output_delivery", {}) or {}
+    email_cfg = out_cfg.get("email", {}) or {}
+    smtp_cfg = cfg.get("smtp", {}) or {}
+    env_enabled = os.environ.get("LITE_AGENT_SMTP_ENABLED")
+    if env_enabled is not None:
+        enabled = env_enabled.lower() in ("true", "1", "yes")
+    else:
+        enabled = bool(email_cfg.get("enabled", False) or smtp_cfg.get("enabled", False))
+    if not enabled:
+        return False, "skipped_disabled", ""
+
+    recipient = (
+        os.environ.get("LITE_AGENT_SMTP_RECIPIENT")
+        or email_cfg.get("recipient")
+        or smtp_cfg.get("recipient")
+        or ""
+    ).strip()
+    try:
+        from lite_agent.integrations.smtp.client import _extract_smtp_accounts
+
+        accounts = _extract_smtp_accounts(cfg)
+    except Exception:
+        accounts = []
+    if not recipient or not accounts:
+        return False, "skipped_not_configured", ""
+    return False, "failed", "smtp delivery failed"
+
+
+def _dispatch_backup_alerts(
+    *,
+    title: str,
+    body: str,
+    color: str = "red",
+    dedup_key: Optional[str] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """优先推送 IM 告警并保留邮件副通道，记录各通道独立结果。"""
+    from lite_agent.core.constants import is_drill_mode
+
+    if is_drill_mode():
+        report = {
+            "ok": False,
+            "im_ok": False,
+            "im_status": "skipped_drill",
+            "im_detail": "",
+            "email_ok": False,
+            "email_status": "skipped_drill",
+            "email_detail": "",
+        }
+        _LAST_BACKUP_ALERT_REPORT.value = report
+        return report
+
+    im_ok, im_status, im_detail = _send_im_alert_with_detail(
+        title=title,
+        text=body,
+        color=color,
+        dedup_key=dedup_key,
+    )
+
+    eff_cfg = cfg if cfg is not None else (load_config() or {})
+    provider = ""
+    email_exc: Optional[Exception] = None
+    try:
+        from lite_agent.integrations.smtp.client import send_email_delivery
+
+        provider = send_email_delivery(text=body, config=eff_cfg, title=title)
+    except Exception as e:
+        email_exc = e
+        print(f"  [backup_alert] 发送告警邮件异常: {e}")
+
+    email_ok, email_status, email_detail = _classify_email_result(provider, eff_cfg, email_exc)
+    report = {
+        "ok": bool(im_ok or email_ok),
+        "im_ok": im_ok,
+        "im_status": im_status,
+        "im_detail": im_detail,
+        "email_ok": email_ok,
+        "email_status": email_status,
+        "email_detail": email_detail,
+    }
+    _LAST_BACKUP_ALERT_REPORT.value = report
+    return report
+
+
+def _format_alert_log_lines(prefix: str, report: Optional[Dict[str, Any]], alerted: bool) -> List[str]:
+    if isinstance(report, dict):
+        im_msg = f"{prefix}_IM: {report['im_status']}"
+        if report.get("im_detail"):
+            im_msg += f" ({report['im_detail']})"
+        email_msg = f"{prefix}_EMAIL: {report['email_status']}"
+        if report.get("email_detail"):
+            email_msg += f" ({report['email_detail']})"
+        return [im_msg, email_msg]
+    return [f"{prefix}_EMAIL: {'sent' if alerted else 'skipped_or_failed'}"]
+
+
+def _run_notify_with_log(notify_fn, *args, log_prefix: str = "ALERT") -> Tuple[bool, List[str]]:
+    """执行告警函数并提取 IM 与邮件两路分项状态日志。"""
+    _LAST_BACKUP_ALERT_REPORT.value = None
+    alerted = bool(notify_fn(*args))
+    report = getattr(_LAST_BACKUP_ALERT_REPORT, "value", None)
+    _LAST_BACKUP_ALERT_REPORT.value = None
+    return alerted, _format_alert_log_lines(log_prefix, report, alerted)
+
+
 def _notify_bdpan_auth_expiring(
     auth_info: Dict[str, Any],
     *,
     alert_state_file: Optional[str] = None,
 ) -> bool:
-    """当 bdpan 凭证即将过期（<5 天）时发送提醒邮件，同一天最多发送一次（DRILL_MODE 严格拦截）。"""
+    """当 bdpan 凭证即将过期（<5 天）时优先推送 IM 并辅以邮件预警，同一天最多一次（DRILL_MODE 严格拦截）。"""
     import json
     from lite_agent.core.constants import is_drill_mode
 
     if is_drill_mode():
+        _LAST_BACKUP_ALERT_REPORT.value = {
+            "ok": False,
+            "im_ok": False,
+            "im_status": "skipped_drill",
+            "im_detail": "",
+            "email_ok": False,
+            "email_status": "skipped_drill",
+            "email_detail": "",
+        }
         return False
     if not isinstance(auth_info, dict) or not auth_info.get("needs_warning"):
         return False
@@ -2648,15 +2951,24 @@ def _notify_bdpan_auth_expiring(
             with open(state_path, "r", encoding="utf-8") as sf:
                 prev = json.load(sf)
             if isinstance(prev, dict) and prev.get("last_alert_date") == today_str:
+                _LAST_BACKUP_ALERT_REPORT.value = {
+                    "ok": False,
+                    "im_ok": False,
+                    "im_status": "skipped_dedup",
+                    "im_detail": "already alerted today",
+                    "email_ok": False,
+                    "email_status": "skipped_dedup",
+                    "email_detail": "already alerted today",
+                }
                 return False
         except Exception:
             pass
 
     try:
-        from lite_agent.integrations.smtp.client import send_email_delivery
         cfg = load_config() or {}
         rem = auth_info.get("remaining_days")
         rem_str = f"{rem:.1f} 天" if isinstance(rem, (int, float)) else "未知"
+        title = f"[预警] bdpan 网盘凭证剩余 {rem_str}，请及时刷新授权"
         body = (
             "【凭证续期预警】Lite Agent 百度网盘 (bdpan) 凭证即将过期或已失效\n"
             f"- 状态: {auth_info.get('status')}\n"
@@ -2667,25 +2979,29 @@ def _notify_bdpan_auth_expiring(
             "建议提前刷新授权：\n"
             "  ssh vps1 \"su -s /bin/bash liteagent -c '/usr/local/bin/bdpan login --auth-confirmed'\"\n"
         )
-        provider = send_email_delivery(
-            text=body,
-            config=cfg,
-            title=f"[预警] bdpan 网盘凭证剩余 {rem_str}，请及时刷新授权",
+        report = _dispatch_backup_alerts(
+            title=title,
+            body=body,
+            color="yellow",
+            dedup_key=f"bdpan_auth_expiring:{today_str}",
+            cfg=cfg,
         )
-        if provider:
+        if report["ok"]:
             _write_json_atomic(
                 state_path,
                 {
                     "last_alert_date": today_str,
                     "status": auth_info.get("status"),
                     "remaining_days": rem,
+                    "im_sent": report["im_ok"],
+                    "email_sent": report["email_ok"],
                     "sent_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 },
             )
             return True
         return False
     except Exception as e:
-        print(f"  [backup_alert] 发送 bdpan 凭证预警邮件失败: {e}")
+        print(f"  [backup_alert] 发送 bdpan 凭证预警失败: {e}")
         return False
 
 
@@ -3393,6 +3709,15 @@ def _bdpan_sync_dir(backup_dir: str) -> Tuple[bool, str]:
     large_file_limit = _get_bdpan_chunk_size_bytes() + 50 * 1024 * 1024
     total_non_manifest = len(non_manifest_files)
 
+    def _append_sync_log(line: str) -> None:
+        try:
+            os.makedirs(os.path.dirname(_BDPAN_SYNC_LOG), exist_ok=True)
+            with open(_BDPAN_SYNC_LOG, "a", encoding="utf-8") as lf:
+                ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                lf.write(f"[{ts}] {line}\n")
+        except Exception:
+            pass
+
     def _upload_one(fpath: str, relative_name: str, *, delay_after: bool = False) -> None:
         fname = os.path.basename(relative_name)
         if not os.path.isfile(fpath):
@@ -3462,12 +3787,14 @@ def _bdpan_sync_dir(backup_dir: str) -> Tuple[bool, str]:
                 print(f"  [bdpan] 远端冲突 ({fname}): {err_msg}")
                 return
 
-        # 未分卷的超巨型遗留文件只尝试 1 次，避免反复重传打爆带宽；常规/分卷文件最多重试 2 次
-        max_retries = 0 if file_size > large_file_limit else 2
+        # 未分卷的超巨型遗留文件只尝试 1 次，避免反复重传打爆带宽；常规/分卷文件默认最多重试 2 次，
+        # 上传阶段命中 504/-9999 瞬时网关错误（排除 context deadline exceeded）时允许按 60s -> 180s -> 300s 重试最多 3 次
+        allow_retry = file_size <= large_file_limit
+        max_loop_attempts = 4 if allow_retry else 1
         file_uploaded = False
         last_err = ""
         upload_source = "upload"
-        for attempt in range(max_retries + 1):
+        for attempt in range(max_loop_attempts):
             try:
                 result = subprocess.run(
                     [bdpan, "upload", fpath, remote_path],
@@ -3489,40 +3816,47 @@ def _bdpan_sync_dir(backup_dir: str) -> Tuple[bool, str]:
                         upload_source = "already_exists"
                         break
                     last_err = err.strip()[:200]
-                    print(f"  [bdpan] 上传 {fname} 失败 (尝试 {attempt + 1}/{max_retries + 1}): {last_err}")
             except subprocess.TimeoutExpired:
                 last_err = "上传超时 (3600s)"
-                print(f"  [bdpan] 上传 {fname} 超时 (尝试 {attempt + 1}/{max_retries + 1})")
             except Exception as e:
                 last_err = str(e)
-                print(f"  [bdpan] 上传 {fname} 异常 (尝试 {attempt + 1}/{max_retries + 1}): {e}")
 
-            if attempt < max_retries:
-                wait_sec = _compute_retry_backoff(attempt, last_err)
-                print(f"  [bdpan] {fname} 退避等待 {wait_sec:.0f}s 后重试...")
-                time.sleep(wait_sec)
-                # 重试前重新查询远端目录：若前次超时/504 实际已入盘且等长，直接确认成功避免重复上传；若查询失败或大小冲突则中止盲传
-                ok_recheck, fresh_map, recheck_err = _list_bdpan_remote_files(bdpan, remote_subdir, max_retries=0)
-                if not ok_recheck or fresh_map is None:
-                    last_err = f"重试前远端目录查询失败，禁止盲传 ({recheck_err or 'unknown error'})"
-                    print(f"  [bdpan] 中止重试 ({fname}): {last_err}")
+            effective_max_retries = 0 if not allow_retry else (
+                3 if _is_bdpan_transient_gateway_error(last_err) else 2
+            )
+            print(f"  [bdpan] 上传 {fname} 失败 (尝试 {attempt + 1}/{effective_max_retries + 1}): {last_err}")
+            _append_sync_log(f"RETRY_FAIL: {fname} (attempt {attempt + 1}/{effective_max_retries + 1}): {last_err}")
+
+            if attempt >= effective_max_retries:
+                break
+
+            wait_sec = _compute_retry_backoff(attempt, last_err, for_upload=True)
+            print(f"  [bdpan] {fname} 退避等待 {wait_sec:.0f}s 后重试...")
+            time.sleep(wait_sec)
+            # 重试前重新查询远端目录：若前次超时/504 实际已入盘且等长，直接确认成功避免重复上传；若查询失败或大小冲突则中止盲传
+            ok_recheck, fresh_map, recheck_err = _list_bdpan_remote_files(bdpan, remote_subdir, max_retries=0)
+            if not ok_recheck or fresh_map is None:
+                last_err = f"重试前远端目录查询失败，禁止盲传 ({recheck_err or 'unknown error'})"
+                print(f"  [bdpan] 中止重试 ({fname}): {last_err}")
+                _append_sync_log(f"RETRY_ABORT: {fname}: {last_err}")
+                break
+            remote_files_cache[remote_subdir] = (True, fresh_map, None)
+            if fname in fresh_map:
+                try:
+                    fresh_size = int(fresh_map[fname].get("size", -1))
+                except (TypeError, ValueError):
+                    fresh_size = -1
+                if fresh_size == file_size:
+                    uploads.append(f"{remote_subdir}/{fname}")
+                    succeeded_names.add(fname)
+                    file_uploaded = True
+                    upload_source = "remote_confirmed_after_retry"
+                    print(f"  [bdpan] 重试前复核确认 {fname} 已入盘且大小一致，跳过重复上传")
                     break
-                remote_files_cache[remote_subdir] = (True, fresh_map, None)
-                if fname in fresh_map:
-                    try:
-                        fresh_size = int(fresh_map[fname].get("size", -1))
-                    except (TypeError, ValueError):
-                        fresh_size = -1
-                    if fresh_size == file_size:
-                        uploads.append(f"{remote_subdir}/{fname}")
-                        succeeded_names.add(fname)
-                        file_uploaded = True
-                        upload_source = "remote_confirmed_after_retry"
-                        print(f"  [bdpan] 重试前复核确认 {fname} 已入盘且大小一致，跳过重复上传")
-                        break
-                    last_err = f"重试前发现远端已存在同名文件但大小不一致 (remote={fresh_size}, local={file_size})，拒绝重试"
-                    print(f"  [bdpan] 中止重试 ({fname}): {last_err}")
-                    break
+                last_err = f"重试前发现远端已存在同名文件但大小不一致 (remote={fresh_size}, local={file_size})，拒绝重试"
+                print(f"  [bdpan] 中止重试 ({fname}): {last_err}")
+                _append_sync_log(f"RETRY_ABORT: {fname}: {last_err}")
+                break
 
         if file_uploaded:
             file_sha = cached_sha or _sha256_file(fpath)
@@ -3682,12 +4016,20 @@ def _write_upload_status(
 
 
 def _notify_backup_upload_failure(batch_id: str, detail: str) -> bool:
-    """备份云同步失败时发送高优告警邮件（DRILL_MODE 下严格拦截，绝不外发）。"""
+    """备份云同步失败时优先推送 IM 告警并保留高优邮件副通道（DRILL_MODE 下严格拦截）。"""
     from lite_agent.core.constants import is_drill_mode
     if is_drill_mode():
+        _LAST_BACKUP_ALERT_REPORT.value = {
+            "ok": False,
+            "im_ok": False,
+            "im_status": "skipped_drill",
+            "im_detail": "",
+            "email_ok": False,
+            "email_status": "skipped_drill",
+            "email_detail": "",
+        }
         return False
     try:
-        from lite_agent.integrations.smtp.client import send_email_delivery
         cfg = load_config() or {}
         hint = ""
         if "auth-confirmed" in detail or "未登录" in detail or "授权" in detail:
@@ -3703,14 +4045,16 @@ def _notify_backup_upload_failure(batch_id: str, detail: str) -> bool:
             f"- 失败详情: {detail}\n"
             f"{hint}"
         )
-        provider = send_email_delivery(
-            text=body,
-            config=cfg,
+        report = _dispatch_backup_alerts(
             title=f"[高优告警] 异地备份上传失败 ({batch_id})",
+            body=body,
+            color="red",
+            dedup_key=f"backup_upload_fail:{batch_id}",
+            cfg=cfg,
         )
-        return bool(provider)
+        return bool(report["ok"])
     except Exception as e:
-        print(f"  [backup_alert] 发送高优告警邮件失败: {e}")
+        print(f"  [backup_alert] 发送高优告警失败: {e}")
         return False
 
 
@@ -3726,6 +4070,7 @@ from lite_agent.features.sys_ops.backup_service import (
     _bdpan_sync_dir,
     _notify_backup_upload_failure,
     _notify_bdpan_auth_expiring,
+    _run_notify_with_log,
     _write_upload_status,
     check_bdpan_auth_status,
 )
@@ -3763,27 +4108,47 @@ try:
     auth_info = check_bdpan_auth_status()
     if auth_info.get("status") == "expiring_soon":
         write_log("AUTH_WARN: " + str(auth_info.get("message")))
-        auth_alerted = _notify_bdpan_auth_expiring(auth_info)
-        write_log("AUTH_ALERT_EMAIL: " + ("sent" if auth_alerted else "skipped_or_failed"))
+        _, auth_log_lines = _run_notify_with_log(
+            _notify_bdpan_auth_expiring, auth_info, log_prefix="AUTH_ALERT"
+        )
+        for line in auth_log_lines:
+            write_log(line)
 
     if auth_info.get("status") == "expired":
         err_msg = "bdpan 凭证失效: " + str(auth_info.get("message"))
         write_log("FAILED: " + err_msg)
         update_status(False, err_msg)
-        alerted = _notify_backup_upload_failure(batch_id, err_msg)
-        write_log("ALERT_EMAIL: " + ("sent" if alerted else "skipped_or_failed"))
+        _, alert_log_lines = _run_notify_with_log(
+            _notify_backup_upload_failure, batch_id, err_msg, log_prefix="ALERT"
+        )
+        for line in alert_log_lines:
+            write_log(line)
     else:
         success, detail = _bdpan_sync_dir(backup_dir)
         write_log(("SUCCESS" if success else "FAILED") + ": " + detail)
         update_status(success, detail)
         if not success:
-            alerted = _notify_backup_upload_failure(batch_id, detail)
-            write_log("ALERT_EMAIL: " + ("sent" if alerted else "skipped_or_failed"))
+            _, alert_log_lines = _run_notify_with_log(
+                _notify_backup_upload_failure, batch_id, detail, log_prefix="ALERT"
+            )
+            for line in alert_log_lines:
+                write_log(line)
 except Exception as e:
     write_log("ERROR: " + str(e))
     update_status(False, str(e))
-    alerted = _notify_backup_upload_failure(batch_id, str(e))
-    write_log("ALERT_EMAIL: " + ("sent" if alerted else "skipped_or_failed"))
+    _, alert_log_lines = _run_notify_with_log(
+        _notify_backup_upload_failure, batch_id, str(e), log_prefix="ALERT"
+    )
+    for line in alert_log_lines:
+        write_log(line)
+finally:
+    _self_path = globals().get("__file__")
+    if _self_path and os.path.basename(_self_path).startswith("bdpan_async_") and _self_path.endswith("_upload.py"):
+        try:
+            if os.path.isfile(_self_path):
+                os.remove(_self_path)
+        except Exception:
+            pass
 '''
 
 
@@ -3805,6 +4170,7 @@ def do_backup() -> str:
         "hedgedoc": "Missing",
         "hedgedoc_db": "Missing",
         "hedgedoc_uploads": "Missing",
+        "hedgedoc_config": "Missing",
         "halo": "Missing",
         "webmusic_media_postgres": "Missing",
     }
@@ -3835,6 +4201,10 @@ def do_backup() -> str:
         "uploads": {
             "status": "Missing",
             "last_ok_time": (prev_hedgedoc_status.get("uploads") or {}).get("last_ok_time"),
+        },
+        "config": {
+            "status": "Missing",
+            "last_ok_time": (prev_hedgedoc_status.get("config") or {}).get("last_ok_time"),
         },
     }
 
@@ -4031,13 +4401,17 @@ def do_backup() -> str:
                     cwd=meili_dump, check=True, capture_output=True, timeout=300
                 )
             else:
-                tree_dir = tempfile.mkdtemp(prefix="backup_meili_")
-                _safe_symlink(meili_dump, os.path.join(tree_dir, os.path.basename(meili_dump)))
-                subprocess.run(
-                    ["zip", "-r", meili_zip, "."],
-                    cwd=tree_dir, check=True, capture_output=True, timeout=300
-                )
-                shutil.rmtree(tree_dir, ignore_errors=True)
+                tree_dir = None
+                try:
+                    tree_dir = tempfile.mkdtemp(prefix="backup_meili_")
+                    _safe_symlink(meili_dump, os.path.join(tree_dir, os.path.basename(meili_dump)))
+                    subprocess.run(
+                        ["zip", "-r", meili_zip, "."],
+                        cwd=tree_dir, check=True, capture_output=True, timeout=300
+                    )
+                finally:
+                    if tree_dir:
+                        shutil.rmtree(tree_dir, ignore_errors=True)
             if not (os.path.isfile(meili_zip) and os.path.getsize(meili_zip) > 0):
                 raise RuntimeError("generated meilisearch zip is empty")
             total_size_mb += os.path.getsize(meili_zip) / (1024 * 1024)
@@ -4056,6 +4430,8 @@ def do_backup() -> str:
 
     # E. HedgeDoc（数据库每日全量；uploads 每月 1 日全量基线 + 其余日期每日增量 + 恢复链保护）
     hedgedoc_uploads_should_prune = False
+    hedgedoc_files = []
+    hedgedoc_config_included: List[str] = []
     try:
         hedgedoc_files = _backup_hedgedoc(include_uploads=True)
         db_dump = None
@@ -4065,7 +4441,6 @@ def do_backup() -> str:
         uploads_unchanged = False
         uploads_delete_only = False
         uploads_pending_retry = False
-        compose_file = None
         for hf in (hedgedoc_files or []):
             basename = os.path.basename(hf)
             if basename == "hedgedoc_db.sql" and os.path.isfile(hf) and os.path.getsize(hf) > 0:
@@ -4082,17 +4457,14 @@ def do_backup() -> str:
                 uploads_delete_only = True
             elif basename == _HEDGEDOC_UPLOADS_PENDING_RETRY_MARKER and os.path.isfile(hf):
                 uploads_pending_retry = True
-            elif basename == "docker-compose.yml" and os.path.isfile(hf):
-                compose_file = hf
 
-        # E1. hedgedoc_db_{timestamp}.zip：必须实际取得非空 db_dump 才可标 OK（仅拿到 compose 文件严禁标 OK）
+        # E1. hedgedoc_db_{timestamp}.zip：仅打包 db_dump，严禁将 docker-compose.yml 打入明文 zip
         if db_dump:
             zip_path = os.path.join(backup_dir, f"hedgedoc_db_{timestamp}.zip")
+            tree_dir = None
             try:
                 tree_dir = tempfile.mkdtemp(prefix="backup_hd_db_")
                 _safe_symlink(db_dump, os.path.join(tree_dir, "hedgedoc_db.sql"))
-                if compose_file:
-                    _safe_symlink(compose_file, os.path.join(tree_dir, "docker-compose.yml"))
                 subprocess.run(["zip", "-r", zip_path, "."], cwd=tree_dir, check=True, capture_output=True, timeout=300)
                 if not (os.path.isfile(zip_path) and os.path.getsize(zip_path) > 0):
                     raise RuntimeError("generated hedgedoc_db zip is empty")
@@ -4102,7 +4474,6 @@ def do_backup() -> str:
                 checklist["hedgedoc_db"] = "OK"
                 hedgedoc_status["db"] = {"status": "OK", "last_ok_time": now_str}
                 pending_prunes.append((("hedgedoc_db_",), {os.path.basename(zip_path)}))
-                shutil.rmtree(tree_dir, ignore_errors=True)
             except Exception as e:
                 if os.path.exists(zip_path):
                     try:
@@ -4112,6 +4483,9 @@ def do_backup() -> str:
                 checklist["hedgedoc_db"] = "Failed"
                 hedgedoc_status["db"]["status"] = "Failed"
                 print(f"  [hedgedoc_db] zip failed: {e}")
+            finally:
+                if tree_dir:
+                    shutil.rmtree(tree_dir, ignore_errors=True)
         else:
             checklist["hedgedoc_db"] = "Failed (db dump missing)"
             hedgedoc_status["db"]["status"] = "Failed (db dump missing)"
@@ -4154,6 +4528,7 @@ def do_backup() -> str:
                 else f"hedgedoc_uploads_{timestamp}.zip"
             )
             zip_path = os.path.join(backup_dir, zip_name)
+            tree_dir = None
             try:
                 tree_dir = tempfile.mkdtemp(prefix="backup_hd_uploads_")
                 if src_tar:
@@ -4211,7 +4586,6 @@ def do_backup() -> str:
                     )
                 # 严禁使用 naive 前缀清理！统一交由恢复链清理器按完整恢复链单位保护与淘汰
                 hedgedoc_uploads_should_prune = True
-                shutil.rmtree(tree_dir, ignore_errors=True)
             except Exception as e:
                 if os.path.exists(zip_path):
                     try:
@@ -4221,20 +4595,92 @@ def do_backup() -> str:
                 checklist["hedgedoc_uploads"] = "Failed"
                 hedgedoc_status["uploads"]["status"] = "Failed"
                 print(f"  [hedgedoc_uploads] zip failed: {e}")
+            finally:
+                if tree_dir:
+                    shutil.rmtree(tree_dir, ignore_errors=True)
         else:
             checklist["hedgedoc_uploads"] = "Failed (uploads missing)"
             hedgedoc_status["uploads"]["status"] = "Failed (uploads missing)"
 
+        # E3. hedgedoc_config：从 root 只读目录核验加密配置包（docker-compose.yml + .env），
+        # 并由 liteagent 只读复制密文至 backup_dir 参与 manifest 与异地同步（缺项单独报降级）
+        hedgedoc_config_included: List[str] = []
+        root_hd_cfg_dir = _get_hedgedoc_config_backup_dir()
+        hd_cfg_res = _verify_hedgedoc_root_config_backup(root_hd_cfg_dir)
+        if hd_cfg_res.get("ok"):
+            hd_cfg_src = hd_cfg_res["archive_path"]
+            hd_cfg_expected_sha = str(hd_cfg_res.get("archive_sha256") or "").strip().lower()
+            hd_cfg_stage_path = os.path.join(backup_dir, os.path.basename(hd_cfg_src))
+            try:
+                if os.path.abspath(hd_cfg_src) != os.path.abspath(hd_cfg_stage_path):
+                    tmp_fd, tmp_stage_path = tempfile.mkstemp(
+                        prefix=".hd_cfg_stage_", suffix=".tmp", dir=backup_dir
+                    )
+                    try:
+                        with os.fdopen(tmp_fd, "wb") as dst_f, open(hd_cfg_src, "rb") as src_f:
+                            shutil.copyfileobj(src_f, dst_f, length=1048576)
+                            dst_f.flush()
+                            os.fsync(dst_f.fileno())
+                        os.chmod(tmp_stage_path, 0o600)
+                        os.replace(tmp_stage_path, hd_cfg_stage_path)
+                    except Exception:
+                        if os.path.exists(tmp_stage_path):
+                            try:
+                                os.remove(tmp_stage_path)
+                            except Exception:
+                                pass
+                        raise
+                staged_sha = _sha256_file(hd_cfg_stage_path).lower()
+                if not hd_cfg_expected_sha or staged_sha != hd_cfg_expected_sha:
+                    try:
+                        os.remove(hd_cfg_stage_path)
+                    except Exception:
+                        pass
+                    raise RuntimeError("staged hedgedoc_config sha256 mismatch after copy")
+                hedgedoc_config_included = list(hd_cfg_res.get("included") or [])
+                total_size_mb += os.path.getsize(hd_cfg_stage_path) / (1024 * 1024)
+                backup_files.append((hd_cfg_stage_path, "hedgedoc_config"))
+                pending_prunes.append((("hedgedoc_config_enc_",), {os.path.basename(hd_cfg_stage_path)}))
+                checklist["hedgedoc_config"] = "OK"
+                hedgedoc_status["config"] = {
+                    "status": "OK",
+                    "last_ok_time": now_str,
+                    "archive": os.path.basename(hd_cfg_stage_path),
+                    "included": hedgedoc_config_included,
+                }
+            except Exception as copy_err:
+                hd_cfg_reason = f"stage copy failed: {copy_err}"
+                checklist["hedgedoc_config"] = f"Failed ({hd_cfg_reason})"
+                hedgedoc_status["config"]["status"] = checklist["hedgedoc_config"]
+                print(f"  [hedgedoc_config] staging failed: {copy_err}")
+        else:
+            hd_cfg_reason = str(hd_cfg_res.get("reason") or "missing or invalid")
+            checklist["hedgedoc_config"] = f"Failed ({hd_cfg_reason})"
+            hedgedoc_status["config"]["status"] = checklist["hedgedoc_config"]
+            print(f"  [hedgedoc_config] verification failed: {hd_cfg_reason}")
+
         # 汇总兼容字段 checklist["hedgedoc"]
+        uploads_ok = checklist["hedgedoc_uploads"] == "OK" or checklist["hedgedoc_uploads"].startswith("Skipped")
+        config_ok = checklist["hedgedoc_config"] == "OK"
         if checklist["hedgedoc_db"] == "OK":
-            if checklist["hedgedoc_uploads"] == "OK" or checklist["hedgedoc_uploads"].startswith("Skipped"):
+            if uploads_ok and config_ok:
                 checklist["hedgedoc"] = "OK"
             else:
-                checklist["hedgedoc"] = "Degraded (uploads failed)"
+                degraded_parts = []
+                if not uploads_ok:
+                    degraded_parts.append("uploads failed")
+                if not config_ok:
+                    degraded_parts.append("config missing/failed")
+                checklist["hedgedoc"] = f"Degraded ({', '.join(degraded_parts)})"
         else:
             checklist["hedgedoc"] = "Failed"
-
-        # 清理 HedgeDoc 临时文件
+    except Exception as e:
+        hedgedoc_config_included = []
+        checklist["hedgedoc"] = "Failed"
+        checklist["hedgedoc_db"] = "Failed"
+        print(f"HedgeDoc backup failed: {e}")
+    finally:
+        # 清理 HedgeDoc 临时目录（无论中途成功或异常）
         for hf in (hedgedoc_files or []):
             try:
                 parent_dir = os.path.dirname(hf)
@@ -4243,14 +4689,12 @@ def do_backup() -> str:
                     break
             except Exception:
                 pass
-    except Exception as e:
-        checklist["hedgedoc"] = "Failed"
-        checklist["hedgedoc_db"] = "Failed"
-        print(f"HedgeDoc backup failed: {e}")
 
     # F. Halo
     if halo_should_backup:
         halo_zip = os.path.join(backup_dir, f"halo_{timestamp}.zip")
+        halo_db = None
+        tree_dir = None
         try:
             halo_db = _backup_halo()
             if halo_db:
@@ -4266,10 +4710,6 @@ def do_backup() -> str:
                 backup_files.append((halo_zip, "halo"))
                 checklist["halo"] = "OK"
                 pending_prunes.append((("halo_",), {os.path.basename(halo_zip)}))
-                shutil.rmtree(tree_dir, ignore_errors=True)
-                halo_parent = os.path.dirname(halo_db)
-                if os.path.isdir(halo_parent) and 'halo_backup_' in os.path.basename(halo_parent):
-                    shutil.rmtree(halo_parent, ignore_errors=True)
         except Exception as e:
             if os.path.exists(halo_zip):
                 try:
@@ -4277,6 +4717,13 @@ def do_backup() -> str:
                 except Exception:
                     pass
             print(f"Halo backup failed: {e}")
+        finally:
+            if tree_dir:
+                shutil.rmtree(tree_dir, ignore_errors=True)
+            if halo_db:
+                halo_parent = os.path.dirname(halo_db)
+                if os.path.isdir(halo_parent) and 'halo_backup_' in os.path.basename(halo_parent):
+                    shutil.rmtree(halo_parent, ignore_errors=True)
 
     # 最后发布整批 manifest 清单（严格要求 Tier-1 三件套 core + vaultwarden + config_enc 全部成功）
     manifest_path = None
@@ -4304,6 +4751,7 @@ def do_backup() -> str:
                 vw_attachment_count=vw_attachment_count,
                 vw_sends_count=vw_sends_count,
                 config_enc_included=config_enc_included,
+                hedgedoc_config_included=hedgedoc_config_included,
             )
             backup_files.append((manifest_path, "manifest"))
             pending_prunes.append((("manifest_",), {os.path.basename(manifest_path)}))
@@ -4376,7 +4824,7 @@ def do_backup() -> str:
 
 
 def do_backup_and_sync() -> str:
-    """执行备份并异步同步到百度网盘（上传后台进行，不阻塞）"""
+    """执行备份并异步同步到百度网盘（上传后台进行，不阻塞；上传结果以 backup_upload_status.json 为准）"""
     from lite_agent.core.constants import is_drill_mode
     if is_drill_mode():
         return "🧪 [DRILL_MODE] 已拦截生产云端备份上传（演练模式禁止向远端网盘写入）"
@@ -4441,13 +4889,16 @@ def do_backup_and_sync() -> str:
             )
         except Exception:
             pass
-        alerted = _notify_backup_upload_failure(batch_id, err_detail)
+        _, alert_log_lines = _run_notify_with_log(
+            _notify_backup_upload_failure, batch_id, err_detail, log_prefix="ALERT"
+        )
         try:
             os.makedirs(os.path.dirname(log_file), exist_ok=True)
             with open(log_file, "a", encoding="utf-8") as lf:
                 ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 lf.write(f"[{ts}] ERROR: {err_detail}\n")
-                lf.write(f"[{ts}] ALERT_EMAIL: {'sent' if alerted else 'skipped_or_failed'}\n")
+                for line in alert_log_lines:
+                    lf.write(f"[{ts}] {line}\n")
         except Exception:
             pass
         try:
@@ -4476,9 +4927,11 @@ __all__ = [
     "_load_bdpan_uploaded_registry",
     "_get_bdpan_uploaded_registry_path",
     "_compute_retry_backoff",
+    "_is_bdpan_transient_gateway_error",
     "_backup_vaultwarden",
     "_backup_vaultwarden_bundle",
     "_create_encrypted_config_bundle",
+    "_verify_hedgedoc_root_config_backup",
     "_build_and_publish_manifest",
     "_sanitize_env_file_content",
     "_backup_mongodb",

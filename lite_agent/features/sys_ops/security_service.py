@@ -54,6 +54,10 @@ class Sentinel:
         self.baseline = self._load_baseline()
         self.state = self._load_state()
         self.findings = []
+        self.detected_findings = []
+        self.throttled_findings = []
+        self.bypass_throttle = False
+        self.read_only = False
         self.is_baseline_run = not os.path.exists(BASELINE_FILE)
 
     def _load_baseline(self):
@@ -81,9 +85,23 @@ class Sentinel:
         _atomic_write_json(STATE_FILE, self.state)
 
     def _should_update_baseline(self):
+        if getattr(self, 'read_only', False) or getattr(self, 'bypass_throttle', False):
+            return False
         return self.is_baseline_run or getattr(self, 'update_baseline_mode', False)
 
-    def _add_finding(self, module, severity, message, details=None):
+    @staticmethod
+    def _build_alert_signature(
+        module: Any,
+        severity: Any,
+        message: Any,
+        dedup_key: Optional[str] = None,
+    ) -> str:
+        """基于模块、级别与具体告警目标构建节流签名，避免同模块级别下不同异常互相吞掉。"""
+        subject = dedup_key if dedup_key else str(message)
+        raw = f"{module}:{severity}:{subject}"
+        return hashlib.md5(raw.encode('utf-8')).hexdigest()
+
+    def _add_finding(self, module, severity, message, details=None, *, dedup_key: Optional[str] = None):
         finding = {
             "timestamp": datetime.now().isoformat(),
             "module": module,
@@ -91,12 +109,18 @@ class Sentinel:
             "message": message,
             "details": details or {}
         }
-        if not self.is_baseline_run and not getattr(self, 'update_baseline_mode', False):
-            alert_signature = hashlib.md5((str(module) + str(severity)).encode('utf-8')).hexdigest()
+        if not self._should_update_baseline():
+            self.detected_findings.append(finding)
+            if getattr(self, 'read_only', False) or getattr(self, 'bypass_throttle', False):
+                self.findings.append(finding)
+                return
+
+            alert_signature = self._build_alert_signature(module, severity, message, dedup_key=dedup_key)
             throttles = self.state.get("throttles", {})
             last_time = throttles.get(alert_signature, 0)
             now = time.time()
             if now - last_time < 4 * 3600:
+                self.throttled_findings.append(finding)
                 return
             throttles = {k: v for k, v in throttles.items() if now - v < 4 * 3600}
             throttles[alert_signature] = now
@@ -150,9 +174,19 @@ class Sentinel:
                         success_root += 1
             self.state[state_key] = {"inode": st.st_ino, "size": st.st_size}
             if failed_attempts > 100:
-                self._add_finding("ssh", "medium", f"High volume of failed SSH logins ({failed_attempts} attempts)")
+                self._add_finding(
+                    "ssh",
+                    "medium",
+                    f"High volume of failed SSH logins ({failed_attempts} attempts)",
+                    dedup_key="ssh_failed_logins_high",
+                )
             if success_root > 0:
-                self._add_finding("ssh", "high", f"Root login via password detected ({success_root} times)")
+                self._add_finding(
+                    "ssh",
+                    "high",
+                    f"Root login via password detected ({success_root} times)",
+                    dedup_key="ssh_root_password_login",
+                )
         except Exception:
             pass
 
@@ -167,7 +201,7 @@ class Sentinel:
                     self._add_finding("user", "high", f"Non-root user with UID 0: {parts[0]}")
 
         baseline_users = self.baseline.get('users', {})
-        new_users = set(users.keys()) - set(baseline_users.keys())
+        new_users = sorted(set(users.keys()) - set(baseline_users.keys()))
         if new_users and not self.is_baseline_run:
             self._add_finding("user", "medium", f"New users detected: {', '.join(new_users)}")
 
@@ -186,7 +220,7 @@ class Sentinel:
         baseline_groups = self.baseline.get('groups', {})
         for g_name, members in group_members.items():
             base_members = set(baseline_groups.get(g_name, []))
-            new_members = set(members) - base_members
+            new_members = sorted(set(members) - base_members)
             if new_members and not self.is_baseline_run:
                 self._add_finding("user", "high", f"New members added to highly privileged group '{g_name}': {', '.join(new_members)}")
 
@@ -414,8 +448,16 @@ class Sentinel:
                                 )
                                 break
 
-    def run_all(self, update_baseline=False):
+    def run_all(self, update_baseline=False, *, bypass_throttle: bool = False, read_only: bool = False):
+        effective_read_only = bool(read_only or bypass_throttle)
+        if update_baseline and effective_read_only:
+            raise ValueError("只读/无节流扫描模式禁止与 update_baseline=True 同时使用")
         self.update_baseline_mode = update_baseline
+        self.bypass_throttle = bool(bypass_throttle)
+        self.read_only = effective_read_only
+        self.findings = []
+        self.detected_findings = []
+        self.throttled_findings = []
         self.scan_ssh_logs()
         self.scan_user_drift()
         self.scan_ssh_drift()
@@ -425,29 +467,72 @@ class Sentinel:
         self.scan_log_tampering()
         self.scan_secret_leaks()
 
-        if self._should_update_baseline():
+        if not self.read_only and self._should_update_baseline():
             self._save_baseline()
 
-        self._save_state()
+        if not self.read_only:
+            self._save_state()
         return self.findings
 
-    def run_scan(self, update_baseline=False):
-        return self.run_all(update_baseline=update_baseline)
+    def run_scan(self, update_baseline=False, *, bypass_throttle: bool = False, read_only: bool = False):
+        return self.run_all(update_baseline=update_baseline, bypass_throttle=bypass_throttle, read_only=read_only)
 
 
-def sentinel_scan(mode: str = 'quick', update_baseline: bool = False) -> str:
+def sentinel_scan(
+    mode: str = 'quick',
+    update_baseline: bool = False,
+    *,
+    bypass_throttle: bool = False,
+    read_only: bool = False,
+) -> str:
+    effective_read_only = bool(read_only or bypass_throttle)
+    if (update_baseline or mode == 'baseline') and effective_read_only:
+        raise ValueError("只读/无节流扫描模式禁止与更新基线同时使用")
+
     s = Sentinel()
     is_base = s.is_baseline_run
     hostname = socket.gethostname()
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-    findings = s.run_all(update_baseline=update_baseline or (mode == 'baseline'))
+    findings = s.run_all(
+        update_baseline=update_baseline or (mode == 'baseline'),
+        bypass_throttle=bypass_throttle,
+        read_only=effective_read_only,
+    )
 
-    if is_base or update_baseline:
+    if (is_base or update_baseline) and not effective_read_only:
         return f"🛡️ Sentinel 首次运行：已成功建立安全基线 (Baseline)。未触发告警检测。\n(Host: {hostname} | Time: {now_str})"
 
-    if not findings:
+    if is_base and effective_read_only:
+        if not findings:
+            return (
+                f"⚠️ Sentinel 只读扫描：尚未建立安全基线 (baseline.json 缺失)，只读模式未写入任何文件，本次非基线检查未发现异常。\n"
+                f"(Host: {hostname} | Time: {now_str})"
+            )
+        high_count = sum(1 for f in findings if str(f.get('severity', '')).lower() == 'high')
+        med_count = sum(1 for f in findings if str(f.get('severity', '')).lower() == 'medium')
+        msg = (
+            f"⚠️ Sentinel 只读扫描：尚未建立安全基线 (baseline.json 缺失)，只读模式未写入任何文件；"
+            f"非基线检查发现 {len(findings)} 个异常！(High: {high_count}, Medium: {med_count})\n"
+            f"(Host: {hostname} | Time: {now_str})\n\n"
+        )
+        for f in findings:
+            sev = str(f.get('severity', '')).upper()
+            msg += f"- [{sev}] [{f.get('module')}] {f.get('message')}\n"
+        return msg
+
+    if not findings and not s.throttled_findings:
         return f"✅ Sentinel 扫描完成：未发现异常漂移或入侵迹象。\n(Host: {hostname} | Time: {now_str})"
+
+    if not findings and s.throttled_findings:
+        lines = [
+            f"ℹ️ Sentinel 扫描完成：无新增漂移，仍有 {len(s.throttled_findings)} 项活跃异常处于 4h 通知冷却期。\n"
+            f"(Host: {hostname} | Time: {now_str})\n"
+        ]
+        for f in s.throttled_findings:
+            sev_low = str(f.get('severity', '')).lower()
+            lines.append(f"- [cooled:{sev_low}] [{f.get('module')}] {f.get('message')}")
+        return "\n".join(lines) + "\n"
 
     high_count = sum(1 for f in findings if str(f.get('severity', '')).lower() == 'high')
     med_count = sum(1 for f in findings if str(f.get('severity', '')).lower() == 'medium')
@@ -456,6 +541,8 @@ def sentinel_scan(mode: str = 'quick', update_baseline: bool = False) -> str:
     for f in findings:
         sev = str(f.get('severity', '')).upper()
         msg += f"- [{sev}] [{f.get('module')}] {f.get('message')}\n"
+    if s.throttled_findings:
+        msg += f"\n（另有 {len(s.throttled_findings)} 项已知异常处于 4h 通知冷却期）\n"
 
     return msg
 

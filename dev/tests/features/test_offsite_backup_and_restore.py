@@ -1,6 +1,7 @@
 """合成数据端到端测试：Vaultwarden 同点归档、加密配置包、整批 manifest 发布与 bdpan 上传顺序。"""
 
 import hashlib
+import inspect
 import json
 import os
 import sqlite3
@@ -11,6 +12,14 @@ import zipfile
 from pathlib import Path
 
 from lite_agent.features.sys_ops import backup_service
+
+
+def _extract_tar_compat(tf: tarfile.TarFile, dest: Path) -> None:
+    """兼容 Python 3.9–3.11.3 与 3.11.4+/3.12+ 的 tar 安全解压辅助函数。"""
+    if "filter" in inspect.signature(tf.extractall).parameters:
+        tf.extractall(dest, filter="data")
+    else:
+        tf.extractall(dest)
 
 
 def _make_sqlite_db(path: Path, table: str = "items", value: str = "hello") -> None:
@@ -119,13 +128,13 @@ def test_encrypted_config_bundle_and_manifest_roundtrip(monkeypatch, tmp_path: P
             "-md", "sha256", "-in", str(enc_path), "-out", str(dec_tar),
             "-pass", "env:BACKUP_CONFIG_PASSPHRASE",
         ],
-        capture_output=True, text=True, env=env_ok,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=env_ok,
     )
     assert dec_run.returncode == 0, dec_run.stderr
 
     extract_dir = tmp_path / "extracted"
     with tarfile.open(dec_tar, "r:gz") as tf:
-        tf.extractall(extract_dir, filter="data")
+        _extract_tar_compat(tf, extract_dir)
     assert (extract_dir / "config.json").is_file()
     assert (extract_dir / "conf.d" / "llm.json").is_file()
     assert not (extract_dir / "conf.d" / "llm.json.example").exists()
@@ -146,7 +155,7 @@ def test_encrypted_config_bundle_and_manifest_roundtrip(monkeypatch, tmp_path: P
             "-md", "sha256", "-in", str(enc_path), "-out", str(tmp_path / "bad.tar.gz"),
             "-pass", "env:BACKUP_CONFIG_PASSPHRASE",
         ],
-        capture_output=True, text=True, env=env_bad,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=env_bad,
     )
     assert bad_run.returncode != 0
 
@@ -386,12 +395,12 @@ def test_encrypted_config_bundle_uses_top_level_dashboard_htpasswd_path_and_bloc
             "-md", "sha256", "-in", str(enc_ok), "-out", str(dec_tar),
             "-pass", "env:BACKUP_CONFIG_PASSPHRASE",
         ],
-        capture_output=True, text=True, env=env_run,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=env_run,
     )
     assert dec.returncode == 0, dec.stderr
     ext = tmp_path / "ext_ok"
     with tarfile.open(dec_tar, "r:gz") as tf:
-        tf.extractall(ext, filter="data")
+        _extract_tar_compat(tf, ext)
     assert (ext / "dashboard.htpasswd").read_text(encoding="utf-8").strip() == "admin:$apr1$login_aligned"
 
     # 2. 移除显式列入 BACKUP_ENV_FILES 的环境文件 -> 加密包必须失败，阻断新 manifest 发布且保住上一批
@@ -492,6 +501,11 @@ def test_backup_upload_failure_sends_high_priority_email_and_respects_drill_mode
         sent_calls.append((recipient, subject, text))
         return True
 
+    im_calls = []
+    monkeypatch.setattr(
+        "lite_agent.integrations.notifications.send_im_alert",
+        lambda title, text, color="yellow", dedup_key=None: im_calls.append((title, text, color, dedup_key)) or True,
+    )
     monkeypatch.setattr(SMTPClient, "send", _fake_smtp_send)
     monkeypatch.setattr(
         backup_service,
@@ -555,6 +569,10 @@ def test_bdpan_sync_rejects_not_exist_error_blocks_manifest_and_alerts_once(tmp_
         return True
 
     monkeypatch.delenv("DRILL_MODE", raising=False)
+    monkeypatch.setattr(
+        "lite_agent.integrations.notifications.send_im_alert",
+        lambda *a, **kw: True,
+    )
     monkeypatch.setattr(backup_service, "_BDPAN_SYNC_LOG", str(log_file))
     monkeypatch.setattr("shutil.which", lambda name: "/usr/local/bin/bdpan" if name == "bdpan" else None)
     monkeypatch.setattr("subprocess.run", _fake_run)
@@ -641,6 +659,10 @@ def test_do_backup_and_sync_popen_failure_marks_failed_and_alerts_once(tmp_path:
         raise OSError("spawn failed")
 
     monkeypatch.delenv("DRILL_MODE", raising=False)
+    monkeypatch.setattr(
+        "lite_agent.integrations.notifications.send_im_alert",
+        lambda *a, **kw: True,
+    )
     monkeypatch.setattr(backup_service, "_BASE_DIR", str(tmp_path))
     monkeypatch.setattr(backup_service, "_BDPAN_SYNC_LOG", str(log_file))
     monkeypatch.setattr(backup_service, "do_backup", lambda: "✅ 本地备份成功")
@@ -708,6 +730,10 @@ def test_do_backup_and_sync_mkstemp_failure_marks_failed_and_alerts_once(tmp_pat
         return _orig_mkstemp(*args, **kwargs)
 
     monkeypatch.delenv("DRILL_MODE", raising=False)
+    monkeypatch.setattr(
+        "lite_agent.integrations.notifications.send_im_alert",
+        lambda *a, **kw: True,
+    )
     monkeypatch.setattr(backup_service, "_BASE_DIR", str(tmp_path))
     monkeypatch.setattr(backup_service, "_BDPAN_SYNC_LOG", str(log_file))
     monkeypatch.setattr(backup_service, "do_backup", lambda: "✅ 本地备份成功")
@@ -835,6 +861,10 @@ def test_do_backup_degraded_run_rotates_webmusic_with_60min_window_and_manifest_
         return types.SimpleNamespace(returncode=1, stdout="", stderr="degraded in test")
 
     monkeypatch.delenv("DRILL_MODE", raising=False)
+    monkeypatch.setattr(
+        "lite_agent.integrations.notifications.send_im_alert",
+        lambda *a, **kw: True,
+    )
     monkeypatch.setattr(backup_service, "_BASE_DIR", str(tmp_path))
     monkeypatch.setattr(backup_service, "_BILLING_DIR", str(tmp_path / "missing_billing"))
     monkeypatch.setattr(backup_service, "_VAULTWARDEN_DATA", str(tmp_path / "missing_vw"))
@@ -1068,32 +1098,26 @@ def test_two_batch_atomic_publish_pull_and_restore_end_to_end(monkeypatch, tmp_p
     # 准备本地 mock ssh / scp / sqlite3（使真实 bash 脚本可在无远端主机环境下端到端执行）
     shim_bin = tmp_path / "shim_bin"
     shim_bin.mkdir()
-    (shim_bin / "ssh").write_text(
+    (shim_bin / "ssh").write_bytes((
         "#!/usr/bin/env bash\n"
         "# 最后参数是远端命令\n"
         "cmd=\"${!#}\"\n"
-        "exec bash -c \"$cmd\"\n",
-        encoding="utf-8",
-        newline="\n",
-    )
-    (shim_bin / "scp").write_text(
+        "exec bash -c \"$cmd\"\n"
+    ).encode("utf-8"))
+    (shim_bin / "scp").write_bytes((
         "#!/usr/bin/env bash\n"
         "args=(\"$@\")\n"
         "n=${#args[@]}\n"
         "src=\"${args[$((n-2))]}\"\n"
         "dst=\"${args[$((n-1))]}\"\n"
         "src=\"${src#*:}\"\n"
-        "cp -f \"$src\" \"$dst\"\n",
-        encoding="utf-8",
-        newline="\n",
-    )
-    (shim_bin / "sqlite3").write_text(
+        "cp -f \"$src\" \"$dst\"\n"
+    ).encode("utf-8"))
+    (shim_bin / "sqlite3").write_bytes((
         "#!/usr/bin/env bash\n"
         f"exec \"{sys.executable}\" -c 'import sqlite3,sys; con=sqlite3.connect(sys.argv[1]); "
-        "print(\"\\n\".join(str(r[0]) for r in con.execute(sys.argv[2]).fetchall())); con.close()' \"$1\" \"$2\"\n",
-        encoding="utf-8",
-        newline="\n",
-    )
+        "print(\"\\n\".join(str(r[0]) for r in con.execute(sys.argv[2]).fetchall())); con.close()' \"$1\" \"$2\"\n"
+    ).encode("utf-8"))
     for p in (shim_bin / "ssh", shim_bin / "scp", shim_bin / "sqlite3"):
         try:
             os.chmod(p, 0o755)
@@ -1130,7 +1154,7 @@ def test_two_batch_atomic_publish_pull_and_restore_end_to_end(monkeypatch, tmp_p
                 "--remote-dir", _to_posix(remote_backup_dir),
                 "--dest", _to_posix(dest_dir),
             ],
-            capture_output=True, text=True, env=script_env,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=script_env,
         )
         assert pull_run1.returncode == 0, f"pull1 failed: {pull_run1.stdout}\n{pull_run1.stderr}"
         current_dir = dest_dir / "current"
@@ -1144,7 +1168,7 @@ def test_two_batch_atomic_publish_pull_and_restore_end_to_end(monkeypatch, tmp_p
                 "--manifest", _to_posix(current_dir / f"manifest_{b1}.json"),
                 "--target", _to_posix(restore1),
             ],
-            capture_output=True, text=True, env=script_env,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=script_env,
         )
         assert rest_run1.returncode == 0, f"restore1 failed: {rest_run1.stdout}\n{rest_run1.stderr}"
         assert (restore1 / "data" / "dashboard.htpasswd").read_text(encoding="utf-8").startswith("admin:")
@@ -1188,7 +1212,7 @@ def test_two_batch_atomic_publish_pull_and_restore_end_to_end(monkeypatch, tmp_p
                 "--remote-dir", _to_posix(remote_backup_dir),
                 "--dest", _to_posix(dest_dir),
             ],
-            capture_output=True, text=True, env=script_env,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=script_env,
         )
         assert pull_run2.returncode == 0, f"pull2 failed: {pull_run2.stdout}\n{pull_run2.stderr}"
         restore2 = tmp_path / "restore_after_b2_fail"
@@ -1198,8 +1222,327 @@ def test_two_batch_atomic_publish_pull_and_restore_end_to_end(monkeypatch, tmp_p
                 "--manifest", _to_posix(dest_dir / "current" / f"manifest_{b1}.json"),
                 "--target", _to_posix(restore2),
             ],
-            capture_output=True, text=True, env=script_env,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", env=script_env,
         )
         assert rest_run2.returncode == 0, f"restore2 failed: {rest_run2.stdout}\n{rest_run2.stderr}"
         assert (restore2 / "vw-data" / "attachments" / "cipher-1" / "invoice.txt").read_text(encoding="utf-8") == "attachment-payload-v1"
+
+
+def test_backup_upload_failure_im_primary_with_unconfigured_smtp_and_failure_detail_capture(tmp_path: Path, monkeypatch):
+    """IM 主告警在 SMTP 未配置时仍返回成功并区分日志；适配器线程安全返回脱敏原因且不改全局 logger 级别。"""
+    from concurrent.futures import ThreadPoolExecutor
+    import logging
+    import urllib.error
+    from lite_agent.integrations import notifications
+
+    log_file = tmp_path / "data" / "bdpan_sync.log"
+    upload_status_file = tmp_path / "data" / "backup_upload_status.json"
+    backup_dir = tmp_path / "backup"
+    backup_dir.mkdir(parents=True)
+    (backup_dir / "data_20261221_030000.zip").write_bytes(b"zip")
+
+    monkeypatch.delenv("DRILL_MODE", raising=False)
+    for k in ("LITE_AGENT_SMTP_ENABLED", "LITE_AGENT_SMTP_HOST", "LITE_AGENT_SMTP_USER", "LITE_AGENT_SMTP_PASSWORD"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(backup_service, "_BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(backup_service, "_BDPAN_SYNC_LOG", str(log_file))
+    monkeypatch.setattr(
+        backup_service,
+        "load_config",
+        lambda: {"output_delivery": {"email": {"enabled": True, "recipient": "ops@example.com"}}},
+    )
+
+    # 1. IM 成功 + SMTP 未配置：_notify_backup_upload_failure 返回 True，日志精确区分 ALERT_IM: sent 与 ALERT_EMAIL: skipped_not_configured
+    im_sent = []
+    monkeypatch.setattr(
+        "lite_agent.integrations.notifications.send_im_alert",
+        lambda title, text, color="yellow", dedup_key=None: im_sent.append((title, color, dedup_key)) or True,
+    )
+    ok_im, log_lines = backup_service._run_notify_with_log(
+        backup_service._notify_backup_upload_failure,
+        "20261221_030000",
+        "HTTP 504 Gateway Timeout",
+    )
+    assert ok_im is True
+    assert im_sent == [("[高优告警] 异地备份上传失败 (20261221_030000)", "red", "backup_upload_fail:20261221_030000")]
+    assert "ALERT_IM: sent" in log_lines
+    assert "ALERT_EMAIL: skipped_not_configured" in log_lines
+
+    # 2. 真实适配器 send_im_alert_with_reason：并发失败时绝不改全局 logger 级别，且脱敏 token 后写入 bdpan_sync.log
+    monkeypatch.setattr(
+        notifications,
+        "send_im_alert",
+        notifications._DEFAULT_SEND_IM_ALERT,
+    )
+    monkeypatch.setattr(
+        notifications.urllib.request,
+        "urlopen",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            urllib.error.URLError("Connection refused Bearer super-secret-token-123 ?token=abc")
+        ),
+    )
+    notif_logger = logging.getLogger("lite_agent.integrations.notifications")
+    prev_level = notif_logger.level
+    notif_logger.setLevel(logging.WARNING)
+    try:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(
+                pool.map(
+                    lambda idx: notifications.send_im_alert_with_reason(f"t{idx}", "body"),
+                    range(8),
+                )
+            )
+        assert notif_logger.level == logging.WARNING
+        for ok_r, reason_r in results:
+            assert ok_r is False
+            assert "URLError" in reason_r
+            assert "super-secret-token-123" not in reason_r
+            assert "abc" not in reason_r
+            assert "[REDACTED]" in reason_r
+
+        monkeypatch.setattr(backup_service, "_bdpan_sync_dir", lambda _d: (False, "HTTP 504"))
+        monkeypatch.setattr(
+            backup_service,
+            "check_bdpan_auth_status",
+            lambda: {"status": "ok", "needs_warning": False},
+        )
+        async_script = backup_service._ASYNC_UPLOAD_SCRIPT
+        async_script = async_script.replace("__BASE_DIR__", repr(str(Path(__file__).resolve().parents[3])))
+        async_script = async_script.replace("__BACKUP_DIR__", repr(str(backup_dir)))
+        async_script = async_script.replace("__UPLOAD_STATUS_FILE__", repr(str(upload_status_file)))
+        async_script = async_script.replace("__BATCH_ID__", repr("20261221_030000"))
+        async_script = async_script.replace("__LOG_FILE__", repr(str(log_file)))
+
+        script_file = tmp_path / "bdpan_async_test_upload.py"
+        script_file.write_text(async_script, encoding="utf-8")
+        exec(
+            compile(async_script, str(script_file), "exec"),
+            {"__name__": "__main__", "__file__": str(script_file)},
+        )
+        assert not script_file.exists(), "异步上传脚本执行完成后必须自清理"
+        assert notif_logger.level == logging.WARNING
+        log_text = log_file.read_text(encoding="utf-8")
+        assert "ALERT_IM: failed (URLError:" in log_text
+        assert "super-secret-token-123" not in log_text
+        assert "ALERT_EMAIL: skipped_not_configured" in log_text
+    finally:
+        notif_logger.setLevel(prev_level)
+
+
+def test_hedgedoc_root_config_backup_degradation_and_end_to_end_restore(monkeypatch, tmp_path: Path):
+    """P1 回归：root 侧加密归档需同时收齐 Compose + .env；缺项/篡改/陈旧单独报降级；端到端可解密还原。"""
+    import shutil
+    from datetime import datetime, timedelta
+
+    bash_bin = shutil.which("bash") or (
+        r"C:\Program Files\Git\bin\bash.exe" if os.path.exists(r"C:\Program Files\Git\bin\bash.exe") else None
+    )
+    assert bash_bin, "bash is required for root config backup & restore verification"
+
+    def _to_posix(p: Path) -> str:
+        s = str(p).replace("\\", "/")
+        if len(s) >= 2 and s[1] == ":":
+            return f"/{s[0].lower()}{s[2:]}"
+        return s
+
+    repo_root = Path(__file__).resolve().parents[3]
+    root_script = repo_root / "scripts" / "backup_hedgedoc_config_root.sh"
+    restore_script = repo_root / "scripts" / "restore_from_backup.sh"
+
+    hd_dir = tmp_path / "app_hedgedoc"
+    hd_dir.mkdir()
+    compose_src = hd_dir / "docker-compose.yml"
+    env_src = hd_dir / ".env"
+    compose_src.write_text("services:\n  app:\n    env_file: .env\n", encoding="utf-8")
+
+    base_dir = tmp_path / "lite_agent"
+    backup_dir = base_dir / "backup"
+    root_cfg_dir = tmp_path / "root_hedgedoc_config"
+    (base_dir / "data").mkdir(parents=True)
+    backup_dir.mkdir(parents=True)
+    root_cfg_dir.mkdir(parents=True)
+    try:
+        os.chmod(root_cfg_dir, 0o750)
+    except Exception:
+        pass
+    (base_dir / "conf.d").mkdir(parents=True)
+    (base_dir / "config.json").write_text('{"app":{"mode":"full"}}', encoding="utf-8")
+    (base_dir / "conf.d" / "llm.json").write_text('{"default_model":"flash"}', encoding="utf-8")
+    (base_dir / "data" / "dashboard.htpasswd").write_text("admin:$apr1$x\n", encoding="utf-8")
+    _make_sqlite_db(base_dir / "data" / "pc_cli.db", table="nodes", value="ok")
+
+    pass_file = tmp_path / "hedgedoc_backup.pass"
+    pass_file.write_text("root-only-hd-passphrase\n", encoding="utf-8")
+    try:
+        os.chmod(pass_file, 0o600)
+    except Exception:
+        pass
+
+    env = os.environ.copy()
+    env["PYTHON_BIN"] = _to_posix(Path(sys.executable)) if os.name == "nt" else sys.executable
+    env["HEDGEDOC_BACKUP_PASSPHRASE"] = "root-only-hd-passphrase"
+
+    # 1) 缺 .env 时 root 脚本必须 Fail-Closed 退出，绝不产出残缺归档
+    fail_run = subprocess.run(
+        [
+            bash_bin, _to_posix(root_script),
+            "--compose", _to_posix(compose_src),
+            "--env-file", _to_posix(env_src),
+            "--output-dir", _to_posix(root_cfg_dir),
+            "--passphrase-file", _to_posix(pass_file),
+            "--owner", "",
+        ],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+    )
+    assert fail_run.returncode != 0
+    assert list(root_cfg_dir.glob("hedgedoc_config_enc_*")) == []
+    assert list(backup_dir.glob("hedgedoc_config_enc_*")) == []
+
+    # 2) 齐备 Compose + .env 后运行 root 脚本：生成密文与已校验 .meta.json 到独立只读目录
+    env_src.write_text("HD_DATABASE_PASSWORD=super-hd-secret\nHD_AUTH_SESSION_SECRET=sess-xyz\n", encoding="utf-8")
+    ok_run = subprocess.run(
+        [
+            bash_bin, _to_posix(root_script),
+            "--compose", _to_posix(compose_src),
+            "--env-file", _to_posix(env_src),
+            "--output-dir", _to_posix(root_cfg_dir),
+            "--passphrase-file", _to_posix(pass_file),
+            "--owner", "",
+        ],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=env,
+    )
+    assert ok_run.returncode == 0, ok_run.stderr
+    enc_files = sorted(root_cfg_dir.glob("hedgedoc_config_enc_*.tar.gz.enc"))
+    meta_files = sorted(root_cfg_dir.glob("hedgedoc_config_enc_*.meta.json"))
+    assert len(enc_files) == 1 and len(meta_files) == 1
+    assert list(root_cfg_dir.glob(".staging_*")) == []
+    assert b"super-hd-secret" not in enc_files[0].read_bytes()
+
+    # 3) _verify_hedgedoc_root_config_backup 正常通过，且缺项 / 篡改 / 陈旧必报错
+    v_ok = backup_service._verify_hedgedoc_root_config_backup(str(root_cfg_dir))
+    assert v_ok["ok"] is True
+    assert set(v_ok["included"]) == {"hedgedoc/docker-compose.yml", "hedgedoc/.env"}
+    assert v_ok.get("archive_sha256")
+
+    orig_meta = meta_files[0].read_text(encoding="utf-8")
+    meta_missing_env = json.loads(orig_meta)
+    meta_missing_env["included"] = ["hedgedoc/docker-compose.yml"]
+    meta_files[0].write_text(json.dumps(meta_missing_env), encoding="utf-8")
+    v_miss = backup_service._verify_hedgedoc_root_config_backup(str(root_cfg_dir))
+    assert v_miss["ok"] is False and "hedgedoc/.env" in v_miss["reason"]
+
+    meta_files[0].write_text(orig_meta, encoding="utf-8")
+    v_stale = backup_service._verify_hedgedoc_root_config_backup(
+        str(root_cfg_dir), now=datetime.now().astimezone() + timedelta(hours=30)
+    )
+    assert v_stale["ok"] is False and "stale" in v_stale["reason"]
+
+    # 4) do_backup() 验证 hedgedoc_config 纳入 manifest 且缺项时单独报 hedgedoc_config Failed + hedgedoc Degraded
+    hd_tmp = tmp_path / "hd_stage"
+    hd_tmp.mkdir()
+    db_sql = hd_tmp / "hedgedoc_db.sql"
+    db_sql.write_text("-- sql\n", encoding="utf-8")
+    unchanged_mk = hd_tmp / backup_service._HEDGEDOC_UPLOADS_UNCHANGED_MARKER
+    unchanged_mk.write_text("unchanged\n", encoding="utf-8")
+    up_meta = hd_tmp / backup_service._HEDGEDOC_UPLOADS_META_FILE
+    up_meta.write_text(json.dumps({"mode": "unchanged"}), encoding="utf-8")
+
+    real_subprocess_run = subprocess.run
+
+    def _fake_zip_or_openssl(cmd, **kwargs):
+        if isinstance(cmd, list) and cmd:
+            if cmd[0] == "zip":
+                cwd = kwargs.get("cwd") or "."
+                with zipfile.ZipFile(cmd[2], "w") as zf:
+                    for root, _, fns in os.walk(cwd):
+                        for fn in fns:
+                            full = Path(root) / fn
+                            zf.write(full, arcname=full.relative_to(cwd).as_posix())
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+            if "openssl" in os.path.basename(cmd[0]).lower():
+                return real_subprocess_run(cmd, **kwargs)
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unused")
+
+    vw_dir = tmp_path / "vw_data"
+    _make_sqlite_db(vw_dir / "db.sqlite3", table="ciphers", value="ok")
+    orig_vw_bundle = backup_service._backup_vaultwarden_bundle
+
+    monkeypatch.setenv("BACKUP_CONFIG_PASSPHRASE", "tier1-pass")
+    monkeypatch.setenv("LITE_AGENT_HTPASSWD_PATH", str(base_dir / "data" / "dashboard.htpasswd"))
+    monkeypatch.delenv("HEDGEDOC_CONFIG_BACKUP_DIR", raising=False)
+    monkeypatch.setattr(backup_service, "_BASE_DIR", str(base_dir))
+    monkeypatch.setattr(backup_service, "_BILLING_DIR", str(tmp_path / "no_billing"))
+    monkeypatch.setattr(backup_service, "_VAULTWARDEN_DATA", str(vw_dir))
+    monkeypatch.setattr(backup_service, "_HEDGEDOC_CONFIG_BACKUP_DIR", str(root_cfg_dir))
+    monkeypatch.setattr(
+        backup_service,
+        "_backup_vaultwarden_bundle",
+        lambda vw_data_dir, out_zip_path, **kw: orig_vw_bundle(
+            vw_data_dir=vw_data_dir, out_zip_path=out_zip_path, stop_for_consistency=False
+        ),
+    )
+    monkeypatch.setattr(backup_service, "_create_meili_dump", lambda *a, **kw: None)
+    monkeypatch.setattr(backup_service, "_backup_mongodb", lambda *a, **kw: None)
+    monkeypatch.setattr(backup_service, "_backup_halo", lambda *a, **kw: None)
+    monkeypatch.setattr(backup_service, "_backup_hedgedoc", lambda *a, **kw: [str(db_sql), str(unchanged_mk), str(up_meta)])
+    monkeypatch.setattr(backup_service, "_safe_symlink", shutil.copy2)
+    monkeypatch.setattr(backup_service.subprocess, "run", _fake_zip_or_openssl)
+
+    do_backup_out = backup_service.do_backup()
+    assert "hedgedoc_config: ✅ OK" in do_backup_out
+    staged_enc = sorted(backup_dir.glob("hedgedoc_config_enc_*.tar.gz.enc"))
+    assert len(staged_enc) == 1
+    assert staged_enc[0].read_bytes() == enc_files[0].read_bytes()
+    assert list(backup_dir.glob("hedgedoc_config_enc_*.meta.json")) == []
+    assert sorted(root_cfg_dir.glob("*")) == sorted([enc_files[0], meta_files[0]])
+    manifests = sorted(backup_dir.glob("manifest_*.json"))
+    assert len(manifests) == 1
+    manifest_data = json.loads(manifests[0].read_text(encoding="utf-8"))
+    assert "hedgedoc_config" in manifest_data["artifacts"]
+    assert manifest_data["artifacts"]["hedgedoc_config"]["relpath"] == staged_enc[0].name
+    assert set(manifest_data["hedgedoc_config_included"]) == {"hedgedoc/docker-compose.yml", "hedgedoc/.env"}
+
+    # 5) 端到端还原：restore_from_backup.sh --manifest 解密并恢复 hedgedoc/docker-compose.yml 与 hedgedoc/.env
+    shim_bin = tmp_path / "shim_sqlite"
+    shim_bin.mkdir()
+    (shim_bin / "sqlite3").write_bytes((
+        "#!/usr/bin/env bash\n"
+        f"exec \"{sys.executable}\" -c 'import sqlite3,sys; con=sqlite3.connect(sys.argv[1]); "
+        "print(\"\\n\".join(str(r[0]) for r in con.execute(sys.argv[2]).fetchall())); con.close()' \"$1\" \"$2\"\n"
+    ).encode("utf-8"))
+    try:
+        os.chmod(shim_bin / "sqlite3", 0o755)
+    except Exception:
+        pass
+    rest_env = os.environ.copy()
+    rest_env["PATH"] = f"{_to_posix(shim_bin)}:{rest_env.get('PATH', '')}" if os.name != "nt" else f"{shim_bin};{rest_env.get('PATH', '')}"
+    rest_env["PYTHON_BIN"] = _to_posix(Path(sys.executable)) if os.name == "nt" else sys.executable
+    rest_env["BACKUP_CONFIG_PASSPHRASE"] = "tier1-pass"
+    rest_env["HEDGEDOC_BACKUP_PASSPHRASE"] = "root-only-hd-passphrase"
+
+    restore_target = tmp_path / "restored_full_site"
+    rest_run = real_subprocess_run(
+        [
+            bash_bin, _to_posix(restore_script),
+            "--manifest", _to_posix(manifests[0]),
+            "--require-hedgedoc-config",
+            "--target", _to_posix(restore_target),
+        ],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=rest_env,
+    )
+    assert rest_run.returncode == 0, f"restore failed:\n{rest_run.stdout}\n{rest_run.stderr}"
+    assert (restore_target / "hedgedoc" / "docker-compose.yml").read_text(encoding="utf-8") == compose_src.read_text(encoding="utf-8")
+    assert (restore_target / "hedgedoc" / ".env").read_text(encoding="utf-8") == env_src.read_text(encoding="utf-8")
+
+    # 6) 缺 root 配置包时 do_backup() 必须单独报 hedgedoc_config 失败且 hedgedoc 降级（即使旧密文仍在 backup_dir 也不能误信）
+    enc_files[0].unlink()
+    meta_files[0].unlink()
+    hd_tmp.mkdir(exist_ok=True)
+    db_sql.write_text("-- sql\n", encoding="utf-8")
+    unchanged_mk.write_text("unchanged\n", encoding="utf-8")
+    up_meta.write_text(json.dumps({"mode": "unchanged"}), encoding="utf-8")
+    degraded_out = backup_service.do_backup()
+    assert degraded_out.startswith("⚠️")
+    assert "hedgedoc_config: ⚠️ Failed" in degraded_out
+    assert "hedgedoc: ⚠️ Degraded (config missing/failed)" in degraded_out
 

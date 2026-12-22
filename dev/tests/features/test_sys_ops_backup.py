@@ -20,6 +20,8 @@ from lite_agent.features.sys_ops.backup_service import (
     _cli_main,
     _commit_hedgedoc_uploads_state,
     _compute_retry_backoff,
+    _is_bdpan_transient_gateway_error,
+    _list_bdpan_remote_files,
     _compute_uploads_diff,
     _create_meili_dump,
     _clean_meili_dumps_after_archive,
@@ -928,19 +930,23 @@ class TestSysOpsBackup(unittest.TestCase):
         self.assertFalse(info_exp["logged_in"])
         self.assertTrue(info_exp["needs_warning"])
 
-        # 4. 每日去重邮件提醒（且在 DRILL_MODE 下拦截）
+        # 4. 每日去重告警（IM 主告警 + 邮件副通道，且在 DRILL_MODE 下拦截）
         with tempfile.TemporaryDirectory() as tmp_dir:
             alert_state = os.path.join(tmp_dir, "auth_alert_state.json")
-            with patch("lite_agent.integrations.smtp.client.send_email_delivery", return_value="smtp") as mock_send, \
+            with patch("lite_agent.integrations.notifications.send_im_alert", return_value=True) as mock_im, \
+                 patch("lite_agent.integrations.smtp.client.send_email_delivery", return_value="smtp") as mock_send, \
                  patch.dict(os.environ, {"DRILL_MODE": "0"}, clear=False):
                 self.assertTrue(_notify_bdpan_auth_expiring(info_warn, alert_state_file=alert_state))
                 # 同一天第二次应去重跳过
                 self.assertFalse(_notify_bdpan_auth_expiring(info_warn, alert_state_file=alert_state))
+                self.assertEqual(mock_im.call_count, 1)
                 self.assertEqual(mock_send.call_count, 1)
 
-            with patch("lite_agent.integrations.smtp.client.send_email_delivery", return_value="smtp") as mock_send2, \
+            with patch("lite_agent.integrations.notifications.send_im_alert", return_value=True) as mock_im2, \
+                 patch("lite_agent.integrations.smtp.client.send_email_delivery", return_value="smtp") as mock_send2, \
                  patch.dict(os.environ, {"DRILL_MODE": "1"}, clear=False):
                 self.assertFalse(_notify_bdpan_auth_expiring(info_warn, alert_state_file=os.path.join(tmp_dir, "a2.json")))
+                self.assertEqual(mock_im2.call_count, 0)
                 self.assertEqual(mock_send2.call_count, 0)
 
     def test_hedgedoc_monthly_full_on_first_day_and_daily_diff_and_delete_only(self):
@@ -2765,3 +2771,191 @@ class TestSysOpsBackup(unittest.TestCase):
                 reg["files"]["lite-agent/hedgedoc/hedgedoc_uploads_20261214_030000.zip.part_001"]["source"],
                 "remote_confirmed_after_retry",
             )
+
+    def test_backup_hedgedoc_isolates_compose_permission_error_and_cleans_temp_dirs(self):
+        """P1 回归：compose 600 PermissionError 不中断 pg_dump；明文 zip 不含 compose；zip 异常时 finally 回收临时目录"""
+        import shutil
+
+        with tempfile.TemporaryDirectory() as tmp_root:
+            data_dir = os.path.join(tmp_root, "data")
+            os.makedirs(data_dir, exist_ok=True)
+            compose_path = os.path.join(tmp_root, "docker-compose.yml")
+            with open(compose_path, "w", encoding="utf-8") as cf:
+                cf.write("services:\n  hedgedoc: {}\n")
+
+            created_hd_dirs = []
+            real_mkdtemp = tempfile.mkdtemp
+
+            def _track_mkdtemp(**kwargs):
+                d = real_mkdtemp(dir=tmp_root, **kwargs)
+                created_hd_dirs.append(d)
+                return d
+
+            def _fake_pg_dump(cmd, **kwargs):
+                if isinstance(cmd, list) and "pg_dump" in cmd:
+                    kwargs["stdout"].write("-- pg_dump ok\n")
+                return MagicMock(returncode=0, stdout="", stderr="")
+
+            # 1) _backup_hedgedoc 在 compose copy2 抛 PermissionError 时仍保留 hedgedoc_db.sql
+            with patch("lite_agent.features.sys_ops.backup_service._HEDGEDOC_COMPOSE", compose_path), \
+                 patch("lite_agent.features.sys_ops.backup_service.subprocess.run", side_effect=_fake_pg_dump), \
+                 patch("tempfile.mkdtemp", side_effect=_track_mkdtemp), \
+                 patch("shutil.copy2", side_effect=PermissionError("denied")):
+                res = _backup_hedgedoc(include_uploads=False, base_dir=tmp_root, backup_dir=os.path.join(tmp_root, "backup"))
+
+            self.assertEqual([os.path.basename(p) for p in res], ["hedgedoc_db.sql"])
+            for d in created_hd_dirs:
+                shutil.rmtree(d, ignore_errors=True)
+            created_hd_dirs.clear()
+
+            # 2) _backup_hedgedoc 外层非预期异常时必须兜底清理 tmp_dir
+            with patch("lite_agent.features.sys_ops.backup_service._HEDGEDOC_COMPOSE", compose_path), \
+                 patch("lite_agent.features.sys_ops.backup_service.subprocess.run", side_effect=_fake_pg_dump), \
+                 patch("tempfile.mkdtemp", side_effect=_track_mkdtemp), \
+                 patch("lite_agent.features.sys_ops.backup_service.os.path.exists", side_effect=RuntimeError("boom")):
+                with self.assertRaises(RuntimeError):
+                    _backup_hedgedoc(include_uploads=False, base_dir=tmp_root, backup_dir=os.path.join(tmp_root, "backup"))
+            self.assertTrue(created_hd_dirs)
+            for d in created_hd_dirs:
+                self.assertFalse(os.path.exists(d), f"leaked tmp_dir: {d}")
+            created_hd_dirs.clear()
+
+            # 3) do_backup() 中：hedgedoc_db_*.zip 绝不纳入 docker-compose.yml；zip 失败时 backup_hd_db_ / backup_hd_uploads_ / hedgedoc_backup_ 全清理
+            hd_stage = os.path.join(tmp_root, "hedgedoc_backup_stage")
+            os.makedirs(hd_stage, exist_ok=True)
+            db_sql = os.path.join(hd_stage, "hedgedoc_db.sql")
+            up_tar = os.path.join(hd_stage, "hedgedoc_uploads_diff.tar.gz")
+            meta_p = os.path.join(hd_stage, _HEDGEDOC_UPLOADS_META_FILE)
+            comp_p = os.path.join(hd_stage, "docker-compose.yml")
+            open(db_sql, "w", encoding="utf-8").write("-- sql\n")
+            open(up_tar, "wb").write(b"tar-bytes")
+            open(comp_p, "w", encoding="utf-8").write("secret-compose")
+            with open(meta_p, "w", encoding="utf-8") as mf:
+                json.dump({"mode": "diff", "has_tar": True, "changed_count": 1, "deleted_files": []}, mf)
+
+            staged_db_files = []
+
+            def _zip_capture_or_fail(cmd, **kwargs):
+                if isinstance(cmd, list) and cmd and cmd[0] == "zip":
+                    zip_out = cmd[2]
+                    cwd = kwargs.get("cwd") or "."
+                    if "hedgedoc_db_" in zip_out:
+                        staged_db_files.extend(os.listdir(cwd))
+                        with zipfile.ZipFile(zip_out, "w") as zf:
+                            for fn in os.listdir(cwd):
+                                zf.write(os.path.join(cwd, fn), arcname=fn)
+                        return MagicMock(returncode=0, stdout="", stderr="")
+                    if "hedgedoc_uploads_diff_" in zip_out:
+                        raise subprocess.CalledProcessError(1, cmd, stderr="simulated zip failure")
+                    with zipfile.ZipFile(zip_out, "w") as zf:
+                        zf.write(os.path.join(cwd, os.listdir(cwd)[0]) if os.listdir(cwd) else __file__, arcname="dummy")
+                    return MagicMock(returncode=0, stdout="", stderr="")
+                return MagicMock(returncode=1, stdout="", stderr="")
+
+            with patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_root), \
+                 patch("lite_agent.features.sys_ops.backup_service._BILLING_DIR", os.path.join(tmp_root, "no_billing")), \
+                 patch("lite_agent.features.sys_ops.backup_service._HEDGEDOC_COMPOSE", compose_path), \
+                 patch("lite_agent.features.sys_ops.backup_service._create_meili_dump", return_value=None), \
+                 patch("lite_agent.features.sys_ops.backup_service._backup_vaultwarden_bundle", return_value={"ok": False}), \
+                 patch("lite_agent.features.sys_ops.backup_service._create_encrypted_config_bundle", return_value={"ok": False, "skipped": True, "reason": "test"}), \
+                 patch("lite_agent.features.sys_ops.backup_service._backup_mongodb", return_value=None), \
+                 patch("lite_agent.features.sys_ops.backup_service._backup_halo", return_value=None), \
+                 patch("lite_agent.features.sys_ops.backup_service._backup_hedgedoc", return_value=[db_sql, up_tar, meta_p, comp_p]), \
+                 patch("lite_agent.features.sys_ops.backup_service._safe_symlink", side_effect=shutil.copy2), \
+                 patch("lite_agent.features.sys_ops.backup_service.subprocess.run", side_effect=_zip_capture_or_fail), \
+                 patch("tempfile.mkdtemp", side_effect=_track_mkdtemp):
+                do_backup()
+
+            self.assertEqual(staged_db_files, ["hedgedoc_db.sql"])
+            self.assertNotIn("docker-compose.yml", staged_db_files)
+            self.assertFalse(os.path.exists(hd_stage), "hedgedoc_backup_stage must be cleaned in finally")
+            for d in created_hd_dirs:
+                self.assertFalse(os.path.exists(d), f"leaked backup tree_dir: {d}")
+
+    def test_bdpan_504_and_minus9999_upload_backoff_excludes_deadline_and_list_ls(self):
+        """P2 回归：504/-9999 上传启用 60->180->300s 退避与 3 次重试；context deadline exceeded 与 ls 不拖慢"""
+        # 1) 两参默认调用（含 _list_bdpan_remote_files 场景）保持原有 10s -> 30s 契约
+        self.assertEqual(_compute_retry_backoff(0, "HTTP 504 Gateway Timeout"), 10.0)
+        self.assertEqual(_compute_retry_backoff(1, "HTTP 504 Gateway Timeout"), 30.0)
+
+        # 2) 上传阶段瞬时网关错误识别：504 / -9999 命中，context deadline exceeded 明确排除
+        self.assertTrue(_is_bdpan_transient_gateway_error("HTTP 状态: 504 / 错误码: -9999"))
+        self.assertFalse(_is_bdpan_transient_gateway_error("Post upload: context deadline exceeded"))
+        self.assertFalse(_is_bdpan_transient_gateway_error("HTTP 504 context deadline exceeded"))
+        self.assertEqual(_compute_retry_backoff(0, "HTTP 状态: 504 / 错误码: -9999", for_upload=True), 60.0)
+        self.assertEqual(_compute_retry_backoff(1, "HTTP 状态: 504 / 错误码: -9999", for_upload=True), 180.0)
+        self.assertEqual(_compute_retry_backoff(2, "HTTP 状态: 504 / 错误码: -9999", for_upload=True), 300.0)
+        self.assertEqual(_compute_retry_backoff(0, "context deadline exceeded", for_upload=True), 10.0)
+        self.assertEqual(_compute_retry_backoff(1, "context deadline exceeded", for_upload=True), 30.0)
+
+        # 3) _list_bdpan_remote_files 遇 504 仍保持 10s -> 30s 退避，不被拖慢
+        ls_sleeps = []
+        with patch("subprocess.run", return_value=MagicMock(returncode=1, stdout="", stderr="HTTP 504 Gateway Timeout")), \
+             patch("time.sleep", side_effect=lambda s: ls_sleeps.append(s)):
+            ok_ls, _, _ = _list_bdpan_remote_files("/fake/bdpan", "lite-agent/data", max_retries=2)
+        self.assertFalse(ok_ls)
+        self.assertEqual(ls_sleeps, [10.0, 30.0])
+
+        # 4) _bdpan_sync_dir 上传遇到 504/-9999 按 60/180/300s 重试 3 次（共 4 次尝试），并写入 RETRY_FAIL 日志
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            fpath = os.path.join(tmp_dir, "data_20261221_030000.zip")
+            log_path = os.path.join(tmp_dir, "bdpan.log")
+            with open(fpath, "wb") as f:
+                f.write(b"payload")
+            upload_attempts = 0
+            sleep_calls = []
+
+            def _fake_504(cmd, **kwargs):
+                nonlocal upload_attempts
+                if cmd[1] == "ls" and "--json" in cmd:
+                    return MagicMock(returncode=0, stdout="[]", stderr="")
+                if cmd[1] == "ls":
+                    return MagicMock(returncode=0, stdout="data\n", stderr="")
+                if cmd[1] == "upload":
+                    upload_attempts += 1
+                    return MagicMock(returncode=1, stdout="", stderr="HTTP 状态: 504 / 错误码: -9999")
+                return MagicMock(returncode=0, stdout="", stderr="")
+
+            with patch("subprocess.run", side_effect=_fake_504), \
+                 patch("time.sleep", side_effect=lambda s: sleep_calls.append(s)), \
+                 patch("shutil.which", return_value="/fake/bdpan"), \
+                 patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_dir), \
+                 patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", log_path):
+                ok, _ = _bdpan_sync_dir(tmp_dir)
+
+            self.assertFalse(ok)
+            self.assertEqual(upload_attempts, 4)
+            self.assertEqual(sleep_calls, [60.0, 180.0, 300.0])
+            log_text = open(log_path, "r", encoding="utf-8").read()
+            self.assertIn("RETRY_FAIL: data_20261221_030000.zip", log_text)
+            self.assertIn("-9999", log_text)
+
+        # 5) _bdpan_sync_dir 上传遇到 context deadline exceeded 不触发 60/180/300s 长退避，保持 2 次重试 (3 次尝试)
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            fpath = os.path.join(tmp_dir, "data_20261221_030001.zip")
+            with open(fpath, "wb") as f:
+                f.write(b"payload")
+            deadline_attempts = 0
+            deadline_sleeps = []
+
+            def _fake_deadline(cmd, **kwargs):
+                nonlocal deadline_attempts
+                if cmd[1] == "ls" and "--json" in cmd:
+                    return MagicMock(returncode=0, stdout="[]", stderr="")
+                if cmd[1] == "ls":
+                    return MagicMock(returncode=0, stdout="data\n", stderr="")
+                if cmd[1] == "upload":
+                    deadline_attempts += 1
+                    return MagicMock(returncode=1, stdout="", stderr="context deadline exceeded")
+                return MagicMock(returncode=0, stdout="", stderr="")
+
+            with patch("subprocess.run", side_effect=_fake_deadline), \
+                 patch("time.sleep", side_effect=lambda s: deadline_sleeps.append(s)), \
+                 patch("shutil.which", return_value="/fake/bdpan"), \
+                 patch("lite_agent.features.sys_ops.backup_service._BASE_DIR", tmp_dir), \
+                 patch("lite_agent.features.sys_ops.backup_service._BDPAN_SYNC_LOG", os.path.join(tmp_dir, "bdpan.log")):
+                ok2, _ = _bdpan_sync_dir(tmp_dir)
+
+            self.assertFalse(ok2)
+            self.assertEqual(deadline_attempts, 3)
+            self.assertEqual(deadline_sleeps, [10.0, 30.0])

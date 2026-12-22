@@ -25,6 +25,10 @@ VW_SHA256=""
 CONFIG_ENC=""
 CONFIG_ENC_SHA256=""
 PASSPHRASE_ENV="BACKUP_CONFIG_PASSPHRASE"
+HEDGEDOC_CONFIG_ENC=""
+HEDGEDOC_CONFIG_ENC_SHA256=""
+HEDGEDOC_PASSPHRASE_ENV="HEDGEDOC_BACKUP_PASSPHRASE"
+REQUIRE_HEDGEDOC_CONFIG=0
 CONFIG_DIR=""
 TARGET_DIR="./restore_staging"
 APP_UID="${LITE_AGENT_APP_UID:-1000}"
@@ -42,6 +46,10 @@ while [ "$#" -gt 0 ]; do
         --config-enc) CONFIG_ENC="${2:-}"; shift 2 ;;
         --config-enc-sha256) CONFIG_ENC_SHA256="${2:-}"; shift 2 ;;
         --passphrase-env) PASSPHRASE_ENV="${2:-}"; shift 2 ;;
+        --hedgedoc-config-enc) HEDGEDOC_CONFIG_ENC="${2:-}"; shift 2 ;;
+        --hedgedoc-config-enc-sha256) HEDGEDOC_CONFIG_ENC_SHA256="${2:-}"; shift 2 ;;
+        --hedgedoc-passphrase-env) HEDGEDOC_PASSPHRASE_ENV="${2:-}"; shift 2 ;;
+        --require-hedgedoc-config) REQUIRE_HEDGEDOC_CONFIG=1; shift ;;
         --config-dir) CONFIG_DIR="${2:-}"; shift 2 ;;
         --target) TARGET_DIR="${2:-}"; shift 2 ;;
         --app-uid) APP_UID="${2:-}"; shift 2 ;;
@@ -68,15 +76,15 @@ if [ -n "$MANIFEST_FILE" ]; then
     fi
     MANIFEST_DIR="$(cd "$(dirname "$MANIFEST_FILE")" && pwd)"
     MANIFEST_PARSED="$("$PYTHON_BIN" -c '
-import json, os, sys
+import json, posixpath, sys
 m = json.load(open(sys.argv[1], "r", encoding="utf-8"))
 arts = m.get("artifacts") or {}
-base = sys.argv[2]
-for k in ("core", "vaultwarden", "config_enc"):
+base = sys.argv[2].replace("\\", "/")
+for k in ("core", "vaultwarden", "config_enc", "hedgedoc_config"):
     entry = arts.get(k) or {}
-    rel = entry.get("relpath") or entry.get("filename") or ""
+    rel = str(entry.get("relpath") or entry.get("filename") or "").replace("\\", "/")
     sha = entry.get("sha256") or ""
-    path = os.path.join(base, rel) if rel else ""
+    path = posixpath.join(base, rel) if rel else ""
     print(f"{k}\t{path}\t{sha}")
 ' "$MANIFEST_FILE" "$MANIFEST_DIR")"
     while IFS=$'\t' read -r m_key m_path m_sha; do
@@ -93,8 +101,12 @@ for k in ("core", "vaultwarden", "config_enc"):
                 [ -z "$CONFIG_ENC" ] && [ -n "$m_path" ] && CONFIG_ENC="$m_path"
                 [ -z "$CONFIG_ENC_SHA256" ] && [ -n "$m_sha" ] && CONFIG_ENC_SHA256="$m_sha"
                 ;;
+            hedgedoc_config)
+                [ -z "$HEDGEDOC_CONFIG_ENC" ] && [ -n "$m_path" ] && HEDGEDOC_CONFIG_ENC="$m_path"
+                [ -z "$HEDGEDOC_CONFIG_ENC_SHA256" ] && [ -n "$m_sha" ] && HEDGEDOC_CONFIG_ENC_SHA256="$m_sha"
+                ;;
         esac
-    done <<< "$MANIFEST_PARSED"
+    done <<< "$(printf '%s\n' "$MANIFEST_PARSED" | tr -d '\r')"
     echo "📋 已加载批次清单: $MANIFEST_FILE"
 fi
 
@@ -117,6 +129,14 @@ if [ -n "$CONFIG_ENC" ] && [ ! -f "$CONFIG_ENC" ]; then
     echo "❌ 找不到加密配置包: $CONFIG_ENC" >&2
     exit 1
 fi
+if [ -n "$HEDGEDOC_CONFIG_ENC" ] && [ ! -f "$HEDGEDOC_CONFIG_ENC" ]; then
+    echo "❌ 找不到 HedgeDoc root 加密配置包: $HEDGEDOC_CONFIG_ENC" >&2
+    exit 1
+fi
+if [ "$REQUIRE_HEDGEDOC_CONFIG" -eq 1 ] && [ -z "$HEDGEDOC_CONFIG_ENC" ]; then
+    echo "❌ 已启用 --require-hedgedoc-config，但未找到 HedgeDoc root 加密配置包" >&2
+    exit 4
+fi
 if [ -n "$CONFIG_DIR" ] && [ ! -d "$CONFIG_DIR" ]; then
     echo "❌ 找不到配置目录: $CONFIG_DIR" >&2
     exit 1
@@ -132,7 +152,7 @@ resolve_path() {
 
 calc_sha256() {
     if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | awk '{print $1}'
+        sha256sum "$1" | awk '{print $1}' | sed 's/^\\//'
     elif command -v shasum >/dev/null 2>&1; then
         shasum -a 256 "$1" | awk '{print $1}'
     else
@@ -153,8 +173,8 @@ verify_archive_hash() {
     fi
     if [ -n "$expected" ]; then
         local actual_lc expected_lc
-        actual_lc="$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')"
-        expected_lc="$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')"
+        actual_lc="$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+        expected_lc="$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
         if [ "$actual_lc" != "$expected_lc" ]; then
             echo "❌ SHA-256 校验失败 ($file)！预期: $expected，实际: $actual" >&2
             exit 3
@@ -188,6 +208,9 @@ fi
 if [ -n "$CONFIG_ENC" ]; then
     verify_archive_hash "$CONFIG_ENC" "$CONFIG_ENC_SHA256"
 fi
+if [ -n "$HEDGEDOC_CONFIG_ENC" ]; then
+    verify_archive_hash "$HEDGEDOC_CONFIG_ENC" "$HEDGEDOC_CONFIG_ENC_SHA256"
+fi
 
 # 2. 安全防误删校验与目标目录准备
 MARKER_FILE=".lite_agent_restore_staging"
@@ -208,7 +231,7 @@ if [ -d "$TARGET_DIR" ] && [ -n "$(ls -A "$TARGET_DIR" 2>/dev/null || true)" ]; 
         exit 5
     fi
 
-    for inp in "$MANIFEST_FILE" "$CORE_ARCHIVE" "$VW_ARCHIVE" "$CONFIG_ENC" "$CONFIG_DIR"; do
+    for inp in "$MANIFEST_FILE" "$CORE_ARCHIVE" "$VW_ARCHIVE" "$CONFIG_ENC" "$HEDGEDOC_CONFIG_ENC" "$CONFIG_DIR"; do
         [ -n "$inp" ] || continue
         INP_REAL="$(resolve_path "$inp")"
         case "$INP_REAL" in
@@ -324,6 +347,43 @@ if [ -n "$CONFIG_ENC" ]; then
     fi
     rm -rf "$DEC_TMP"
     trap - EXIT
+fi
+
+if [ -n "$HEDGEDOC_CONFIG_ENC" ]; then
+    if [ -n "${!HEDGEDOC_PASSPHRASE_ENV:-}" ]; then
+        if ! command -v openssl >/dev/null 2>&1; then
+            echo "❌ 缺少 openssl 命令，无法解密 $HEDGEDOC_CONFIG_ENC" >&2
+            exit 1
+        fi
+        HD_DEC_TMP="$(mktemp -d)"
+        chmod 700 "$HD_DEC_TMP"
+        trap 'rm -rf "$HD_DEC_TMP"' EXIT
+        echo "🔓 正在解密 HedgeDoc root 加密配置包: $HEDGEDOC_CONFIG_ENC"
+        openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 -md sha256 \
+            -in "$HEDGEDOC_CONFIG_ENC" -out "$HD_DEC_TMP/hedgedoc_config.tar.gz" \
+            -pass "env:${HEDGEDOC_PASSPHRASE_ENV}"
+        mkdir -p "$HD_DEC_TMP/extracted"
+        tar -xzf "$HD_DEC_TMP/hedgedoc_config.tar.gz" -C "$HD_DEC_TMP/extracted"
+        for req_hd in "hedgedoc/docker-compose.yml" "hedgedoc/.env"; do
+            if [ ! -s "$HD_DEC_TMP/extracted/$req_hd" ]; then
+                echo "❌ HedgeDoc 配置包缺少必需文件或为空: $req_hd" >&2
+                exit 4
+            fi
+        done
+        mkdir -p "$TARGET_ABS/hedgedoc"
+        cp -fp "$HD_DEC_TMP/extracted/hedgedoc/docker-compose.yml" "$TARGET_ABS/hedgedoc/docker-compose.yml"
+        cp -fp "$HD_DEC_TMP/extracted/hedgedoc/.env" "$TARGET_ABS/hedgedoc/.env"
+        chmod 700 "$TARGET_ABS/hedgedoc"
+        chmod 600 "$TARGET_ABS/hedgedoc/docker-compose.yml" "$TARGET_ABS/hedgedoc/.env"
+        echo "⚙️ 已解密注入 HedgeDoc 配置至 hedgedoc/ (docker-compose.yml + .env, mode=600)"
+        rm -rf "$HD_DEC_TMP"
+        trap - EXIT
+    elif [ "$REQUIRE_HEDGEDOC_CONFIG" -eq 1 ]; then
+        echo "❌ 已启用 --require-hedgedoc-config，解密需要环境变量 ${HEDGEDOC_PASSPHRASE_ENV}" >&2
+        exit 1
+    else
+        echo "ℹ️ 已校验 HedgeDoc root 加密配置包 SHA-256（未提供 ${HEDGEDOC_PASSPHRASE_ENV}，跳过解密展开）"
+    fi
 fi
 
 if [ -n "$CONFIG_DIR" ]; then

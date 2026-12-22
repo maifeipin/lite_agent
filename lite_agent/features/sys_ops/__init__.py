@@ -91,7 +91,29 @@ def register(context: Any) -> None:
 
     # 3. 注册定时作业 (备份与云同步)
     from lite_agent.features.sys_ops import backup_service
-    context.register_cron("ops_backup_cloud", "03:00", backup_service.do_backup_and_sync)
+
+    def _backup_cloud_handler() -> str:
+        from lite_agent.core.constants import is_drill_mode
+
+        try:
+            result = backup_service.do_backup_and_sync()
+        except Exception as e:
+            result = f"❌ 备份任务执行异常: {e}"
+        text = str(result or "")
+        is_abnormal = (
+            "⚠️" in text
+            or "❌" in text
+            or "Failed" in text
+            or "Missing" in text
+            or "启动失败" in text
+        )
+        if is_abnormal and not is_drill_mode():
+            context.send_owner_response(
+                AgentResponse(text, title="⚠️ 云端备份告警", color="red")
+            )
+        return text
+
+    context.register_cron("ops_backup_cloud", "03:00", _backup_cloud_handler)
 
 
     # 4. 注册专用作业处理器

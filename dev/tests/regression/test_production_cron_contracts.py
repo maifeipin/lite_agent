@@ -263,3 +263,31 @@ def test_edge_configured_and_builtin_jobs_share_alert_wrapper(monkeypatch, text,
         assert push.call_count == 2 * int(expected)
     finally:
         app.shutdown()
+
+
+@pytest.mark.parametrize('text,drill,expected', [
+    ('✅ 备份成功！\n- 总大小: `10.00 MB`', '0', False),
+    ('⚠️ 备份完成（存在降级、缺失或失败项）\n- hedgedoc_db: ⚠️ Failed', '0', True),
+    ('❌ 备份失败（未生成任何归档文件）', '0', True),
+    ('✅ 备份成功！\n\n📤 百度网盘同步: ⚠️ 后台上传启动失败: boom', '0', True),
+    ('⚠️ 备份完成（存在降级、缺失或失败项）', '1', False),
+])
+def test_ops_backup_cloud_cron_alerts_only_on_abnormal_outside_drill_mode(monkeypatch, text, drill, expected):
+    from lite_agent.features.sys_ops import backup_service
+    monkeypatch.setenv('DRILL_MODE', drill)
+    monkeypatch.setattr(backup_service, 'do_backup_and_sync', lambda: text)
+    send = Mock(return_value=True)
+    monkeypatch.setattr('lite_agent.services.owner_delivery.send_owner_response', send)
+    host = SimpleNamespace(channels=[])
+    app = create_app(mode='full', agent=host)
+    try:
+        app.plugin_loader.load_plugin_by_entry('lite_agent.features.sys_ops', 'sys_ops')
+        job = next(j for j in app.cron_service.jobs.values() if j.name == 'ops_backup_cloud')
+        assert job.cron_expr == '03:00'
+        assert job.func() == text
+        assert send.call_count == int(expected)
+        if expected:
+            resp = send.call_args.args[2]
+            assert resp.title == '⚠️ 云端备份告警' and resp.color == 'red' and resp.text == text
+    finally:
+        app.shutdown()
