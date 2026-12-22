@@ -86,6 +86,7 @@ ALLOWED_AGENT_EXACT_FILES = {
     'scripts/sync_web_static.sh',
     'scripts/pull_offsite_backup.sh',
     'scripts/restore_from_backup.sh',
+    'scripts/backup_hedgedoc_config_root.sh',
     'lite_agent/integrations/phone_app/worker/README.md',
 }
 
@@ -241,7 +242,7 @@ def create_sanitized_snapshots(agent_root: str, parser_root: str) -> Tuple[str, 
                 for f in files:
                     src_file = os.path.join(root, f)
                     validate_safe_path(src_file, agent_root)
-                    rel_from_agent = os.path.relpath(src_file, agent_root)
+                    rel_from_agent = os.path.relpath(src_file, agent_root).replace("\\", "/")
 
                     # 排除数据库文件、锁文件、临时文件与所有 sidecar 扩展名 (无论命名)
                     if any(f.endswith(ext) for ext in ('.db', '.sqlite', '.sqlite3', '.db-wal', '.db-shm', '.sqlite-wal', '.sqlite-shm', '.sqlite3-wal', '.sqlite3-shm', '.lock', '.tmp')):
