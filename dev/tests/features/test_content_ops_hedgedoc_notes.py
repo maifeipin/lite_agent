@@ -737,3 +737,66 @@ def test_sdk_overridden_or_unreadable_outbound_url_is_rejected_with_zero_calls(t
         assert res["enriched"] == 0
         assert res["failed"] == 1
         assert gateway_calls == []
+
+
+def test_notes_meili_client_task_wait_config_and_backoff(monkeypatch):
+    from lite_agent.features.content_ops import hedgedoc_notes as hn
+
+    c_default = hn.NotesMeiliClient(config={"meilisearch": {"url": "http://127.0.0.1:7700"}})
+    assert c_default.task_wait_seconds == 90.0
+
+    c_cfg = hn.NotesMeiliClient(
+        config={"meilisearch": {"url": "http://127.0.0.1:7700", "task_wait_seconds": 120}}
+    )
+    assert c_cfg.task_wait_seconds == 120.0
+
+    for bad_val in ("bad", "inf", "-inf", "1e309", "nan", float("inf"), float("nan"), True, False, 0, -5, 10**400):
+        c_invalid = hn.NotesMeiliClient(
+            config={"meilisearch": {"url": "http://127.0.0.1:7700", "task_wait_seconds": bad_val}}
+        )
+        assert c_invalid.task_wait_seconds == 90.0, f"failed to reject config task_wait_seconds={bad_val!r}"
+        c_invalid_arg = hn.NotesMeiliClient(
+            config={"meilisearch": {"url": "http://127.0.0.1:7700"}},
+            task_wait_seconds=bad_val,  # type: ignore[arg-type]
+        )
+        assert c_invalid_arg.task_wait_seconds == 90.0, f"failed to reject arg task_wait_seconds={bad_val!r}"
+
+    c_explicit = hn.NotesMeiliClient(
+        config={"meilisearch": {"url": "http://127.0.0.1:7700", "task_wait_seconds": 120}},
+        task_wait_seconds=15.0,
+    )
+    assert c_explicit.task_wait_seconds == 15.0
+
+    # Verify progressive polling backoff caps at 1.0s and eventually succeeds
+    statuses = iter(["enqueued", "processing", "processing", "processing", "processing", "processing", "succeeded"])
+    sleeps = []
+    now = [100.0]
+
+    def fake_monotonic():
+        return now[0]
+
+    def fake_sleep(sec):
+        sleeps.append(round(sec, 3))
+        now[0] += sec
+
+    monkeypatch.setattr(hn.time, "monotonic", fake_monotonic)
+    monkeypatch.setattr(hn.time, "sleep", fake_sleep)
+    monkeypatch.setattr(c_explicit, "_request_json", lambda m, p: (True, {"status": next(statuses)}))
+
+    ok, detail = c_explicit.wait_for_task(165602)
+    assert ok is True
+    assert detail == "succeeded"
+    assert sleeps == [0.08, 0.16, 0.32, 0.64, 1.0, 1.0]
+
+    # Verify timeout when task stays enqueued past deadline
+    sleeps.clear()
+    now[0] = 200.0
+    c_short = hn.NotesMeiliClient(
+        config={"meilisearch": {"url": "http://127.0.0.1:7700"}},
+        task_wait_seconds=1.0,
+    )
+    monkeypatch.setattr(c_short, "_request_json", lambda m, p: (True, {"status": "enqueued"}))
+    ok_to, detail_to = c_short.wait_for_task(165603)
+    assert ok_to is False
+    assert detail_to == "task_timeout"
+    assert sum(sleeps) <= 1.001

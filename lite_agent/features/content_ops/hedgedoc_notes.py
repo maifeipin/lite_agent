@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import sqlite3
@@ -673,12 +674,26 @@ class PostgresHedgeDocSource:
 class NotesMeiliClient:
     """独立私有 Meilisearch `notes` 索引客户端（同步确认任务完成）。"""
 
+    DEFAULT_TASK_WAIT_SECONDS: float = 90.0
+
+    @classmethod
+    def _parse_task_wait_seconds(cls, raw_value: Any) -> Optional[float]:
+        if raw_value is None or isinstance(raw_value, bool):
+            return None
+        try:
+            parsed = float(raw_value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(parsed) or parsed <= 0:
+            return None
+        return parsed
+
     def __init__(
         self,
         config: Optional[Dict[str, Any]] = None,
         index_name: str = NOTES_MEILI_INDEX,
         timeout: float = 5.0,
-        task_wait_seconds: float = 10.0,
+        task_wait_seconds: Optional[float] = None,
     ) -> None:
         cfg = config if isinstance(config, dict) else {}
         meili_cfg = cfg.get("meilisearch", {}) if isinstance(cfg.get("meilisearch"), dict) else {}
@@ -695,7 +710,12 @@ class NotesMeiliClient:
         self.master_key = str(meili_cfg.get("master_key") or os.environ.get("MEILISEARCH_MASTER_KEY") or "").strip()
         self.index_name = index_name
         self.timeout = timeout
-        self.task_wait_seconds = task_wait_seconds
+        resolved_wait = self._parse_task_wait_seconds(task_wait_seconds)
+        if resolved_wait is None:
+            resolved_wait = self._parse_task_wait_seconds(meili_cfg.get("task_wait_seconds"))
+        self.task_wait_seconds = (
+            resolved_wait if resolved_wait is not None else self.DEFAULT_TASK_WAIT_SECONDS
+        )
         self._index_ready = False
 
     def is_configured(self) -> bool:
@@ -735,6 +755,7 @@ class NotesMeiliClient:
         if task_uid is None:
             return False, "missing_task_uid"
         deadline = time.monotonic() + max(0.2, self.task_wait_seconds)
+        poll_interval = 0.08
         while time.monotonic() < deadline:
             ok, data = self._request_json("GET", f"/tasks/{task_uid}")
             if not ok or not isinstance(data, dict):
@@ -745,7 +766,11 @@ class NotesMeiliClient:
             if status in ("failed", "canceled"):
                 err = data.get("error") or {}
                 return False, f"task_{status}:{err.get('message') if isinstance(err, dict) else err}"
-            time.sleep(0.08)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(poll_interval, remaining))
+            poll_interval = min(1.0, poll_interval * 2.0)
         return False, "task_timeout"
 
     def ensure_index(self) -> bool:
